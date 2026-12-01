@@ -1,0 +1,120 @@
+#pragma once
+
+#include "betterdiff/core/arena.hpp"
+#include "betterdiff/cuda/cuda_context.cuh"
+#include "betterdiff/formats/gguf_parser.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace betterdiff::cuda {
+
+// Optional Low-Rank Adapter (LoRA) descriptor fused on host during weight staging (0 VRAM cost).
+struct HostLoraPair {
+  const formats::TensorInfo* lora_down = nullptr;  // [rank, in_features]
+  const formats::TensorInfo* lora_up = nullptr;    // [out_features, rank]
+  float scale = 1.0f;                              // (alpha / rank) * strength
+};
+
+// Represents one tensor inside a streamable or resident transformer/UNet block.
+struct StreamTensorDesc {
+  std::string key;
+  formats::WeightDType dtype = formats::WeightDType::F16;
+  std::vector<int64_t> shape;
+  const void* mmap_src = nullptr;
+  size_t byte_size = 0;
+  size_t offset_in_block = 0;  // 256-byte aligned offset inside packed block slab
+  HostLoraPair lora{};
+  bool has_lora = false;
+};
+
+struct StreamBlockPack {
+  std::string block_name;
+  std::vector<StreamTensorDesc> tensors;
+  std::unordered_map<std::string, size_t> tensor_lookup;
+  size_t total_aligned_bytes = 0;
+
+  // Populated by PingPongStreamer::prepare():
+  bool is_resident_vram = false;
+  uint8_t* resident_vram_ptr = nullptr;
+  uint8_t* pinned_host_ptr = nullptr;  // Non-null if staged in PinnedHostArena
+};
+
+// Resolved GPU device pointer view returned when a block is acquired on stream_compute.
+class ActiveBlockView {
+ public:
+  ActiveBlockView() = default;
+  ActiveBlockView(const StreamBlockPack* pack, const uint8_t* vram_base)
+      : pack_(pack), vram_base_(vram_base) {}
+
+  const void* ptr(const std::string& key) const;
+  const StreamTensorDesc* desc(const std::string& key) const;
+  bool has(const std::string& key) const;
+
+ private:
+  const StreamBlockPack* pack_ = nullptr;
+  const uint8_t* vram_base_ = nullptr;
+};
+
+// Double-Buffered Asynchronous PCIe Weight Streamer (Slot_A / Slot_B).
+// Permanently pins as many blocks in VramArena as fit alongside workspace_reserve_bytes,
+// and streams all remaining blocks over PCIe using non-blocking stream_h2d overlapped
+// against stream_compute via fine-grained cudaEventRecord + cudaStreamWaitEvent.
+class PingPongStreamer {
+ public:
+  PingPongStreamer(CudaContext& ctx, core::VramArena& vram, core::PinnedHostArena& pinned);
+  ~PingPongStreamer() = default;
+
+  PingPongStreamer(const PingPongStreamer&) = delete;
+  PingPongStreamer& operator=(const PingPongStreamer&) = delete;
+
+  void clear();
+
+  // Registers a block of tensors to be managed by the streamer.
+  size_t add_block(const std::string& name, const std::vector<StreamTensorDesc>& tensors);
+
+  // Plans VRAM residency vs double-buffered ping-pong slots and stages weights.
+  // Returns bytes remaining in VramArena for activation scratchpads.
+  size_t prepare(size_t workspace_reserve_bytes, bool force_ping_pong = false);
+
+  // Kicks off async prefetch for the first streamed block before block 0 compute starts.
+  void prime_first_prefetch();
+
+  // Waits on GPU event for block_idx to be ready in VRAM, immediately triggers async H2D
+  // prefetch for the next streamed block on stream_h2d, and returns GPU pointer view.
+  ActiveBlockView acquire_block(size_t block_idx);
+
+  // Records compute completion event on stream_compute so Slot_A/Slot_B can be reused safely.
+  void release_block(size_t block_idx);
+
+  size_t num_blocks() const noexcept { return blocks_.size(); }
+  size_t num_resident_blocks() const noexcept { return resident_count_; }
+  size_t num_streamed_blocks() const noexcept { return blocks_.size() - resident_count_; }
+  size_t slot_bytes() const noexcept { return max_streamed_block_bytes_; }
+  uint64_t total_pcie_streamed_bytes() const noexcept { return total_streamed_bytes_; }
+
+ private:
+  void issue_prefetch_async(size_t block_idx);
+  static void stage_block_to_host(StreamBlockPack& block, uint8_t* dst_host);
+
+  CudaContext& ctx_;
+  core::VramArena& vram_;
+  core::PinnedHostArena& pinned_;
+
+  std::vector<StreamBlockPack> blocks_;
+  size_t resident_count_ = 0;
+  size_t max_streamed_block_bytes_ = 0;
+
+  uint8_t* vram_slots_[2] = {nullptr, nullptr};
+  uint8_t* bounce_host_slots_[2] = {nullptr, nullptr};
+  cudaEvent_t slot_ready_events_[2] = {nullptr, nullptr};
+  cudaEvent_t slot_free_events_[2] = {nullptr, nullptr};
+  int64_t slot_loaded_block_[2] = {-1, -1};
+  bool slot_has_inflight_compute_[2] = {false, false};
+  uint64_t total_streamed_bytes_ = 0;
+};
+
+}  // namespace betterdiff::cuda

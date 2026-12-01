@@ -1,0 +1,817 @@
+#include "betterdiff/server/http_ws_server.hpp"
+
+#include "betterdiff/core/lifecycle.hpp"
+#include "betterdiff/core/telemetry.hpp"
+#include "betterdiff/core/thread_pool.hpp"
+#include "betterdiff/server/png_encoder.hpp"
+#include "embedded_web_ui.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <iomanip>
+#include <sstream>
+#include <stdexcept>
+
+#if defined(__linux__)
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/epoll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#elif defined(__APPLE__) || defined(__FreeBSD__)
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <sys/event.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
+namespace fs = std::filesystem;
+
+namespace betterdiff::server {
+
+// ============================================================================
+// Scratch-Built SHA-1 (RFC 3174) for RFC-6455 WebSocket Handshake
+// ============================================================================
+
+namespace {
+
+inline uint32_t Rol32(uint32_t v, int bits) noexcept { return (v << bits) | (v >> (32 - bits)); }
+
+std::array<uint8_t, 20> Sha1Digest(const uint8_t* msg, size_t len) noexcept {
+  uint32_t h0 = 0x67452301u;
+  uint32_t h1 = 0xEFCDAB89u;
+  uint32_t h2 = 0x98BADCFEu;
+  uint32_t h3 = 0x10325476u;
+  uint32_t h4 = 0xC3D2E1F0u;
+
+  std::vector<uint8_t> padded(msg, msg + len);
+  padded.push_back(0x80u);
+  while ((padded.size() % 64) != 56) {
+    padded.push_back(0x00u);
+  }
+  const uint64_t bit_len = static_cast<uint64_t>(len) * 8ULL;
+  for (int i = 7; i >= 0; --i) {
+    padded.push_back(static_cast<uint8_t>((bit_len >> (i * 8)) & 0xFFu));
+  }
+
+  for (size_t chunk = 0; chunk < padded.size(); chunk += 64) {
+    uint32_t w[80];
+    for (int i = 0; i < 16; ++i) {
+      const uint8_t* p = padded.data() + chunk + i * 4;
+      w[i] = (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
+             (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
+    }
+    for (int i = 16; i < 80; ++i) {
+      w[i] = Rol32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+    }
+
+    uint32_t a = h0, b = h1, c = h2, d = h3, e = h4;
+    for (int i = 0; i < 80; ++i) {
+      uint32_t f = 0, k = 0;
+      if (i < 20) {
+        f = (b & c) | ((~b) & d);
+        k = 0x5A827999u;
+      } else if (i < 40) {
+        f = b ^ c ^ d;
+        k = 0x6ED9EBA1u;
+      } else if (i < 60) {
+        f = (b & c) | (b & d) | (c & d);
+        k = 0x8F1BBCDCBu;
+      } else {
+        f = b ^ c ^ d;
+        k = 0xCA62C1D6u;
+      }
+      uint32_t temp = Rol32(a, 5) + f + e + k + w[i];
+      e = d;
+      d = c;
+      c = Rol32(b, 30);
+      b = a;
+      a = temp;
+    }
+    h0 += a;
+    h1 += b;
+    h2 += c;
+    h3 += d;
+    h4 += e;
+  }
+
+  std::array<uint8_t, 20> out{};
+  const uint32_t hs[5] = {h0, h1, h2, h3, h4};
+  for (int i = 0; i < 5; ++i) {
+    out[i * 4 + 0] = static_cast<uint8_t>((hs[i] >> 24) & 0xFFu);
+    out[i * 4 + 1] = static_cast<uint8_t>((hs[i] >> 16) & 0xFFu);
+    out[i * 4 + 2] = static_cast<uint8_t>((hs[i] >> 8) & 0xFFu);
+    out[i * 4 + 3] = static_cast<uint8_t>(hs[i] & 0xFFu);
+  }
+  return out;
+}
+
+std::string JsonEscape(const std::string& s) {
+  std::string out;
+  out.reserve(s.size() + 8);
+  for (unsigned char c : s) {
+    switch (c) {
+      case '"': out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\n': out += "\\n"; break;
+      case '\r': out += "\\r"; break;
+      case '\t': out += "\\t"; break;
+      default:
+        if (c >= 0x20) out.push_back(static_cast<char>(c));
+        break;
+    }
+  }
+  return out;
+}
+
+// Lightweight JSON field extractors for REST request bodies
+std::string ExtractJsonString(const std::string& json, const std::string& key,
+                              const std::string& def = "") {
+  const std::string pat = "\"" + key + "\"";
+  size_t pos = json.find(pat);
+  if (pos == std::string::npos) return def;
+  pos = json.find(':', pos + pat.size());
+  if (pos == std::string::npos) return def;
+  ++pos;
+  while (pos < json.size() && std::isspace(static_cast<unsigned char>(json[pos]))) ++pos;
+  if (pos >= json.size() || json[pos] != '"') return def;
+  ++pos;
+  std::string out;
+  while (pos < json.size()) {
+    char c = json[pos++];
+    if (c == '"') return out;
+    if (c == '\\' && pos < json.size()) {
+      char e = json[pos++];
+      if (e == 'n') out.push_back('\n');
+      else if (e == 't') out.push_back('\t');
+      else if (e == 'r') out.push_back('\r');
+      else out.push_back(e);
+    } else {
+      out.push_back(c);
+    }
+  }
+  return def;
+}
+
+double ExtractJsonNumber(const std::string& json, const std::string& key, double def) {
+  const std::string pat = "\"" + key + "\"";
+  size_t pos = json.find(pat);
+  if (pos == std::string::npos) return def;
+  pos = json.find(':', pos + pat.size());
+  if (pos == std::string::npos) return def;
+  ++pos;
+  while (pos < json.size() && std::isspace(static_cast<unsigned char>(json[pos]))) ++pos;
+  if (pos < json.size() && json[pos] == '"') ++pos;
+  char* endp = nullptr;
+  double val = std::strtod(json.c_str() + pos, &endp);
+  return (endp != json.c_str() + pos) ? val : def;
+}
+
+bool ExtractJsonBool(const std::string& json, const std::string& key, bool def) {
+  const std::string pat = "\"" + key + "\"";
+  size_t pos = json.find(pat);
+  if (pos == std::string::npos) return def;
+  pos = json.find(':', pos + pat.size());
+  if (pos == std::string::npos) return def;
+  ++pos;
+  while (pos < json.size() && std::isspace(static_cast<unsigned char>(json[pos]))) ++pos;
+  if (json.compare(pos, 4, "true") == 0) return true;
+  if (json.compare(pos, 5, "false") == 0) return false;
+  return def;
+}
+
+bool SendAll(int fd, const void* data, size_t len) {
+  const auto* ptr = static_cast<const uint8_t*>(data);
+  size_t sent = 0;
+  while (sent < len) {
+#ifdef MSG_NOSIGNAL
+    ssize_t n = ::send(fd, ptr + sent, len - sent, MSG_NOSIGNAL);
+#else
+    ssize_t n = ::send(fd, ptr + sent, len - sent, 0);
+#endif
+    if (n <= 0) return false;
+    sent += static_cast<size_t>(n);
+  }
+  return true;
+}
+
+std::vector<uint8_t> BuildWsTextFrame(const std::string& payload) {
+  std::vector<uint8_t> frame;
+  const size_t len = payload.size();
+  frame.reserve(len + 10);
+  frame.push_back(0x81u);  // FIN=1, opcode=1 (text)
+  if (len <= 125) {
+    frame.push_back(static_cast<uint8_t>(len));
+  } else if (len <= 65535) {
+    frame.push_back(126u);
+    frame.push_back(static_cast<uint8_t>((len >> 8) & 0xFFu));
+    frame.push_back(static_cast<uint8_t>(len & 0xFFu));
+  } else {
+    frame.push_back(127u);
+    for (int i = 7; i >= 0; --i) {
+      frame.push_back(static_cast<uint8_t>((static_cast<uint64_t>(len) >> (i * 8)) & 0xFFu));
+    }
+  }
+  frame.insert(frame.end(), payload.begin(), payload.end());
+  return frame;
+}
+
+void SendHttpResponse(int fd, int status_code, const std::string& content_type, const void* body,
+                      size_t body_len) {
+  std::string status_text = "OK";
+  if (status_code == 400) status_text = "Bad Request";
+  else if (status_code == 404) status_text = "Not Found";
+  else if (status_code == 409) status_text = "Conflict";
+  else if (status_code == 500) status_text = "Internal Server Error";
+
+  std::ostringstream hdr;
+  hdr << "HTTP/1.1 " << status_code << " " << status_text << "\r\n"
+      << "Content-Type: " << content_type << "\r\n"
+      << "Content-Length: " << body_len << "\r\n"
+      << "Access-Control-Allow-Origin: *\r\n"
+      << "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+      << "Access-Control-Allow-Headers: Content-Type\r\n"
+      << "Connection: close\r\n\r\n";
+  const std::string hstr = hdr.str();
+  if (SendAll(fd, hstr.data(), hstr.size()) && body != nullptr && body_len > 0) {
+    SendAll(fd, body, body_len);
+  }
+}
+
+}  // namespace
+
+std::string ComputeWebSocketAcceptKey(const std::string& client_key) {
+  const std::string concat = client_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+  const auto digest = Sha1Digest(reinterpret_cast<const uint8_t*>(concat.data()), concat.size());
+  return PngEncoder::base64_encode(digest.data(), digest.size());
+}
+
+HttpWsServer::HttpWsServer(const ServerConfig& cfg, cuda::CudaContext& ctx, core::VramArena& vram,
+                           core::PinnedHostArena& pinned)
+    : cfg_(cfg), ctx_(ctx), vram_(vram), pinned_(pinned) {
+  core::LifecycleManager::instance().register_unload_callback([this]() {
+    std::lock_guard<std::mutex> lock(engine_mutex_);
+    active_pipeline_.reset();
+    lora_store_.close_all();
+    model_store_.close_all();
+    loaded_model_path_.clear();
+    loaded_model_tag_.clear();
+    loaded_lora_path_.clear();
+  });
+}
+
+HttpWsServer::~HttpWsServer() { stop(); }
+
+void HttpWsServer::unload_active_model() noexcept {
+  core::LifecycleManager::instance().unload_and_purge();
+}
+
+void HttpWsServer::start() {
+  if (running_.load()) return;
+
+  listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+  if (listen_fd_ < 0) {
+    throw std::runtime_error("Failed to create HTTP listening socket");
+  }
+  int opt = 1;
+  ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(cfg_.port);
+  addr.sin_addr.s_addr =
+      (cfg_.host == "0.0.0.0" || cfg_.host.empty()) ? INADDR_ANY : ::inet_addr(cfg_.host.c_str());
+
+  if (::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+    ::close(listen_fd_);
+    listen_fd_ = -1;
+    throw std::runtime_error("Failed to bind server to port " + std::to_string(cfg_.port));
+  }
+
+  sockaddr_in bound{};
+  socklen_t blen = sizeof(bound);
+  if (::getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&bound), &blen) == 0) {
+    bound_port_ = ntohs(bound.sin_port);
+  } else {
+    bound_port_ = cfg_.port;
+  }
+
+  if (::listen(listen_fd_, 64) < 0) {
+    ::close(listen_fd_);
+    listen_fd_ = -1;
+    throw std::runtime_error("Failed to listen on HTTP socket");
+  }
+
+  // Non-blocking listen socket for epoll loop
+  int flags = ::fcntl(listen_fd_, F_GETFL, 0);
+  ::fcntl(listen_fd_, F_SETFL, flags | O_NONBLOCK);
+
+  running_.store(true);
+  if (cfg_.idle_unload_sec > 0) {
+    core::LifecycleManager::instance().start_idle_watchdog(cfg_.idle_unload_sec);
+  }
+
+  accept_thread_ = std::thread([this]() { accept_and_event_loop(); });
+  telemetry_thread_ = std::thread([this]() { telemetry_broadcast_loop(); });
+}
+
+void HttpWsServer::run_blocking() {
+  if (!running_.load()) {
+    start();
+  }
+  while (running_.load() && core::LifecycleManager::instance().received_signal() == 0) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  stop();
+}
+
+void HttpWsServer::stop() noexcept {
+  if (!running_.exchange(false)) {
+    return;
+  }
+  if (listen_fd_ >= 0) {
+    ::shutdown(listen_fd_, SHUT_RDWR);
+    ::close(listen_fd_);
+    listen_fd_ = -1;
+  }
+  if (accept_thread_.joinable()) {
+    accept_thread_.join();
+  }
+  if (telemetry_thread_.joinable()) {
+    telemetry_thread_.join();
+  }
+  {
+    std::lock_guard<std::mutex> lock(ws_mutex_);
+    for (int fd : ws_clients_) {
+      ::shutdown(fd, SHUT_RDWR);
+      ::close(fd);
+    }
+    ws_clients_.clear();
+  }
+}
+
+void HttpWsServer::accept_and_event_loop() {
+#if defined(__linux__)
+  int epfd = ::epoll_create1(0);
+  if (epfd < 0) return;
+
+  epoll_event ev{};
+  ev.events = EPOLLIN;
+  ev.data.fd = listen_fd_;
+  ::epoll_ctl(epfd, EPOLL_CTL_ADD, listen_fd_, &ev);
+
+  epoll_event events[32];
+  while (running_.load() && core::LifecycleManager::instance().received_signal() == 0) {
+    int nfds = ::epoll_wait(epfd, events, 32, 100);
+    for (int i = 0; i < nfds; ++i) {
+      if (events[i].data.fd == listen_fd_) {
+        for (;;) {
+          sockaddr_in caddr{};
+          socklen_t clen = sizeof(caddr);
+          int cfd = ::accept(listen_fd_, reinterpret_cast<sockaddr*>(&caddr), &clen);
+          if (cfd < 0) break;
+
+          int nodelay = 1;
+          ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+
+          // Dispatch HTTP/WS connection handling to thread pool so long /api/generate calls never
+          // block /api/interrupt, /api/status, or UI asset requests!
+          std::thread([this, cfd]() {
+            std::string req_buf;
+            req_buf.reserve(4096);
+            char chunk[4096];
+            size_t header_end = std::string::npos;
+            size_t content_len = 0;
+
+            while (true) {
+              ssize_t n = ::recv(cfd, chunk, sizeof(chunk), 0);
+              if (n <= 0) break;
+              req_buf.append(chunk, static_cast<size_t>(n));
+              if (header_end == std::string::npos) {
+                header_end = req_buf.find("\r\n\r\n");
+                if (header_end != std::string::npos) {
+                  // Case-insensitive Content-Length lookup
+                  std::string hdr_lower = req_buf.substr(0, header_end);
+                  std::transform(hdr_lower.begin(), hdr_lower.end(), hdr_lower.begin(),
+                                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                  size_t cl_pos = hdr_lower.find("content-length:");
+                  if (cl_pos != std::string::npos) {
+                    content_len = static_cast<size_t>(
+                        std::strtoull(hdr_lower.c_str() + cl_pos + 15, nullptr, 10));
+                  }
+                }
+              }
+              if (header_end != std::string::npos &&
+                  req_buf.size() >= header_end + 4 + content_len) {
+                break;
+              }
+              if (req_buf.size() > 16ULL * 1024ULL * 1024ULL) break;
+            }
+
+            if (!req_buf.empty()) {
+              handle_http_client(cfd, req_buf);
+            } else {
+              ::close(cfd);
+            }
+          }).detach();
+        }
+      }
+    }
+  }
+  ::close(epfd);
+#endif
+}
+
+void HttpWsServer::broadcast_ws_text(const std::string& json_payload) {
+  const auto frame = BuildWsTextFrame(json_payload);
+  std::lock_guard<std::mutex> lock(ws_mutex_);
+  for (auto it = ws_clients_.begin(); it != ws_clients_.end();) {
+    if (!SendAll(*it, frame.data(), frame.size())) {
+      ::close(*it);
+      it = ws_clients_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
+void HttpWsServer::telemetry_broadcast_loop() {
+  // 10 Hz (100 ms) live WebSocket telemetry stream
+  while (running_.load()) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    bool any_clients = false;
+    {
+      std::lock_guard<std::mutex> lock(ws_mutex_);
+      any_clients = !ws_clients_.empty();
+    }
+    if (!any_clients) continue;
+    broadcast_ws_text(handle_get_status_json());
+  }
+}
+
+std::string HttpWsServer::handle_get_status_json() {
+  const auto snap = core::TelemetryMonitor::instance().sample(ctx_.device_id());
+  std::ostringstream ss;
+  ss << "{\"type\":\"telemetry\""
+     << ",\"gpu_name\":\"" << JsonEscape(snap.gpu_name) << "\""
+     << ",\"gpu_util\":" << snap.gpu_util_percent
+     << ",\"vram_used_gb\":" << std::fixed << std::setprecision(2) << snap.vram_used_gb
+     << ",\"vram_total_gb\":" << std::fixed << std::setprecision(2) << snap.vram_total_gb
+     << ",\"pcie_gbs\":" << std::fixed << std::setprecision(2) << snap.pcie_bandwidth_gbs
+     << ",\"temp_c\":" << snap.temperature_c
+     << ",\"cpu_util\":" << std::fixed << std::setprecision(1) << snap.cpu_util_percent
+     << ",\"rss_mb\":" << snap.rss_ram_mb
+     << ",\"busy\":" << (core::LifecycleManager::instance().is_busy() ? "true" : "false")
+     << ",\"loaded_model\":\"" << JsonEscape(loaded_model_path_) << "\""
+     << ",\"loaded_tag\":\"" << JsonEscape(loaded_model_tag_) << "\"}";
+  return ss.str();
+}
+
+std::string HttpWsServer::handle_get_models_json(bool a1111_format) {
+  auto cat = formats::ModelInspector::scan_directory(cfg_.models_dir);
+  if (!cfg_.default_model_path.empty() && fs::exists(cfg_.default_model_path)) {
+    bool present = false;
+    for (const auto& c : cat.checkpoints) {
+      if (c.path == cfg_.default_model_path) {
+        present = true;
+        break;
+      }
+    }
+    if (!present) {
+      try {
+        cat.checkpoints.insert(cat.checkpoints.begin(),
+                               formats::ModelInspector::inspect_file(cfg_.default_model_path));
+      } catch (...) {
+      }
+    }
+  }
+
+  std::ostringstream ss;
+  if (a1111_format) {
+    ss << "[";
+    for (size_t i = 0; i < cat.checkpoints.size(); ++i) {
+      if (i > 0) ss << ",";
+      const auto& m = cat.checkpoints[i];
+      ss << "{\"title\":\"" << JsonEscape(m.filename + " " + m.display_tag) << "\""
+         << ",\"model_name\":\"" << JsonEscape(m.filename) << "\""
+         << ",\"filename\":\"" << JsonEscape(m.path) << "\"}";
+    }
+    ss << "]";
+    return ss.str();
+  }
+
+  ss << "{\"checkpoints\":[";
+  for (size_t i = 0; i < cat.checkpoints.size(); ++i) {
+    if (i > 0) ss << ",";
+    const auto& m = cat.checkpoints[i];
+    ss << "{\"path\":\"" << JsonEscape(m.path) << "\""
+       << ",\"filename\":\"" << JsonEscape(m.filename) << "\""
+       << ",\"tag\":\"" << JsonEscape(m.display_tag) << "\""
+       << ",\"arch\":\"" << JsonEscape(formats::ModelInspector::arch_to_string(m.arch)) << "\""
+       << ",\"size_mb\":" << (m.file_size_bytes / (1024 * 1024)) << "}";
+  }
+  ss << "],\"loras\":[";
+  for (size_t i = 0; i < cat.loras.size(); ++i) {
+    if (i > 0) ss << ",";
+    const auto& l = cat.loras[i];
+    ss << "{\"path\":\"" << JsonEscape(l.path) << "\""
+       << ",\"filename\":\"" << JsonEscape(l.filename) << "\"}";
+  }
+  ss << "],\"active_model\":\"" << JsonEscape(loaded_model_path_) << "\"}";
+  return ss.str();
+}
+
+void HttpWsServer::ensure_model_loaded_locked(const std::string& model_path,
+                                              const std::string& lora_path) {
+  if (model_path != loaded_model_path_) {
+    active_pipeline_.reset();
+    model_store_.close_all();
+    vram_.reset_stage();
+    pinned_.reset();
+
+    model_store_.add_file(model_path);
+    loaded_inspection_ = formats::ModelInspector::inspect_tensors(model_store_.tensors(), model_path);
+    active_pipeline_ =
+        pipelines::CreatePipelineForArch(loaded_inspection_.arch, ctx_, vram_, pinned_);
+    loaded_model_path_ = model_path;
+    loaded_model_tag_ = loaded_inspection_.display_tag;
+  }
+
+  if (lora_path != loaded_lora_path_) {
+    lora_store_.close_all();
+    loaded_lora_path_.clear();
+    if (!lora_path.empty() && fs::exists(lora_path)) {
+      lora_store_.add_file(lora_path);
+      loaded_lora_path_ = lora_path;
+    }
+  }
+}
+
+std::string HttpWsServer::handle_post_generate_json(const std::string& body, bool /*a1111_format*/,
+                                                    int& http_status_out) {
+  core::LifecycleManager::instance().touch_activity();
+  std::lock_guard<std::mutex> lock(engine_mutex_);
+
+  pipelines::GenerationRequest req;
+  req.model_path = ExtractJsonString(body, "model", cfg_.default_model_path);
+  if (req.model_path.empty()) {
+    req.model_path = ExtractJsonString(body, "sd_model_checkpoint", loaded_model_path_);
+  }
+  if (req.model_path.empty()) {
+    auto cat = formats::ModelInspector::scan_directory(cfg_.models_dir);
+    if (!cat.checkpoints.empty()) {
+      req.model_path = cat.checkpoints.front().path;
+    }
+  }
+  if (req.model_path.empty()) {
+    http_status_out = 400;
+    return "{\"error\":\"No model checkpoint specified or discovered in --models-dir\"}";
+  }
+
+  req.vae_path = ExtractJsonString(body, "vae_path", cfg_.default_vae_path);
+  req.clip_l_path = ExtractJsonString(body, "clip_l_path", cfg_.default_clip_l_path);
+  req.clip_g_path = ExtractJsonString(body, "clip_g_path", cfg_.default_clip_g_path);
+  req.t5_path = ExtractJsonString(body, "t5_path", cfg_.default_t5_path);
+  req.qwen_vl_path = ExtractJsonString(body, "qwen_vl_path", cfg_.default_qwen_vl_path);
+  req.lora_path = ExtractJsonString(body, "lora", "");
+  req.lora_strength = static_cast<float>(ExtractJsonNumber(body, "lora_strength", 1.0));
+
+  req.prompt = ExtractJsonString(body, "prompt", "a scenic mountain valley at sunrise");
+  req.negative_prompt = ExtractJsonString(body, "negative_prompt", "");
+  req.steps = std::clamp(static_cast<int>(ExtractJsonNumber(body, "steps", 20.0)), 1, 150);
+  req.cfg_scale = static_cast<float>(ExtractJsonNumber(body, "cfg_scale", 7.0));
+  req.width = std::clamp(static_cast<int>(ExtractJsonNumber(body, "width", 512.0)), 64, 2048);
+  req.height = std::clamp(static_cast<int>(ExtractJsonNumber(body, "height", 512.0)), 64, 2048);
+  req.seed = static_cast<int64_t>(ExtractJsonNumber(body, "seed", -1.0));
+  req.clip_skip = std::clamp(static_cast<int>(ExtractJsonNumber(body, "clip_skip", 1.0)), 1, 4);
+
+  std::string sampler_str = ExtractJsonString(body, "sampler_name", "");
+  if (sampler_str.empty()) sampler_str = ExtractJsonString(body, "sampler", "Euler");
+  req.sampler = pipelines::ParseSamplerName(sampler_str);
+  req.enable_teacache = ExtractJsonBool(body, "teacache", false);
+  req.teacache_thresh = static_cast<float>(ExtractJsonNumber(body, "teacache_thresh", 0.16));
+  req.live_preview = ExtractJsonBool(body, "live_preview", true);
+
+  try {
+    ensure_model_loaded_locked(req.model_path, req.lora_path);
+  } catch (const std::exception& e) {
+    http_status_out = 500;
+    return std::string("{\"error\":\"") + JsonEscape(e.what()) + "\"}";
+  }
+
+  const formats::ModelTensorStore* lora_ptr = loaded_lora_path_.empty() ? nullptr : &lora_store_;
+
+  auto result = active_pipeline_->execute(
+      model_store_, lora_ptr, req, [this](const pipelines::StepProgress& prog) {
+        std::ostringstream ps;
+        ps << "{\"type\":\"progress\""
+           << ",\"step\":" << prog.step << ",\"total_steps\":" << prog.total_steps
+           << ",\"it_s\":" << std::fixed << std::setprecision(2) << prog.iterations_per_sec
+           << ",\"teacache_skipped\":" << (prog.teacache_skipped ? "true" : "false");
+        if (!prog.preview_rgb8.empty()) {
+          auto png_prev = PngEncoder::encode_rgb8_to_memory(prog.preview_rgb8.data(),
+                                                            prog.preview_w, prog.preview_h);
+          ps << ",\"preview_b64\":\""
+             << PngEncoder::base64_encode(png_prev.data(), png_prev.size()) << "\"";
+        }
+        ps << "}";
+        broadcast_ws_text(ps.str());
+      });
+
+  if (result.aborted) {
+    http_status_out = 200;
+    return "{\"aborted\":true,\"images\":[]}";
+  }
+  if (!result.success) {
+    http_status_out = 500;
+    return std::string("{\"error\":\"") + JsonEscape(result.error_message) + "\"}";
+  }
+
+  PngMetadata meta;
+  meta.prompt = req.prompt;
+  meta.negative_prompt = req.negative_prompt;
+  meta.sampler = pipelines::SamplerToString(req.sampler);
+  meta.model_name = fs::path(req.model_path).filename().string();
+  meta.steps = req.steps;
+  meta.cfg_scale = req.cfg_scale;
+  meta.seed = result.resolved_seed;
+  meta.width = result.width;
+  meta.height = result.height;
+  meta.teacache = req.enable_teacache;
+
+  const auto png_bytes = PngEncoder::encode_rgb8_to_memory(result.rgb8.data(), result.width,
+                                                           result.height, &meta);
+  if (!cfg_.output_dir.empty()) {
+    fs::create_directories(cfg_.output_dir);
+    const auto ts = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::system_clock::now().time_since_epoch())
+                        .count();
+    const fs::path out_file =
+        fs::path(cfg_.output_dir) /
+        ("betterdiff_" + std::to_string(ts) + "_s" + std::to_string(result.resolved_seed) + ".png");
+    PngEncoder::write_rgb8_to_file(out_file.string(), result.rgb8.data(), result.width,
+                                   result.height, &meta);
+  }
+
+  const std::string b64 = PngEncoder::base64_encode(png_bytes.data(), png_bytes.size());
+  const std::string info_str = meta.format_a1111_parameters();
+
+  http_status_out = 200;
+  std::ostringstream out;
+  out << "{\"images\":[\"" << b64 << "\"]"
+      << ",\"seed\":" << result.resolved_seed
+      << ",\"info\":\"" << JsonEscape(info_str) << "\""
+      << ",\"metrics\":{"
+      << "\"total_ms\":" << std::fixed << std::setprecision(1) << result.total_ms
+      << ",\"stage1_ms\":" << result.stage1_encode_ms
+      << ",\"stage2_ms\":" << result.stage2_denoise_ms
+      << ",\"stage3_ms\":" << result.stage3_vae_ms
+      << ",\"it_s\":" << std::setprecision(2) << result.avg_it_per_sec
+      << ",\"prompt_cache_hit\":" << (result.prompt_cache_hit ? "true" : "false")
+      << ",\"teacache_skips\":" << result.teacache_skipped_steps << "}"
+      << ",\"parameters\":{\"prompt\":\"" << JsonEscape(req.prompt) << "\",\"seed\":"
+      << result.resolved_seed << ",\"steps\":" << req.steps << ",\"width\":" << result.width
+      << ",\"height\":" << result.height << "}}";
+  return out.str();
+}
+
+void HttpWsServer::handle_http_client(int client_fd, const std::string& raw_req) {
+  const size_t line_end = raw_req.find("\r\n");
+  if (line_end == std::string::npos) {
+    ::close(client_fd);
+    return;
+  }
+  std::istringstream first_line(raw_req.substr(0, line_end));
+  std::string method, path;
+  first_line >> method >> path;
+  const size_t qpos = path.find('?');
+  if (qpos != std::string::npos) {
+    path = path.substr(0, qpos);
+  }
+
+  const size_t hdr_end = raw_req.find("\r\n\r\n");
+  const std::string headers = (hdr_end != std::string::npos) ? raw_req.substr(0, hdr_end) : raw_req;
+  const std::string body = (hdr_end != std::string::npos) ? raw_req.substr(hdr_end + 4) : "";
+
+  if (method == "OPTIONS") {
+    SendHttpResponse(client_fd, 200, "text/plain", "", 0);
+    ::close(client_fd);
+    return;
+  }
+
+  // RFC-6455 WebSocket Upgrade on /ws
+  if (method == "GET" && path == "/ws") {
+    std::string ws_key;
+    std::istringstream hss(headers);
+    std::string hline;
+    while (std::getline(hss, hline)) {
+      std::string low = hline;
+      std::transform(low.begin(), low.end(), low.begin(),
+                     [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+      if (low.rfind("sec-websocket-key:", 0) == 0) {
+        ws_key = hline.substr(18);
+        while (!ws_key.empty() &&
+               (ws_key.front() == ' ' || ws_key.front() == '\t')) {
+          ws_key.erase(ws_key.begin());
+        }
+        while (!ws_key.empty() &&
+               (ws_key.back() == '\r' || ws_key.back() == '\n' || ws_key.back() == ' ')) {
+          ws_key.pop_back();
+        }
+      }
+    }
+    if (!ws_key.empty()) {
+      const std::string accept_key = ComputeWebSocketAcceptKey(ws_key);
+      std::ostringstream resp;
+      resp << "HTTP/1.1 101 Switching Protocols\r\n"
+           << "Upgrade: websocket\r\n"
+           << "Connection: Upgrade\r\n"
+           << "Sec-WebSocket-Accept: " << accept_key << "\r\n\r\n";
+      const std::string rstr = resp.str();
+      if (SendAll(client_fd, rstr.data(), rstr.size())) {
+        {
+          std::lock_guard<std::mutex> lock(ws_mutex_);
+          ws_clients_.push_back(client_fd);
+        }
+        // Keep WebSocket alive until client disconnects or sends Close frame (opcode 0x8)
+        uint8_t buf[512];
+        while (running_.load()) {
+          ssize_t n = ::recv(client_fd, buf, sizeof(buf), 0);
+          if (n <= 0) break;
+          const uint8_t opcode = buf[0] & 0x0Fu;
+          if (opcode == 0x8u) break;  // Close frame
+          if (opcode == 0x9u) {       // Ping -> Pong
+            uint8_t pong[2] = {0x8Au, 0x00u};
+            SendAll(client_fd, pong, 2);
+          }
+        }
+        std::lock_guard<std::mutex> lock(ws_mutex_);
+        ws_clients_.erase(std::remove(ws_clients_.begin(), ws_clients_.end(), client_fd),
+                          ws_clients_.end());
+      }
+    }
+    ::close(client_fd);
+    return;
+  }
+
+  if (method == "GET" && (path == "/" || path == "/index.html")) {
+    SendHttpResponse(client_fd, 200, "text/html; charset=utf-8",
+                     embedded::kIndexHtmlData, embedded::kIndexHtmlSize);
+    ::close(client_fd);
+    return;
+  }
+
+  if (method == "GET" && path == "/api/status") {
+    std::string j = handle_get_status_json();
+    SendHttpResponse(client_fd, 200, "application/json", j.data(), j.size());
+    ::close(client_fd);
+    return;
+  }
+
+  if (method == "GET" && (path == "/api/models" || path == "/sdapi/v1/sd-models")) {
+    std::string j = handle_get_models_json(path == "/sdapi/v1/sd-models");
+    SendHttpResponse(client_fd, 200, "application/json", j.data(), j.size());
+    ::close(client_fd);
+    return;
+  }
+
+  if (method == "POST" && (path == "/api/interrupt" || path == "/sdapi/v1/interrupt")) {
+    core::LifecycleManager::instance().request_abort();
+    const std::string ok = "{\"interrupted\":true}";
+    SendHttpResponse(client_fd, 200, "application/json", ok.data(), ok.size());
+    ::close(client_fd);
+    return;
+  }
+
+  if (method == "POST" && path == "/api/unload") {
+    unload_active_model();
+    const std::string ok = "{\"unloaded\":true,\"vram_purged\":true}";
+    SendHttpResponse(client_fd, 200, "application/json", ok.data(), ok.size());
+    ::close(client_fd);
+    return;
+  }
+
+  if (method == "POST" && (path == "/api/generate" || path == "/sdapi/v1/txt2img")) {
+    int status_code = 200;
+    std::string resp =
+        handle_post_generate_json(body, path == "/sdapi/v1/txt2img", status_code);
+    SendHttpResponse(client_fd, status_code, "application/json", resp.data(), resp.size());
+    ::close(client_fd);
+    return;
+  }
+
+  const std::string not_found = "{\"error\":\"Route not found\"}";
+  SendHttpResponse(client_fd, 404, "application/json", not_found.data(), not_found.size());
+  ::close(client_fd);
+}
+
+}  // namespace betterdiff::server

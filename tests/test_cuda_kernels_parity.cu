@@ -1,0 +1,319 @@
+#include "betterdiff/core/arena.hpp"
+#include "betterdiff/core/lifecycle.hpp"
+#include "betterdiff/cuda/cuda_context.cuh"
+#include "betterdiff/cuda/kernels_attention.cuh"
+#include "betterdiff/cuda/kernels_norms_acts.cuh"
+#include "betterdiff/cuda/kernels_quant.cuh"
+#include "betterdiff/cuda/kernels_vae.cuh"
+
+#include <algorithm>
+#include <cmath>
+#include <iostream>
+#include <random>
+#include <vector>
+
+#define BD_VERIFY(cond, msg)                                                                  \
+  do {                                                                                        \
+    if (!(cond)) {                                                                            \
+      std::cerr << "[FAIL] " << __FILE__ << ":" << __LINE__ << " — " << (msg) << std::endl;  \
+      return 1;                                                                               \
+    }                                                                                         \
+  } while (0)
+
+namespace {
+
+// Exact FP64-accumulated CPU GEMM reference against dequantized weight matrix B_deq:
+//   C_ref[m, n] = sum_k half_round(A[m, k]) * half_round(B_deq[n, k]) + bias[n]
+void CpuReferenceGemm(const std::vector<float>& A_f16_rounded, const std::vector<float>& B_deq,
+                      const std::vector<float>& bias, std::vector<float>& C_ref, int M, int N,
+                      int K) {
+  C_ref.assign(static_cast<size_t>(M * N), 0.0f);
+  for (int m = 0; m < M; ++m) {
+    for (int n = 0; n < N; ++n) {
+      double acc = bias.empty() ? 0.0 : static_cast<double>(bias[n]);
+      for (int k = 0; k < K; ++k) {
+        acc += static_cast<double>(A_f16_rounded[m * K + k]) *
+               static_cast<double>(B_deq[n * K + k]);
+      }
+      C_ref[m * N + n] = static_cast<float>(acc);
+    }
+  }
+}
+
+float MaxAbsErr(const std::vector<float>& a, const std::vector<float>& b) {
+  float mx = 0.0f;
+  for (size_t i = 0; i < a.size(); ++i) {
+    mx = std::max(mx, std::fabs(a[i] - b[i]));
+  }
+  return mx;
+}
+
+// Exact FP64 CPU Attention reference for [B, N, H, D] token-packed layout
+void CpuReferenceAttention(const std::vector<float>& Q, const std::vector<float>& K,
+                           const std::vector<float>& V, std::vector<float>& O, int B, int sq,
+                           int skv, int hq, int hkv, int D, float scale, bool causal) {
+  O.assign(Q.size(), 0.0f);
+  const int gqa = hq / hkv;
+  for (int b = 0; b < B; ++b) {
+    for (int h = 0; h < hq; ++h) {
+      const int hk = h / gqa;
+      for (int qi = 0; qi < sq; ++qi) {
+        std::vector<double> scores(skv, -1e30);
+        double max_s = -1e30;
+        for (int ki = 0; ki < skv; ++ki) {
+          if (causal && ki > qi) continue;
+          double dot = 0.0;
+          for (int d = 0; d < D; ++d) {
+            double qv = Q[((b * sq + qi) * hq + h) * D + d];
+            double kv = K[((b * skv + ki) * hkv + hk) * D + d];
+            dot += qv * kv;
+          }
+          scores[ki] = dot * static_cast<double>(scale);
+          max_s = std::max(max_s, scores[ki]);
+        }
+        double sum_p = 0.0;
+        std::vector<double> probs(skv, 0.0);
+        for (int ki = 0; ki < skv; ++ki) {
+          if (scores[ki] > -1e25) {
+            probs[ki] = std::exp(scores[ki] - max_s);
+            sum_p += probs[ki];
+          }
+        }
+        for (int d = 0; d < D; ++d) {
+          double out_v = 0.0;
+          for (int ki = 0; ki < skv; ++ki) {
+            out_v += (probs[ki] / sum_p) * V[((b * skv + ki) * hkv + hk) * D + d];
+          }
+          O[((b * sq + qi) * hq + h) * D + d] = static_cast<float>(out_v);
+        }
+      }
+    }
+  }
+}
+
+}  // namespace
+
+int main() {
+  betterdiff::core::VramArena vram;
+  betterdiff::core::PinnedHostArena pinned;
+  betterdiff::core::ContextGuard guard(&vram, &pinned, false);
+  betterdiff::cuda::CudaContext ctx(0);
+
+  std::mt19937 rng(1337);
+  std::uniform_real_distribution<float> dist(-0.35f, 0.35f);
+
+  // ==========================================================================
+  // 1. Test Fused Dequantization + Tensor Core WMMA GEMM Parity (< 1e-2)
+  //    Covers: Q4_K, Q5_K, Q6_K, Q8_0, FP8_E4M3 (both WMMA M=70 and GEMV M=2!)
+  // ==========================================================================
+  for (int M : {2, 70}) {
+    const int N = 96;
+    const int K = 256;
+
+    std::vector<float> h_A(static_cast<size_t>(M * K));
+    std::vector<float> h_A_rounded(static_cast<size_t>(M * K));
+    std::vector<float> h_B_orig(static_cast<size_t>(N * K));
+    std::vector<float> h_bias(static_cast<size_t>(N));
+
+    for (auto& v : h_A) v = dist(rng);
+    for (size_t i = 0; i < h_A.size(); ++i) {
+      h_A_rounded[i] =
+          betterdiff::cuda::Fp16BitsToFloat(betterdiff::cuda::FloatToFp16Bits(h_A[i]));
+    }
+    for (auto& v : h_B_orig) v = dist(rng);
+    for (auto& v : h_bias) v = dist(rng) * 0.2f;
+
+    auto test_quant_type = [&](betterdiff::formats::WeightDType dtype, const void* raw_b,
+                               size_t raw_b_bytes, const char* label) -> bool {
+      vram.reset_stage();
+      std::vector<float> b_deq(static_cast<size_t>(N * K));
+      const size_t row_bytes = raw_b_bytes / static_cast<size_t>(N);
+      for (int n = 0; n < N; ++n) {
+        betterdiff::cuda::DequantizeRowCpu(static_cast<const uint8_t*>(raw_b) + n * row_bytes,
+                                           dtype, b_deq.data() + n * K, K);
+      }
+      for (float& v : b_deq) {
+        v = betterdiff::cuda::Fp16BitsToFloat(betterdiff::cuda::FloatToFp16Bits(v));
+      }
+
+      std::vector<float> c_ref;
+      CpuReferenceGemm(h_A_rounded, b_deq, h_bias, c_ref, M, N, K);
+
+      float* d_A = vram.alloc_typed<float>(h_A.size(), 256);
+      void* d_B = vram.alloc(raw_b_bytes, 256);
+      float* d_bias = vram.alloc_typed<float>(h_bias.size(), 256);
+      float* d_C = vram.alloc_typed<float>(c_ref.size(), 256);
+
+      BD_CUDA_CHECK(cudaMemcpy(d_A, h_A.data(), h_A.size() * sizeof(float), cudaMemcpyHostToDevice));
+      BD_CUDA_CHECK(cudaMemcpy(d_B, raw_b, raw_b_bytes, cudaMemcpyHostToDevice));
+      BD_CUDA_CHECK(
+          cudaMemcpy(d_bias, h_bias.data(), h_bias.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+      betterdiff::cuda::launch_fused_quant_gemm_f32(
+          d_A, d_B, dtype, d_bias, betterdiff::formats::WeightDType::F32, d_C, M, N, K,
+          ctx.stream_compute());
+      ctx.sync_compute();
+
+      std::vector<float> c_gpu(c_ref.size());
+      BD_CUDA_CHECK(
+          cudaMemcpy(c_gpu.data(), d_C, c_gpu.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+      const float err = MaxAbsErr(c_ref, c_gpu);
+      std::cout << "[Parity] " << label << " (M=" << M << ", N=" << N << ", K=" << K
+                << ") max_abs_err = " << err << "\n";
+      return err < 1e-2f;
+    };
+
+    // Q4_K
+    std::vector<betterdiff::cuda::BlockQ4_K> b_q4k(static_cast<size_t>(N * (K / 256)));
+    for (int n = 0; n < N; ++n) {
+      betterdiff::cuda::QuantizeRowQ4_K(h_B_orig.data() + n * K, b_q4k.data() + n * (K / 256), K);
+    }
+    BD_VERIFY(test_quant_type(betterdiff::formats::WeightDType::Q4_K, b_q4k.data(),
+                              b_q4k.size() * sizeof(betterdiff::cuda::BlockQ4_K), "Q4_K GEMM"),
+              "Q4_K GEMM exceeded 1e-2 error tolerance");
+
+    // Q5_K
+    std::vector<betterdiff::cuda::BlockQ5_K> b_q5k(static_cast<size_t>(N * (K / 256)));
+    for (int n = 0; n < N; ++n) {
+      betterdiff::cuda::QuantizeRowQ5_K(h_B_orig.data() + n * K, b_q5k.data() + n * (K / 256), K);
+    }
+    BD_VERIFY(test_quant_type(betterdiff::formats::WeightDType::Q5_K, b_q5k.data(),
+                              b_q5k.size() * sizeof(betterdiff::cuda::BlockQ5_K), "Q5_K GEMM"),
+              "Q5_K GEMM exceeded 1e-2 error tolerance");
+
+    // Q6_K
+    std::vector<betterdiff::cuda::BlockQ6_K> b_q6k(static_cast<size_t>(N * (K / 256)));
+    for (int n = 0; n < N; ++n) {
+      betterdiff::cuda::QuantizeRowQ6_K(h_B_orig.data() + n * K, b_q6k.data() + n * (K / 256), K);
+    }
+    BD_VERIFY(test_quant_type(betterdiff::formats::WeightDType::Q6_K, b_q6k.data(),
+                              b_q6k.size() * sizeof(betterdiff::cuda::BlockQ6_K), "Q6_K GEMM"),
+              "Q6_K GEMM exceeded 1e-2 error tolerance");
+
+    // Q8_0
+    std::vector<betterdiff::cuda::BlockQ8_0> b_q8(static_cast<size_t>(N * (K / 32)));
+    for (int n = 0; n < N; ++n) {
+      betterdiff::cuda::QuantizeRowQ8_0(h_B_orig.data() + n * K, b_q8.data() + n * (K / 32), K);
+    }
+    BD_VERIFY(test_quant_type(betterdiff::formats::WeightDType::Q8_0, b_q8.data(),
+                              b_q8.size() * sizeof(betterdiff::cuda::BlockQ8_0), "Q8_0 GEMM"),
+              "Q8_0 GEMM exceeded 1e-2 error tolerance");
+
+    // FP8_E4M3
+    std::vector<uint8_t> b_fp8(static_cast<size_t>(N * K));
+    betterdiff::cuda::QuantizeRowFp8E4M3(h_B_orig.data(), b_fp8.data(), N * K);
+    BD_VERIFY(test_quant_type(betterdiff::formats::WeightDType::FP8_E4M3, b_fp8.data(),
+                              b_fp8.size(), "FP8_E4M3 GEMM"),
+              "FP8_E4M3 GEMM exceeded 1e-2 error tolerance");
+  }
+
+  // ==========================================================================
+  // 2. Test Tiled FlashAttention-2 Forward Kernel Parity (< 1e-2)
+  //    Covers D=40 (SD1.5), D=64 (SDXL/SD3.5), D=128 (FLUX/Qwen) + Causal & GQA
+  // ==========================================================================
+  for (int D : {40, 64, 128}) {
+    for (bool causal : {false, true}) {
+      vram.reset_stage();
+      const int B = 2;
+      const int sq = 137;
+      const int skv = causal ? 137 : 99;
+      const int hq = 8;
+      const int hkv = 4;  // Tests GQA 2:1 as well!
+      const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+
+      std::vector<float> h_Q(static_cast<size_t>(B * sq * hq * D));
+      std::vector<float> h_K(static_cast<size_t>(B * skv * hkv * D));
+      std::vector<float> h_V(static_cast<size_t>(B * skv * hkv * D));
+      for (float& v : h_Q) v = dist(rng);
+      for (float& v : h_K) v = dist(rng);
+      for (float& v : h_V) v = dist(rng);
+
+      std::vector<float> o_ref;
+      CpuReferenceAttention(h_Q, h_K, h_V, o_ref, B, sq, skv, hq, hkv, D, scale, causal);
+
+      float* d_Q = vram.alloc_typed<float>(h_Q.size(), 256);
+      float* d_K = vram.alloc_typed<float>(h_K.size(), 256);
+      float* d_V = vram.alloc_typed<float>(h_V.size(), 256);
+      float* d_O = vram.alloc_typed<float>(o_ref.size(), 256);
+
+      BD_CUDA_CHECK(cudaMemcpy(d_Q, h_Q.data(), h_Q.size() * sizeof(float), cudaMemcpyHostToDevice));
+      BD_CUDA_CHECK(cudaMemcpy(d_K, h_K.data(), h_K.size() * sizeof(float), cudaMemcpyHostToDevice));
+      BD_CUDA_CHECK(cudaMemcpy(d_V, h_V.data(), h_V.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+      betterdiff::cuda::launch_flash_attention_f32(d_Q, d_K, d_V, d_O, B, sq, skv, hq, hkv, D,
+                                                   scale, causal, false, ctx.stream_compute());
+      ctx.sync_compute();
+
+      std::vector<float> o_gpu(o_ref.size());
+      BD_CUDA_CHECK(
+          cudaMemcpy(o_gpu.data(), d_O, o_gpu.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+      const float err = MaxAbsErr(o_ref, o_gpu);
+      std::cout << "[Parity] FlashAttention-2 (D=" << D << ", causal=" << causal
+                << ") max_abs_err = " << err << "\n";
+      BD_VERIFY(err < 1e-2f, "FlashAttention-2 exceeded 1e-2 numerical parity threshold");
+    }
+  }
+
+  // ==========================================================================
+  // 3. Test Implicit-IM2COL Tensor Core WMMA Conv2d 3x3 Parity (< 1e-2)
+  // ==========================================================================
+  {
+    vram.reset_stage();
+    const int N = 1, C_in = 64, H = 16, W = 16, C_out = 64;
+    std::vector<float> h_in(C_in * H * W), h_w(C_out * C_in * 9), h_b(C_out);
+    for (float& v : h_in) {
+      v = betterdiff::cuda::Fp16BitsToFloat(betterdiff::cuda::FloatToFp16Bits(dist(rng)));
+    }
+    for (float& v : h_w) {
+      v = betterdiff::cuda::Fp16BitsToFloat(betterdiff::cuda::FloatToFp16Bits(dist(rng) * 0.25f));
+    }
+    for (float& v : h_b) v = dist(rng) * 0.1f;
+
+    std::vector<float> ref_out(C_out * H * W, 0.0f);
+    for (int oc = 0; oc < C_out; ++oc) {
+      for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+          double acc = h_b[oc];
+          for (int ic = 0; ic < C_in; ++ic) {
+            for (int ky = 0; ky < 3; ++ky) {
+              for (int kx = 0; kx < 3; ++kx) {
+                int iy = y + ky - 1, ix = x + kx - 1;
+                if (iy >= 0 && iy < H && ix >= 0 && ix < W) {
+                  acc += static_cast<double>(h_in[(ic * H + iy) * W + ix]) *
+                         static_cast<double>(h_w[((oc * C_in + ic) * 3 + ky) * 3 + kx]);
+                }
+              }
+            }
+          }
+          ref_out[(oc * H + y) * W + x] = static_cast<float>(acc);
+        }
+      }
+    }
+
+    float* d_in = vram.alloc_typed<float>(h_in.size(), 256);
+    float* d_w = vram.alloc_typed<float>(h_w.size(), 256);
+    float* d_b = vram.alloc_typed<float>(h_b.size(), 256);
+    float* d_out = vram.alloc_typed<float>(ref_out.size(), 256);
+    BD_CUDA_CHECK(cudaMemcpy(d_in, h_in.data(), h_in.size() * sizeof(float), cudaMemcpyHostToDevice));
+    BD_CUDA_CHECK(cudaMemcpy(d_w, h_w.data(), h_w.size() * sizeof(float), cudaMemcpyHostToDevice));
+    BD_CUDA_CHECK(cudaMemcpy(d_b, h_b.data(), h_b.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+    betterdiff::cuda::launch_conv2d_nchw_f32(
+        d_in, d_w, betterdiff::formats::WeightDType::F32, d_b,
+        betterdiff::formats::WeightDType::F32, d_out, N, C_in, H, W, C_out, 3, 3, 1, 1,
+        ctx.stream_compute());
+    ctx.sync_compute();
+
+    std::vector<float> gpu_out(ref_out.size());
+    BD_CUDA_CHECK(
+        cudaMemcpy(gpu_out.data(), d_out, gpu_out.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    const float err = MaxAbsErr(ref_out, gpu_out);
+    std::cout << "[Parity] Implicit-IM2COL WMMA Conv2d 3x3 max_abs_err = " << err << "\n";
+    BD_VERIFY(err < 1e-2f, "Implicit-IM2COL WMMA Conv2d exceeded 1e-2 tolerance");
+  }
+
+  std::cout << "[PASS] All CUDA Kernel Numerical Parity tests (< 1e-2) passed!\n";
+  return 0;
+}

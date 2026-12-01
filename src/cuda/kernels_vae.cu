@@ -1,0 +1,555 @@
+#include "betterdiff/cuda/kernels_vae.cuh"
+
+#include "betterdiff/cuda/kernels_quant.cuh"
+
+#include <mma.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <type_traits>
+
+namespace betterdiff::cuda {
+
+using namespace nvcuda;
+
+namespace {
+
+__device__ __forceinline__ float DecodeConvWeight(const uint8_t* __restrict__ w_raw,
+                                                  formats::WeightDType dtype, int oc, int gk,
+                                                  int K_total) {
+  switch (dtype) {
+    case formats::WeightDType::F16:
+      return __half2float(reinterpret_cast<const __half*>(w_raw)[static_cast<int64_t>(oc) * K_total + gk]);
+    case formats::WeightDType::F32:
+      return reinterpret_cast<const float*>(w_raw)[static_cast<int64_t>(oc) * K_total + gk];
+    case formats::WeightDType::BF16: {
+      uint32_t bits = static_cast<uint32_t>(
+                          reinterpret_cast<const uint16_t*>(w_raw)[static_cast<int64_t>(oc) * K_total + gk])
+                      << 16;
+      float v = 0.0f;
+      memcpy(&v, &bits, 4);
+      return v;
+    }
+    case formats::WeightDType::Q8_0: {
+      // Only valid when K_total is a multiple of 32 (e.g. 1x1 convs with C_in % 32 == 0).
+      const int bpr = (K_total + 31) >> 5;
+      const auto* blk = reinterpret_cast<const BlockQ8_0*>(w_raw) +
+                        static_cast<int64_t>(oc) * bpr + (gk >> 5);
+      __half hd;
+      memcpy(&hd, &blk->d, 2);
+      return __half2float(hd) * static_cast<float>(blk->qs[gk & 31]);
+    }
+    default:
+      return 0.0f;
+  }
+}
+
+__device__ __forceinline__ float ReadConvBias(const void* bias, formats::WeightDType dt, int oc) {
+  if (bias == nullptr) return 0.0f;
+  if (dt == formats::WeightDType::F16) {
+    return __half2float(static_cast<const __half*>(bias)[oc]);
+  }
+  if (dt == formats::WeightDType::BF16) {
+    uint32_t bits = static_cast<uint32_t>(static_cast<const uint16_t*>(bias)[oc]) << 16;
+    float v = 0.0f;
+    memcpy(&v, &bits, 4);
+    return v;
+  }
+  return static_cast<const float*>(bias)[oc];
+}
+
+// ============================================================================
+// Implicit-IM2COL Tensor Core WMMA Conv2d Kernel (NCHW -> NCHW, BM=64, BN=64, BK=32)
+//   M = N * H_out * W_out, N_out = C_out, K = C_in * kH * kW
+//   Zero intermediate global memory allocation!
+// ============================================================================
+
+template <typename T>
+__global__ __launch_bounds__(128, 3) void ImplicitIm2colWmmaConv2dKernel(
+    const T* __restrict__ d_in, const uint8_t* __restrict__ d_weight,
+    formats::WeightDType weight_dtype, const void* __restrict__ d_bias,
+    formats::WeightDType bias_dtype, T* __restrict__ d_out, int batch_n, int C_in, int H, int W,
+    int C_out, int kH, int kW, int stride, int pad, int H_out, int W_out) {
+  constexpr int BM = 64;
+  constexpr int BN = 64;
+  constexpr int BK = 32;
+  constexpr int LD_SMEM = BK + 8;
+
+  __shared__ union {
+    struct {
+      __half smem_A[BM][LD_SMEM];
+      __half smem_B[BN][LD_SMEM];
+    } ab;
+    float smem_C[4][16][20];
+  } shared;
+
+  const int tid = threadIdx.x;
+  const int warp_id = tid >> 5;
+  const int warp_m = (warp_id >> 1) * 32;
+  const int warp_n = (warp_id & 1) * 32;
+
+  const int block_m = blockIdx.y * BM;
+  const int block_n = blockIdx.x * BN;
+  const int M_total = batch_n * H_out * W_out;
+  const int K_total = C_in * kH * kW;
+  const int kHxkW = kH * kW;
+  const int H_outxW_out = H_out * W_out;
+
+  wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2][2];
+  #pragma unroll
+  for (int mi = 0; mi < 2; ++mi) {
+    #pragma unroll
+    for (int ni = 0; ni < 2; ++ni) {
+      wmma::fill_fragment(acc[mi][ni], 0.0f);
+    }
+  }
+
+  for (int k_tile = 0; k_tile < K_total; k_tile += BK) {
+    // Load implicit im2col patch values A[BM, BK] directly from NCHW input into smem_A.
+    #pragma unroll
+    for (int iter = 0; iter < 16; ++iter) {
+      const int flat = tid + iter * 128;
+      const int r = flat >> 5;
+      const int c = flat & 31;
+      const int gm = block_m + r;
+      const int gk = k_tile + c;
+      __half val = __float2half(0.0f);
+      if (gm < M_total && gk < K_total) {
+        const int b = gm / H_outxW_out;
+        const int rem_hw = gm % H_outxW_out;
+        const int oh = rem_hw / W_out;
+        const int ow = rem_hw % W_out;
+
+        const int ic = gk / kHxkW;
+        const int rem_k = gk % kHxkW;
+        const int kh = rem_k / kW;
+        const int kw = rem_k % kW;
+
+        const int ih = oh * stride - pad + kh;
+        const int iw = ow * stride - pad + kw;
+        if (ih >= 0 && ih < H && iw >= 0 && iw < W) {
+          const int64_t in_idx = ((static_cast<int64_t>(b) * C_in + ic) * H + ih) * W + iw;
+          if constexpr (std::is_same_v<T, __half>) {
+            val = d_in[in_idx];
+          } else {
+            val = __float2half(d_in[in_idx]);
+          }
+        }
+      }
+      shared.ab.smem_A[r][c] = val;
+    }
+
+    // Load weight tile B[BN, BK] into smem_B.
+    #pragma unroll
+    for (int iter = 0; iter < 16; ++iter) {
+      const int flat = tid + iter * 128;
+      const int r = flat >> 5;
+      const int c = flat & 31;
+      const int oc = block_n + r;
+      const int gk = k_tile + c;
+      __half wv = __float2half(0.0f);
+      if (oc < C_out && gk < K_total) {
+        wv = __float2half(DecodeConvWeight(d_weight, weight_dtype, oc, gk, K_total));
+      }
+      shared.ab.smem_B[r][c] = wv;
+    }
+
+    __syncthreads();
+
+    #pragma unroll
+    for (int k_sub = 0; k_sub < BK; k_sub += 16) {
+      wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a_frag[2];
+      wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b_frag[2];
+      #pragma unroll
+      for (int mi = 0; mi < 2; ++mi) {
+        wmma::load_matrix_sync(a_frag[mi], &shared.ab.smem_A[warp_m + mi * 16][k_sub], LD_SMEM);
+      }
+      #pragma unroll
+      for (int ni = 0; ni < 2; ++ni) {
+        wmma::load_matrix_sync(b_frag[ni], &shared.ab.smem_B[warp_n + ni * 16][k_sub], LD_SMEM);
+      }
+      #pragma unroll
+      for (int mi = 0; mi < 2; ++mi) {
+        #pragma unroll
+        for (int ni = 0; ni < 2; ++ni) {
+          wmma::mma_sync(acc[mi][ni], a_frag[mi], b_frag[ni], acc[mi][ni]);
+        }
+      }
+    }
+
+    __syncthreads();
+  }
+
+  // Write results directly into NCHW output layout!
+  const int lane = tid & 31;
+  #pragma unroll
+  for (int mi = 0; mi < 2; ++mi) {
+    #pragma unroll
+    for (int ni = 0; ni < 2; ++ni) {
+      wmma::store_matrix_sync(&shared.smem_C[warp_id][0][0], acc[mi][ni], 20, wmma::mem_row_major);
+      __syncwarp();
+      const int tile_m = block_m + warp_m + mi * 16;
+      const int tile_n = block_n + warp_n + ni * 16;
+      #pragma unroll
+      for (int idx = lane; idx < 256; idx += 32) {
+        const int r = idx >> 4;
+        const int c = idx & 15;
+        const int gm = tile_m + r;
+        const int oc = tile_n + c;
+        if (gm < M_total && oc < C_out) {
+          const int b = gm / H_outxW_out;
+          const int rem_hw = gm % H_outxW_out;
+          const float v = shared.smem_C[warp_id][r][c] + ReadConvBias(d_bias, bias_dtype, oc);
+          const int64_t out_idx =
+              (static_cast<int64_t>(b) * C_out + oc) * H_outxW_out + rem_hw;
+          if constexpr (std::is_same_v<T, __half>) {
+            d_out[out_idx] = __float2half(v);
+          } else {
+            d_out[out_idx] = v;
+          }
+        }
+      }
+      __syncwarp();
+    }
+  }
+}
+
+// Direct FP32 Conv2d path for tiny channel counts (e.g. C_out == 3 or 4 final RGB/latent convs
+// where full FP32 precision without FP16 input rounding preserves exact color gradients).
+template <typename T>
+__global__ void DirectFp32Conv2dSmallOutKernel(const T* __restrict__ d_in,
+                                               const uint8_t* __restrict__ d_weight,
+                                               formats::WeightDType weight_dtype,
+                                               const void* __restrict__ d_bias,
+                                               formats::WeightDType bias_dtype,
+                                               T* __restrict__ d_out, int batch_n, int C_in, int H,
+                                               int W, int C_out, int kH, int kW, int stride,
+                                               int pad, int H_out, int W_out) {
+  const int64_t total = static_cast<int64_t>(batch_n) * C_out * H_out * W_out;
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) return;
+
+  const int ow = static_cast<int>(idx % W_out);
+  int64_t rem = idx / W_out;
+  const int oh = static_cast<int>(rem % H_out);
+  rem /= H_out;
+  const int oc = static_cast<int>(rem % C_out);
+  const int b = static_cast<int>(rem / C_out);
+
+  const int K_total = C_in * kH * kW;
+  float sum = ReadConvBias(d_bias, bias_dtype, oc);
+  for (int ic = 0; ic < C_in; ++ic) {
+    for (int kh = 0; kh < kH; ++kh) {
+      const int ih = oh * stride - pad + kh;
+      if (ih < 0 || ih >= H) continue;
+      for (int kw = 0; kw < kW; ++kw) {
+        const int iw = ow * stride - pad + kw;
+        if (iw < 0 || iw >= W) continue;
+        const int64_t in_idx = ((static_cast<int64_t>(b) * C_in + ic) * H + ih) * W + iw;
+        float iv = 0.0f;
+        if constexpr (std::is_same_v<T, __half>) {
+          iv = __half2float(d_in[in_idx]);
+        } else {
+          iv = d_in[in_idx];
+        }
+        const int gk = (ic * kH + kh) * kW + kw;
+        sum += iv * DecodeConvWeight(d_weight, weight_dtype, oc, gk, K_total);
+      }
+    }
+  }
+  if constexpr (std::is_same_v<T, __half>) {
+    d_out[idx] = __float2half(sum);
+  } else {
+    d_out[idx] = sum;
+  }
+}
+
+template <typename T>
+__global__ void UpsampleNearest2xNchwKernel(const T* __restrict__ in, T* __restrict__ out, int N,
+                                            int C, int H, int W) {
+  const int H2 = H * 2;
+  const int W2 = W * 2;
+  const int64_t total = static_cast<int64_t>(N) * C * H2 * W2;
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) return;
+  const int ow = static_cast<int>(idx % W2);
+  int64_t rem = idx / W2;
+  const int oh = static_cast<int>(rem % H2);
+  const int nc = static_cast<int>(rem / H2);
+  out[idx] = in[(static_cast<int64_t>(nc) * H + (oh >> 1)) * W + (ow >> 1)];
+}
+
+__global__ void ConcatChannelsNchwF16Kernel(const __half* __restrict__ a, int C_a,
+                                            const __half* __restrict__ b, int C_b,
+                                            __half* __restrict__ out, int N, int HxW) {
+  const int C_tot = C_a + C_b;
+  const int64_t total = static_cast<int64_t>(N) * C_tot * HxW;
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) return;
+  const int hw = static_cast<int>(idx % HxW);
+  const int64_t rem = idx / HxW;
+  const int c = static_cast<int>(rem % C_tot);
+  const int n = static_cast<int>(rem / C_tot);
+  if (c < C_a) {
+    out[idx] = a[(static_cast<int64_t>(n) * C_a + c) * HxW + hw];
+  } else {
+    out[idx] = b[(static_cast<int64_t>(n) * C_b + (c - C_a)) * HxW + hw];
+  }
+}
+
+// FLUX / SD3.5 / Qwen-Image 2x2 Patchify: [B, C, H, W] -> [B, (H/2)*(W/2), C*2*2]
+__global__ void Patchify2x2Kernel(const float* __restrict__ latents, __half* __restrict__ tokens,
+                                  int B, int C, int H, int W) {
+  const int hp = H / 2;
+  const int wp = W / 2;
+  const int patch_dim = C * 4;
+  const int64_t total = static_cast<int64_t>(B) * hp * wp * patch_dim;
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) return;
+
+  const int pd = static_cast<int>(idx % patch_dim);
+  int64_t rem = idx / patch_dim;
+  const int pw = static_cast<int>(rem % wp);
+  rem /= wp;
+  const int ph = static_cast<int>(rem % hp);
+  const int b = static_cast<int>(rem / hp);
+
+  const int c = pd / 4;
+  const int sub = pd % 4;
+  const int dy = sub / 2;
+  const int dx = sub % 2;
+  const int64_t src_idx =
+      ((static_cast<int64_t>(b) * C + c) * H + (ph * 2 + dy)) * W + (pw * 2 + dx);
+  tokens[idx] = __float2half(latents[src_idx]);
+}
+
+__global__ void Unpatchify2x2Kernel(const __half* __restrict__ tokens, float* __restrict__ latents,
+                                    int B, int C, int H, int W) {
+  const int hp = H / 2;
+  const int wp = W / 2;
+  const int patch_dim = C * 4;
+  const int64_t total = static_cast<int64_t>(B) * hp * wp * patch_dim;
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) return;
+
+  const int pd = static_cast<int>(idx % patch_dim);
+  int64_t rem = idx / patch_dim;
+  const int pw = static_cast<int>(rem % wp);
+  rem /= wp;
+  const int ph = static_cast<int>(rem % hp);
+  const int b = static_cast<int>(rem / hp);
+
+  const int c = pd / 4;
+  const int sub = pd % 4;
+  const int dy = sub / 2;
+  const int dx = sub % 2;
+  const int64_t dst_idx =
+      ((static_cast<int64_t>(b) * C + c) * H + (ph * 2 + dy)) * W + (pw * 2 + dx);
+  latents[dst_idx] = __half2float(tokens[idx]);
+}
+
+// Standard Taesd/A1111 Linear Latent-to-RGB Approximation Matrices
+__global__ void LatentPreviewRgb8Kernel(const float* __restrict__ latents,
+                                        uint8_t* __restrict__ rgb_out, int C, int H, int W,
+                                        bool is_flux_16ch) {
+  const int total_px = H * W;
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= total_px) return;
+
+  float r = 0.0f, g = 0.0f, b = 0.0f;
+  if (!is_flux_16ch && C >= 4) {
+    // SD1.5 / SDXL 4-channel linear RGB factors
+    const float l0 = latents[0 * total_px + idx];
+    const float l1 = latents[1 * total_px + idx];
+    const float l2 = latents[2 * total_px + idx];
+    const float l3 = latents[3 * total_px + idx];
+    r = 0.298f * l0 + 0.187f * l1 - 0.158f * l2 - 0.184f * l3;
+    g = 0.207f * l0 + 0.286f * l1 + 0.189f * l2 - 0.271f * l3;
+    b = 0.208f * l0 + 0.173f * l1 + 0.264f * l2 - 0.473f * l3;
+  } else if (C >= 16) {
+    // FLUX / SD3.5 16-channel linear RGB factors (first 8 primary basis channels)
+    const float c_r[8] = {-0.0404f, 0.0065f, 0.0298f, -0.0258f, 0.0901f, 0.0412f, 0.0554f, -0.0221f};
+    const float c_g[8] = {0.0121f, 0.0392f, 0.0451f, -0.0312f, 0.0785f, -0.0154f, 0.0612f, 0.0195f};
+    const float c_b[8] = {0.0385f, -0.0214f, 0.0612f, -0.0410f, 0.0650f, -0.0388f, 0.0491f, 0.0412f};
+    for (int k = 0; k < 8; ++k) {
+      float lv = latents[k * total_px + idx];
+      r += c_r[k] * lv;
+      g += c_g[k] * lv;
+      b += c_b[k] * lv;
+    }
+  }
+
+  auto to_u8 = [](float x) -> uint8_t {
+    float v = fminf(255.0f, fmaxf(0.0f, (x * 0.5f + 0.5f) * 255.0f));
+    return static_cast<uint8_t>(v + 0.5f);
+  };
+  rgb_out[idx * 3 + 0] = to_u8(r);
+  rgb_out[idx * 3 + 1] = to_u8(g);
+  rgb_out[idx * 3 + 2] = to_u8(b);
+}
+
+}  // namespace
+
+void launch_conv2d_nchw_f16(const __half* d_in, const void* d_weight,
+                            formats::WeightDType weight_dtype, const void* d_bias,
+                            formats::WeightDType bias_dtype, __half* d_out, int N, int C_in, int H,
+                            int W, int C_out, int kH, int kW, int stride, int pad,
+                            cudaStream_t stream) {
+  const int H_out = (H + 2 * pad - kH) / stride + 1;
+  const int W_out = (W + 2 * pad - kW) / stride + 1;
+  if (N <= 0 || H_out <= 0 || W_out <= 0) return;
+
+  if (C_out <= 8) {
+    const int64_t total = static_cast<int64_t>(N) * C_out * H_out * W_out;
+    DirectFp32Conv2dSmallOutKernel<__half><<<static_cast<int>((total + 255) / 256), 256, 0, stream>>>(
+        d_in, static_cast<const uint8_t*>(d_weight), weight_dtype, d_bias, bias_dtype, d_out, N,
+        C_in, H, W, C_out, kH, kW, stride, pad, H_out, W_out);
+  } else {
+    const int M_total = N * H_out * W_out;
+    dim3 grid((C_out + 63) / 64, (M_total + 63) / 64);
+    ImplicitIm2colWmmaConv2dKernel<__half><<<grid, 128, 0, stream>>>(
+        d_in, static_cast<const uint8_t*>(d_weight), weight_dtype, d_bias, bias_dtype, d_out, N,
+        C_in, H, W, C_out, kH, kW, stride, pad, H_out, W_out);
+  }
+  BD_CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_conv2d_nchw_f32(const float* d_in, const void* d_weight,
+                            formats::WeightDType weight_dtype, const void* d_bias,
+                            formats::WeightDType bias_dtype, float* d_out, int N, int C_in, int H,
+                            int W, int C_out, int kH, int kW, int stride, int pad,
+                            cudaStream_t stream) {
+  const int H_out = (H + 2 * pad - kH) / stride + 1;
+  const int W_out = (W + 2 * pad - kW) / stride + 1;
+  if (N <= 0 || H_out <= 0 || W_out <= 0) return;
+
+  if (C_out <= 8) {
+    const int64_t total = static_cast<int64_t>(N) * C_out * H_out * W_out;
+    DirectFp32Conv2dSmallOutKernel<float><<<static_cast<int>((total + 255) / 256), 256, 0, stream>>>(
+        d_in, static_cast<const uint8_t*>(d_weight), weight_dtype, d_bias, bias_dtype, d_out, N,
+        C_in, H, W, C_out, kH, kW, stride, pad, H_out, W_out);
+  } else {
+    const int M_total = N * H_out * W_out;
+    dim3 grid((C_out + 63) / 64, (M_total + 63) / 64);
+    ImplicitIm2colWmmaConv2dKernel<float><<<grid, 128, 0, stream>>>(
+        d_in, static_cast<const uint8_t*>(d_weight), weight_dtype, d_bias, bias_dtype, d_out, N,
+        C_in, H, W, C_out, kH, kW, stride, pad, H_out, W_out);
+  }
+  BD_CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_upsample_nearest2x_nchw_f16(const __half* d_in, __half* d_out, int N, int C, int H,
+                                        int W, cudaStream_t stream) {
+  const int64_t total = static_cast<int64_t>(N) * C * (H * 2) * (W * 2);
+  if (total <= 0) return;
+  UpsampleNearest2xNchwKernel<__half><<<static_cast<int>((total + 255) / 256), 256, 0, stream>>>(
+      d_in, d_out, N, C, H, W);
+  BD_CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_upsample_nearest2x_nchw_f32(const float* d_in, float* d_out, int N, int C, int H,
+                                        int W, cudaStream_t stream) {
+  const int64_t total = static_cast<int64_t>(N) * C * (H * 2) * (W * 2);
+  if (total <= 0) return;
+  UpsampleNearest2xNchwKernel<float><<<static_cast<int>((total + 255) / 256), 256, 0, stream>>>(
+      d_in, d_out, N, C, H, W);
+  BD_CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_concat_channels_nchw_f16(const __half* d_a, int C_a, const __half* d_b, int C_b,
+                                     __half* d_out, int N, int HxW, cudaStream_t stream) {
+  const int64_t total = static_cast<int64_t>(N) * (C_a + C_b) * HxW;
+  if (total <= 0) return;
+  ConcatChannelsNchwF16Kernel<<<static_cast<int>((total + 255) / 256), 256, 0, stream>>>(
+      d_a, C_a, d_b, C_b, d_out, N, HxW);
+  BD_CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_patchify_2x2_f32_to_f16(const float* d_latents, __half* d_tokens, int B, int C, int H,
+                                    int W, cudaStream_t stream) {
+  const int64_t total = static_cast<int64_t>(B) * C * H * W;
+  if (total <= 0) return;
+  Patchify2x2Kernel<<<static_cast<int>((total + 255) / 256), 256, 0, stream>>>(d_latents, d_tokens,
+                                                                               B, C, H, W);
+  BD_CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_unpatchify_2x2_f16_to_f32(const __half* d_tokens, float* d_latents, int B, int C, int H,
+                                      int W, cudaStream_t stream) {
+  const int64_t total = static_cast<int64_t>(B) * C * H * W;
+  if (total <= 0) return;
+  Unpatchify2x2Kernel<<<static_cast<int>((total + 255) / 256), 256, 0, stream>>>(
+      d_tokens, d_latents, B, C, H, W);
+  BD_CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_latent_preview_rgb8(const float* d_latents, uint8_t* d_rgb_out, int latent_channels,
+                                int lat_h, int lat_w, bool is_flux_16ch, cudaStream_t stream) {
+  const int total_px = lat_h * lat_w;
+  if (total_px <= 0) return;
+  LatentPreviewRgb8Kernel<<<(total_px + 255) / 256, 256, 0, stream>>>(
+      d_latents, d_rgb_out, latent_channels, lat_h, lat_w, is_flux_16ch);
+  BD_CUDA_CHECK(cudaGetLastError());
+}
+
+void BlendVaeTileToCanvas(const float* host_tile_nchw, int tile_h, int tile_w, int dst_y, int dst_x,
+                          int full_h, int full_w, int overlap_px, std::vector<float>& accum_rgb,
+                          std::vector<float>& accum_weight) {
+  const int plane = tile_h * tile_w;
+  const bool feather_top = (dst_y > 0) && (overlap_px > 0);
+  const bool feather_left = (dst_x > 0) && (overlap_px > 0);
+  const bool feather_bottom = (dst_y + tile_h < full_h) && (overlap_px > 0);
+  const bool feather_right = (dst_x + tile_w < full_w) && (overlap_px > 0);
+
+  for (int ty = 0; ty < tile_h; ++ty) {
+    const int gy = dst_y + ty;
+    if (gy < 0 || gy >= full_h) continue;
+    float wy = 1.0f;
+    if (feather_top && ty < overlap_px) {
+      wy = std::min(wy, static_cast<float>(ty + 1) / static_cast<float>(overlap_px + 1));
+    }
+    if (feather_bottom && (tile_h - 1 - ty) < overlap_px) {
+      wy = std::min(wy,
+                    static_cast<float>(tile_h - ty) / static_cast<float>(overlap_px + 1));
+    }
+
+    for (int tx = 0; tx < tile_w; ++tx) {
+      const int gx = dst_x + tx;
+      if (gx < 0 || gx >= full_w) continue;
+      float wx = 1.0f;
+      if (feather_left && tx < overlap_px) {
+        wx = std::min(wx, static_cast<float>(tx + 1) / static_cast<float>(overlap_px + 1));
+      }
+      if (feather_right && (tile_w - 1 - tx) < overlap_px) {
+        wx = std::min(wx,
+                      static_cast<float>(tile_w - tx) / static_cast<float>(overlap_px + 1));
+      }
+
+      const float w = wy * wx;
+      const int t_idx = ty * tile_w + tx;
+      const int g_idx = gy * full_w + gx;
+      accum_rgb[g_idx * 3 + 0] += host_tile_nchw[0 * plane + t_idx] * w;
+      accum_rgb[g_idx * 3 + 1] += host_tile_nchw[1 * plane + t_idx] * w;
+      accum_rgb[g_idx * 3 + 2] += host_tile_nchw[2 * plane + t_idx] * w;
+      accum_weight[g_idx] += w;
+    }
+  }
+}
+
+void FinalizeBlendedCanvasToRgb8(const std::vector<float>& accum_rgb,
+                                 const std::vector<float>& accum_weight, int full_h, int full_w,
+                                 std::vector<uint8_t>& out_rgb8) {
+  const size_t n_px = static_cast<size_t>(full_h) * static_cast<size_t>(full_w);
+  out_rgb8.resize(n_px * 3);
+  for (size_t i = 0; i < n_px; ++i) {
+    const float inv_w = (accum_weight[i] > 1e-8f) ? (1.0f / accum_weight[i]) : 0.0f;
+    for (int c = 0; c < 3; ++c) {
+      float norm = (accum_rgb[i * 3 + c] * inv_w) * 0.5f + 0.5f;
+      float clamped = std::clamp(norm * 255.0f, 0.0f, 255.0f);
+      out_rgb8[i * 3 + c] = static_cast<uint8_t>(clamped + 0.5f);
+    }
+  }
+}
+
+}  // namespace betterdiff::cuda

@@ -1,0 +1,252 @@
+#include "betterdiff/formats/model_inspector.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <filesystem>
+#include <map>
+
+namespace fs = std::filesystem;
+
+namespace betterdiff::formats {
+
+std::string ModelInspector::arch_to_string(ModelArch arch) {
+  switch (arch) {
+    case ModelArch::FLUX_1: return "FLUX.1";
+    case ModelArch::FLUX_2: return "FLUX.2";
+    case ModelArch::QWEN_IMAGE: return "Qwen-Image";
+    case ModelArch::SD3_5: return "SD3.5";
+    case ModelArch::SDXL: return "SDXL";
+    case ModelArch::SD1_5: return "SD1.5";
+    case ModelArch::COMPONENT_VAE: return "VAE";
+    case ModelArch::COMPONENT_CLIP: return "CLIP";
+    case ModelArch::COMPONENT_T5: return "T5-XXL";
+    case ModelArch::COMPONENT_QWEN_VL: return "Qwen2.5-VL";
+    case ModelArch::COMPONENT_LORA: return "LoRA";
+    default: return "UNKNOWN";
+  }
+}
+
+std::string ModelInspector::dtype_to_short_tag(WeightDType dtype) {
+  return GetWeightTypeTraits(dtype).name;
+}
+
+ModelInspection ModelInspector::inspect_tensors(const std::vector<TensorInfo>& tensors,
+                                                const std::string& path) {
+  ModelInspection info;
+  info.path = path;
+  if (!path.empty()) {
+    info.filename = fs::path(path).filename().string();
+  }
+  info.tensor_count = tensors.size();
+
+  std::map<WeightDType, size_t> bytes_by_dtype;
+  bool has_double_blocks = false;
+  bool has_single_blocks = false;
+  bool has_flux2_modulation = false;
+  bool has_joint_blocks = false;
+  bool has_qwen_dit = false;
+  bool has_unet_blocks = false;
+  bool has_sdxl_adm = false;
+  bool has_lora_keys = false;
+  bool has_vae_decoder = false;
+  bool has_t5_encoder = false;
+  bool has_qwen_vl = false;
+  bool has_clip_l = false;
+  bool has_clip_g = false;
+  int max_double_idx = -1;
+  int max_single_idx = -1;
+
+  for (const auto& t : tensors) {
+    info.file_size_bytes += t.byte_size;
+    // Weight dominant dtype by large matrices (>= 4 KB) so FP32 1D norms don't skew quant tag.
+    if (t.byte_size >= 4096) {
+      bytes_by_dtype[t.dtype] += t.byte_size;
+    }
+
+    const std::string& n = t.name;
+    if (n.find("lora_up") != std::string::npos || n.find("lora_down") != std::string::npos ||
+        n.find(".lora_A.") != std::string::npos || n.find(".lora_B.") != std::string::npos) {
+      has_lora_keys = true;
+    }
+    if (n.find("double_blocks.") != std::string::npos) {
+      has_double_blocks = true;
+      size_t pos = n.find("double_blocks.") + 14;
+      int idx = std::atoi(n.c_str() + pos);
+      max_double_idx = std::max(max_double_idx, idx);
+    }
+    if (n.find("single_blocks.") != std::string::npos) {
+      has_single_blocks = true;
+      size_t pos = n.find("single_blocks.") + 14;
+      int idx = std::atoi(n.c_str() + pos);
+      max_single_idx = std::max(max_single_idx, idx);
+    }
+    if (n.find("guidance_in.") != std::string::npos) {
+      info.is_flux_guidance_embed = true;
+    }
+    if (n.find("double_stream_modulation_img") != std::string::npos ||
+        n.find("flux2") != std::string::npos) {
+      has_flux2_modulation = true;
+    }
+    if (n.find("joint_blocks.") != std::string::npos ||
+        n.find("context_embedder.") != std::string::npos) {
+      has_joint_blocks = true;
+    }
+    if (n.find("txt_norm.weight") != std::string::npos ||
+        (n.find("transformer_blocks.") != std::string::npos &&
+         n.find("img_mlp.") != std::string::npos)) {
+      has_qwen_dit = true;
+    }
+    if (n.find("input_blocks.") != std::string::npos ||
+        n.find("down_blocks.") != std::string::npos ||
+        n.find("output_blocks.") != std::string::npos) {
+      has_unet_blocks = true;
+      if (n.find("label_emb.") != std::string::npos ||
+          n.find("add_embedding.") != std::string::npos) {
+        has_sdxl_adm = true;
+      }
+      if ((n.find("attn2.to_k.weight") != std::string::npos ||
+           n.find("attn2_to_k.weight") != std::string::npos) &&
+          t.shape.size() == 2) {
+        info.unet_context_dim = static_cast<int>(t.shape[1]);
+        if (info.unet_context_dim == 2048) {
+          has_sdxl_adm = true;
+        }
+      }
+    }
+    if (n.find("first_stage_model.decoder") != std::string::npos ||
+        (n.rfind("decoder.", 0) == 0 && !has_unet_blocks)) {
+      has_vae_decoder = true;
+    }
+    if (n.find("cond_stage_model.") != std::string::npos ||
+        n.find("conditioner.embedders.0") != std::string::npos ||
+        n.find("text_model.encoder.layers.") != std::string::npos) {
+      has_clip_l = true;
+    }
+    if (n.find("conditioner.embedders.1") != std::string::npos ||
+        (n.find("text_projection") != std::string::npos && t.shape.size() == 2 &&
+         t.shape[0] == 1280)) {
+      has_clip_g = true;
+    }
+    if (n.find("encoder.block.0.layer.0.SelfAttention") != std::string::npos ||
+        n.find("t5xxl") != std::string::npos) {
+      has_t5_encoder = true;
+    }
+    if (n.find("model.layers.0.self_attn.q_proj") != std::string::npos ||
+        n.find("visual.blocks.") != std::string::npos) {
+      has_qwen_vl = true;
+    }
+    if ((n == "img_in.weight" || n == "model.diffusion_model.img_in.weight") &&
+        t.shape.size() == 2) {
+      info.dit_hidden_dim = static_cast<int>(t.shape[0]);
+    }
+  }
+
+  if (bytes_by_dtype.empty() && !tensors.empty()) {
+    info.dominant_dtype = tensors.front().dtype;
+  } else {
+    size_t best = 0;
+    for (const auto& [dt, sz] : bytes_by_dtype) {
+      if (sz > best) {
+        best = sz;
+        info.dominant_dtype = dt;
+      }
+    }
+  }
+
+  info.has_bundled_vae = has_vae_decoder;
+  info.has_bundled_clip_l = has_clip_l;
+  info.has_bundled_clip_g = has_clip_g;
+  info.has_bundled_t5 = has_t5_encoder;
+  info.num_double_blocks = max_double_idx >= 0 ? (max_double_idx + 1) : 0;
+  info.num_single_blocks = max_single_idx >= 0 ? (max_single_idx + 1) : 0;
+
+  if (has_lora_keys) {
+    info.arch = ModelArch::COMPONENT_LORA;
+  } else if (has_double_blocks && has_single_blocks) {
+    info.arch = (has_flux2_modulation || info.dit_hidden_dim >= 4096) ? ModelArch::FLUX_2
+                                                                      : ModelArch::FLUX_1;
+  } else if (has_qwen_dit) {
+    info.arch = ModelArch::QWEN_IMAGE;
+  } else if (has_joint_blocks) {
+    info.arch = ModelArch::SD3_5;
+  } else if (has_unet_blocks) {
+    info.arch = has_sdxl_adm ? ModelArch::SDXL : ModelArch::SD1_5;
+  } else if (has_t5_encoder) {
+    info.arch = ModelArch::COMPONENT_T5;
+  } else if (has_qwen_vl) {
+    info.arch = ModelArch::COMPONENT_QWEN_VL;
+  } else if (has_clip_l || has_clip_g) {
+    info.arch = ModelArch::COMPONENT_CLIP;
+  } else if (has_vae_decoder) {
+    info.arch = ModelArch::COMPONENT_VAE;
+  }
+
+  info.display_tag =
+      "[" + arch_to_string(info.arch) + " " + dtype_to_short_tag(info.dominant_dtype) + "]";
+  return info;
+}
+
+ModelInspection ModelInspector::inspect_file(const std::string& path) {
+  ModelTensorStore store;
+  store.add_file(path);
+  auto res = inspect_tensors(store.tensors(), path);
+  store.close_all();
+  return res;
+}
+
+ModelInspector::DirectoryCatalog ModelInspector::scan_directory(const std::string& dir_path) {
+  DirectoryCatalog cat;
+  if (dir_path.empty() || !fs::exists(dir_path)) {
+    return cat;
+  }
+
+  for (const auto& entry : fs::recursive_directory_iterator(
+           dir_path, fs::directory_options::skip_permission_denied)) {
+    if (!entry.is_regular_file()) {
+      continue;
+    }
+    std::string ext = entry.path().extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (ext != ".gguf" && ext != ".safetensors") {
+      continue;
+    }
+    try {
+      ModelInspection mi = inspect_file(entry.path().string());
+      switch (mi.arch) {
+        case ModelArch::FLUX_1:
+        case ModelArch::FLUX_2:
+        case ModelArch::QWEN_IMAGE:
+        case ModelArch::SD3_5:
+        case ModelArch::SDXL:
+        case ModelArch::SD1_5:
+          cat.checkpoints.push_back(std::move(mi));
+          break;
+        case ModelArch::COMPONENT_LORA:
+          cat.loras.push_back(std::move(mi));
+          break;
+        case ModelArch::COMPONENT_VAE:
+          cat.companion_vaes.push_back(std::move(mi));
+          break;
+        case ModelArch::COMPONENT_CLIP:
+        case ModelArch::COMPONENT_T5:
+        case ModelArch::COMPONENT_QWEN_VL:
+          cat.companion_encoders.push_back(std::move(mi));
+          break;
+        default:
+          break;
+      }
+    } catch (...) {
+      // Skip unreadable or partial download files gracefully.
+    }
+  }
+
+  auto sort_by_name = [](const ModelInspection& a, const ModelInspection& b) {
+    return a.filename < b.filename;
+  };
+  std::sort(cat.checkpoints.begin(), cat.checkpoints.end(), sort_by_name);
+  std::sort(cat.loras.begin(), cat.loras.end(), sort_by_name);
+  return cat;
+}
+
+}  // namespace betterdiff::formats

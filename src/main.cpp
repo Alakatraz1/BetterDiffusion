@@ -1,0 +1,251 @@
+#include "betterdiff/core/arena.hpp"
+#include "betterdiff/core/lifecycle.hpp"
+#include "betterdiff/core/telemetry.hpp"
+#include "betterdiff/cuda/cuda_context.cuh"
+#include "betterdiff/formats/model_inspector.hpp"
+#include "betterdiff/pipelines/pipeline_base.hpp"
+#include "betterdiff/server/http_ws_server.hpp"
+#include "betterdiff/server/png_encoder.hpp"
+
+#include <cstdlib>
+#include <filesystem>
+#include <iomanip>
+#include <iostream>
+#include <string>
+
+namespace fs = std::filesystem;
+
+namespace {
+
+void PrintUsage(const char* argv0) {
+  std::cout << "BetterDiffusion (betterdiff) — Hardware-Native C++20/CUDA Inference Engine\n\n"
+            << "Usage:\n"
+            << "  Studio Server Mode:\n"
+            << "    " << argv0 << " --models-dir <dir> [--port 7860] [--idle-unload-sec 300]\n\n"
+            << "  Headless Single-Shot CLI Mode:\n"
+            << "    " << argv0 << " --model <path.gguf|.safetensors> -p \"<prompt>\" -o out.png "
+            << "[options]\n\n"
+            << "Options:\n"
+            << "  --model, -m <path>         Primary diffusion checkpoint (.gguf / .safetensors)\n"
+            << "  --vae <path>               Optional companion VAE decoder file\n"
+            << "  --clip-l <path>            Optional companion CLIP-L text encoder\n"
+            << "  --clip-g <path>            Optional companion OpenCLIP-G text encoder\n"
+            << "  --t5xxl <path>             Optional companion T5-XXL text encoder\n"
+            << "  --qwen-vl <path>           Optional companion Qwen2.5-VL encoder\n"
+            << "  --lora <path>              Optional LoRA adapter (zero-VRAM host fusion)\n"
+            << "  --lora-strength <float>    LoRA multiplier (default: 1.0)\n"
+            << "  --models-dir <dir>         Directory scanned for Studio UI checkpoints\n"
+            << "  --output-dir <dir>         Directory to auto-save Studio PNG outputs\n"
+            << "  --output, -o <file.png>    Run headless CLI generation & save PNG to path\n"
+            << "  --prompt, -p <text>        Positive text prompt\n"
+            << "  --negative, -n <text>      Negative text prompt\n"
+            << "  --width, -W <int>          Image width in pixels (default: 512)\n"
+            << "  --height, -H <int>         Image height in pixels (default: 512)\n"
+            << "  --steps <int>              Sampling steps (default: 20)\n"
+            << "  --cfg <float>              Classifier-Free Guidance scale (default: 7.0)\n"
+            << "  --sampler <name>           Euler | DPM++ 2M Karras | FlowMatch Euler | LCM\n"
+            << "  --seed, -s <int64>         RNG seed (-1 for random, default: 42)\n"
+            << "  --clip-skip <int>          CLIP layer skip (default: 1)\n"
+            << "  --teacache                 Enable TeaCache adaptive residual step skipping\n"
+            << "  --teacache-thresh <float>  TeaCache relative-L1 threshold (default: 0.16)\n"
+            << "  --host <ip>                HTTP bind address (default: 0.0.0.0)\n"
+            << "  --port <uint16>            HTTP/WebSocket port (default: 7860)\n"
+            << "  --idle-unload-sec <sec>    Auto-unload & purge VRAM after idle (default: 300)\n"
+            << "  --vram-reserve-mb <mb>     OS compositor VRAM safety buffer (default: 350)\n"
+            << "  --max-vram-mb <mb>         Enforce strict VRAM slab ceiling (0 = auto)\n"
+            << "  --device <id>              CUDA GPU device index (default: 0)\n"
+            << "  --help, -h                 Show this help message\n";
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  betterdiff::server::ServerConfig srv_cfg;
+  betterdiff::pipelines::GenerationRequest cli_req;
+  std::string cli_out_png;
+  size_t vram_reserve_mb = 350;
+  size_t max_vram_mb = 0;
+  int device_id = 0;
+  bool serve_explicit = false;
+
+  for (int i = 1; i < argc; ++i) {
+    std::string arg = argv[i];
+    auto next_val = [&]() -> std::string {
+      if (i + 1 >= argc) {
+        throw std::runtime_error("Missing value for argument: " + arg);
+      }
+      return argv[++i];
+    };
+
+    if (arg == "--help" || arg == "-h") {
+      PrintUsage(argv[0]);
+      return 0;
+    } else if (arg == "--model" || arg == "-m") {
+      cli_req.model_path = srv_cfg.default_model_path = next_val();
+    } else if (arg == "--vae") {
+      cli_req.vae_path = srv_cfg.default_vae_path = next_val();
+    } else if (arg == "--clip-l") {
+      cli_req.clip_l_path = srv_cfg.default_clip_l_path = next_val();
+    } else if (arg == "--clip-g") {
+      cli_req.clip_g_path = srv_cfg.default_clip_g_path = next_val();
+    } else if (arg == "--t5xxl") {
+      cli_req.t5_path = srv_cfg.default_t5_path = next_val();
+    } else if (arg == "--qwen-vl") {
+      cli_req.qwen_vl_path = srv_cfg.default_qwen_vl_path = next_val();
+    } else if (arg == "--lora") {
+      cli_req.lora_path = next_val();
+    } else if (arg == "--lora-strength") {
+      cli_req.lora_strength = std::stof(next_val());
+    } else if (arg == "--models-dir") {
+      srv_cfg.models_dir = next_val();
+      serve_explicit = true;
+    } else if (arg == "--output-dir") {
+      srv_cfg.output_dir = next_val();
+    } else if (arg == "--output" || arg == "-o") {
+      cli_out_png = next_val();
+    } else if (arg == "--prompt" || arg == "-p") {
+      cli_req.prompt = next_val();
+    } else if (arg == "--negative" || arg == "-n") {
+      cli_req.negative_prompt = next_val();
+    } else if (arg == "--width" || arg == "-W") {
+      cli_req.width = std::stoi(next_val());
+    } else if (arg == "--height" || arg == "-H") {
+      cli_req.height = std::stoi(next_val());
+    } else if (arg == "--steps") {
+      cli_req.steps = std::stoi(next_val());
+    } else if (arg == "--cfg") {
+      cli_req.cfg_scale = std::stof(next_val());
+    } else if (arg == "--sampler") {
+      cli_req.sampler = betterdiff::pipelines::ParseSamplerName(next_val());
+    } else if (arg == "--seed" || arg == "-s") {
+      cli_req.seed = std::stoll(next_val());
+    } else if (arg == "--clip-skip") {
+      cli_req.clip_skip = std::stoi(next_val());
+    } else if (arg == "--teacache") {
+      cli_req.enable_teacache = true;
+    } else if (arg == "--teacache-thresh") {
+      cli_req.teacache_thresh = std::stof(next_val());
+    } else if (arg == "--host") {
+      srv_cfg.host = next_val();
+    } else if (arg == "--port") {
+      srv_cfg.port = static_cast<uint16_t>(std::stoi(next_val()));
+      serve_explicit = true;
+    } else if (arg == "--serve") {
+      serve_explicit = true;
+    } else if (arg == "--idle-unload-sec") {
+      srv_cfg.idle_unload_sec = static_cast<uint32_t>(std::stoul(next_val()));
+    } else if (arg == "--vram-reserve-mb") {
+      vram_reserve_mb = static_cast<size_t>(std::stoull(next_val()));
+    } else if (arg == "--max-vram-mb") {
+      max_vram_mb = static_cast<size_t>(std::stoull(next_val()));
+    } else if (arg == "--device") {
+      device_id = std::stoi(next_val());
+    } else {
+      std::cerr << "Unknown argument: " << arg << "\n";
+      PrintUsage(argv[0]);
+      return 1;
+    }
+  }
+
+  try {
+    betterdiff::core::VramArena::Config vcfg;
+    vcfg.device_id = device_id;
+    vcfg.os_reserve_bytes = vram_reserve_mb * 1024ULL * 1024ULL;
+    vcfg.max_cap_bytes = max_vram_mb * 1024ULL * 1024ULL;
+
+    betterdiff::core::VramArena vram(vcfg);
+    betterdiff::core::PinnedHostArena pinned;
+    betterdiff::core::ContextGuard guard(&vram, &pinned, /*reset_device_on_exit=*/true);
+    betterdiff::cuda::CudaContext ctx(device_id);
+
+    const auto snap = betterdiff::core::TelemetryMonitor::instance().sample(device_id);
+    std::cout << "[betterdiff] GPU: " << snap.gpu_name << " (sm_" << ctx.sm_version() << ") | "
+              << std::fixed << std::setprecision(2) << snap.vram_total_gb << " GB Total VRAM\n";
+
+    // Headless Single-Shot CLI Mode when -o / --output is provided without --serve
+    if (!cli_out_png.empty() && !serve_explicit) {
+      if (cli_req.model_path.empty()) {
+        std::cerr << "[betterdiff] Error: --model <checkpoint> is required with -o <out.png>\n";
+        return 1;
+      }
+
+      betterdiff::formats::ModelTensorStore store;
+      store.add_file(cli_req.model_path);
+      const auto info =
+          betterdiff::formats::ModelInspector::inspect_tensors(store.tensors(), cli_req.model_path);
+      std::cout << "[betterdiff] Loaded " << info.filename << " " << info.display_tag << " ("
+                << info.tensor_count << " tensors)\n";
+
+      betterdiff::formats::ModelTensorStore lora_store;
+      const betterdiff::formats::ModelTensorStore* lora_ptr = nullptr;
+      if (!cli_req.lora_path.empty()) {
+        lora_store.add_file(cli_req.lora_path);
+        lora_ptr = &lora_store;
+      }
+
+      auto pipe = betterdiff::pipelines::CreatePipelineForArch(info.arch, ctx, vram, pinned);
+      auto res = pipe->execute(
+          store, lora_ptr, cli_req, [](const betterdiff::pipelines::StepProgress& p) {
+            std::cout << "\r[betterdiff] Step " << p.step << "/" << p.total_steps << " ("
+                      << std::fixed << std::setprecision(2) << p.iterations_per_sec << " it/s)"
+                      << (p.teacache_skipped ? " [TeaCache skip]" : "               ")
+                      << std::flush;
+          });
+      std::cout << "\n";
+
+      if (!res.success) {
+        std::cerr << "[betterdiff] Generation failed: " << res.error_message << "\n";
+        return 1;
+      }
+
+      betterdiff::server::PngMetadata meta;
+      meta.prompt = cli_req.prompt;
+      meta.negative_prompt = cli_req.negative_prompt;
+      meta.sampler = betterdiff::pipelines::SamplerToString(cli_req.sampler);
+      meta.model_name = info.filename;
+      meta.steps = cli_req.steps;
+      meta.cfg_scale = cli_req.cfg_scale;
+      meta.seed = res.resolved_seed;
+      meta.width = res.width;
+      meta.height = res.height;
+      meta.teacache = cli_req.enable_teacache;
+
+      if (fs::path(cli_out_png).has_parent_path()) {
+        fs::create_directories(fs::path(cli_out_png).parent_path());
+      }
+      if (!betterdiff::server::PngEncoder::write_rgb8_to_file(cli_out_png, res.rgb8.data(),
+                                                              res.width, res.height, &meta)) {
+        std::cerr << "[betterdiff] Failed to write PNG output to: " << cli_out_png << "\n";
+        return 1;
+      }
+
+      std::cout << "[betterdiff] Saved " << cli_out_png << " (" << res.width << "x" << res.height
+                << ") in " << std::fixed << std::setprecision(1) << res.total_ms
+                << " ms [Stage1=" << res.stage1_encode_ms << "ms, Stage2=" << res.stage2_denoise_ms
+                << "ms (" << std::setprecision(2) << res.avg_it_per_sec
+                << " it/s), Stage3=" << std::setprecision(1) << res.stage3_vae_ms
+                << "ms, PeakArena=" << (res.peak_vram_arena_bytes / (1024 * 1024)) << " MB]\n";
+
+      store.close_all();
+      lora_store.close_all();
+      return 0;
+    }
+
+    // Studio Web UI + A1111 REST + 10 Hz WebSocket Server Mode
+    if (srv_cfg.models_dir.empty() && !srv_cfg.default_model_path.empty()) {
+      srv_cfg.models_dir = fs::path(srv_cfg.default_model_path).parent_path().string();
+    }
+
+    betterdiff::server::HttpWsServer server(srv_cfg, ctx, vram, pinned);
+    server.start();
+    std::cout << "[betterdiff] Studio UI & REST/WS API listening at http://" << srv_cfg.host << ":"
+              << server.bound_port() << "\n"
+              << "[betterdiff] Idle auto-unload: " << srv_cfg.idle_unload_sec
+              << "s | Press Ctrl+C for zero-leak shutdown.\n";
+    server.run_blocking();
+  } catch (const std::exception& ex) {
+    std::cerr << "[betterdiff] Fatal error: " << ex.what() << "\n";
+    return 1;
+  }
+  return 0;
+}

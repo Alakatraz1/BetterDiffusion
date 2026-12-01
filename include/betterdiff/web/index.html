@@ -1,0 +1,686 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BetterDiffusion Studio — Hardware-Native C++20/CUDA Engine</title>
+  <style>
+    :root {
+      --bg-root: #0b0e14;
+      --bg-panel: #121722;
+      --bg-card: #181f2e;
+      --bg-input: #0e131d;
+      --border: #253047;
+      --border-focus: #ff7b29;
+      --accent: #ff7b29;
+      --accent-hover: #ff924d;
+      --danger: #e5484d;
+      --success: #30a46c;
+      --text: #e6edf3;
+      --text-dim: #8b9bb4;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: var(--bg-root);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 13px;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+    header.topbar {
+      background: var(--bg-panel);
+      border-bottom: 1px solid var(--border);
+      padding: 10px 18px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 15px;
+      letter-spacing: 0.2px;
+    }
+    .brand-badge {
+      background: linear-gradient(135deg, #ff7b29, #ff4d00);
+      color: #fff;
+      font-size: 10px;
+      font-family: var(--mono);
+      padding: 2px 7px;
+      border-radius: 4px;
+      font-weight: 700;
+    }
+    .ckpt-controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex: 1;
+      max-width: 580px;
+    }
+    select, input[type="text"], input[type="number"], textarea {
+      background: var(--bg-input);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 10px;
+      font-family: inherit;
+      font-size: 13px;
+      outline: none;
+      transition: border-color 0.15s;
+    }
+    select:focus, input:focus, textarea:focus { border-color: var(--border-focus); }
+    #modelSelect { flex: 1; min-width: 220px; font-family: var(--mono); font-size: 12px; }
+    .btn {
+      background: var(--bg-card);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 12px;
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 12px;
+      transition: all 0.15s;
+      white-space: nowrap;
+    }
+    .btn:hover { border-color: var(--text-dim); background: #20293d; }
+    .btn-danger {
+      border-color: rgba(229, 72, 77, 0.45);
+      color: #ff8b8e;
+      background: rgba(229, 72, 77, 0.12);
+    }
+    .btn-danger:hover { background: rgba(229, 72, 77, 0.25); border-color: var(--danger); }
+    .telemetry-pill {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      background: #0a0e16;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 6px 14px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      color: #c9d5e8;
+    }
+    .ws-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--success);
+      box-shadow: 0 0 8px var(--success);
+    }
+    .ws-dot.offline { background: var(--danger); box-shadow: none; }
+    main.workspace {
+      display: grid;
+      grid-template-columns: minmax(380px, 46%) 1fr;
+      gap: 16px;
+      padding: 16px 18px;
+      flex: 1;
+    }
+    @media (max-width: 980px) {
+      main.workspace { grid-template-columns: 1fr; }
+    }
+    .panel {
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 15px;
+      display: flex;
+      flex-direction: column;
+      gap: 13px;
+    }
+    .field-group { display: flex; flex-direction: column; gap: 5px; }
+    .field-label {
+      display: flex;
+      justify-content: space-between;
+      color: var(--text-dim);
+      font-weight: 600;
+      font-size: 11.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.4px;
+    }
+    textarea { resize: vertical; line-height: 1.45; }
+    #posPrompt { min-height: 92px; }
+    #negPrompt { min-height: 58px; }
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    .slider-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .slider-row input[type="range"] { flex: 1; accent-color: var(--accent); cursor: pointer; }
+    .slider-row input[type="number"] { width: 72px; text-align: right; font-family: var(--mono); }
+    .preset-row { display: flex; gap: 6px; margin-top: 2px; }
+    .preset-btn {
+      flex: 1;
+      padding: 4px 8px;
+      font-size: 11px;
+      font-family: var(--mono);
+    }
+    .toggles-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 18px;
+      align-items: center;
+    }
+    label.toggle {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      cursor: pointer;
+      font-weight: 600;
+      user-select: none;
+    }
+    label.toggle input { accent-color: var(--accent); width: 15px; height: 15px; }
+    .primary-action {
+      display: flex;
+      gap: 10px;
+    }
+    #generateBtn {
+      flex: 1;
+      background: linear-gradient(180deg, #ff8538, #f26419);
+      color: #fff;
+      border: none;
+      border-radius: 8px;
+      padding: 13px 18px;
+      font-size: 15px;
+      font-weight: 700;
+      cursor: pointer;
+      box-shadow: 0 4px 16px rgba(242, 100, 25, 0.28);
+      transition: filter 0.15s, transform 0.05s;
+    }
+    #generateBtn:hover { filter: brightness(1.08); }
+    #generateBtn.interrupt-mode {
+      background: linear-gradient(180deg, #e5484d, #c92a2f);
+      box-shadow: 0 4px 16px rgba(229, 72, 77, 0.35);
+    }
+    .progress-wrap {
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      height: 24px;
+      position: relative;
+      overflow: hidden;
+    }
+    .progress-bar {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, #ff7b29, #ffb347);
+      transition: width 0.12s ease;
+    }
+    .progress-label {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 600;
+      text-shadow: 0 1px 3px rgba(0,0,0,0.9);
+    }
+    .viewport {
+      background: #080b10;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      min-height: 430px;
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      position: relative;
+      overflow: hidden;
+    }
+    #previewCanvas {
+      max-width: 100%;
+      max-height: 560px;
+      object-fit: contain;
+      border-radius: 4px;
+      image-rendering: auto;
+    }
+    .placeholder-msg {
+      position: absolute;
+      color: var(--text-dim);
+      font-family: var(--mono);
+      font-size: 12px;
+      text-align: center;
+      pointer-events: none;
+    }
+    .toolbar-row {
+      display: flex;
+      gap: 8px;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+    .meta-box {
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 10px;
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--text-dim);
+      min-height: 40px;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .gallery-strip {
+      display: flex;
+      gap: 8px;
+      overflow-x: auto;
+      padding-top: 4px;
+      min-height: 68px;
+    }
+    .gallery-thumb {
+      width: 64px;
+      height: 64px;
+      border-radius: 6px;
+      border: 2px solid var(--border);
+      object-fit: cover;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .gallery-thumb.active { border-color: var(--accent); }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span>BetterDiffusion</span>
+      <span class="brand-badge">C++20 / CUDA</span>
+    </div>
+
+    <div class="ckpt-controls">
+      <select id="modelSelect" title="Diffusion Checkpoint"></select>
+      <button class="btn" id="refreshModelsBtn" title="Rescan Models Directory">&#x21bb; Refresh</button>
+      <button class="btn btn-danger" id="unloadBtn" title="Unmap files & free 100% of VRAM slab">
+        Unload / Purge VRAM
+      </button>
+    </div>
+
+    <div class="telemetry-pill" id="telemetryPill">
+      <span class="ws-dot" id="wsDot"></span>
+      <span id="telemetryText">GPU: 0% | VRAM: 0.00 / 0.00 GB | PCIe: 0.00 GB/s | Temp: --°C</span>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- LEFT PANEL: Prompt & Sampling Controls -->
+    <section class="panel">
+      <div class="field-group">
+        <div class="field-label">
+          <span>Positive Prompt</span>
+          <span>Ctrl+Enter to Generate</span>
+        </div>
+        <textarea id="posPrompt" placeholder="masterpiece, cinematic alpine valley at golden hour, volumetric light, crisp details"></textarea>
+      </div>
+
+      <div class="field-group">
+        <div class="field-label"><span>Negative Prompt</span></div>
+        <textarea id="negPrompt" placeholder="blurry, watermark, low quality, deformed, artifacts"></textarea>
+      </div>
+
+      <div class="grid-2">
+        <div class="field-group">
+          <div class="field-label"><span>Sampler</span></div>
+          <select id="samplerSelect">
+            <option value="Euler">Euler</option>
+            <option value="DPM++ 2M Karras">DPM++ 2M Karras</option>
+            <option value="FlowMatch Euler">FlowMatch Euler</option>
+            <option value="LCM">LCM</option>
+          </select>
+        </div>
+        <div class="field-group">
+          <div class="field-label"><span>Sampling Steps</span></div>
+          <div class="slider-row">
+            <input type="range" id="stepsRange" min="1" max="80" value="20" />
+            <input type="number" id="stepsNum" min="1" max="150" value="20" />
+          </div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="field-group">
+          <div class="field-label"><span>CFG Scale</span></div>
+          <div class="slider-row">
+            <input type="range" id="cfgRange" min="1" max="20" step="0.5" value="7.0" />
+            <input type="number" id="cfgNum" min="1" max="30" step="0.5" value="7.0" />
+          </div>
+        </div>
+        <div class="field-group">
+          <div class="field-label"><span>Seed (-1 = Random)</span></div>
+          <div class="slider-row">
+            <input type="number" id="seedInput" value="-1" style="flex:1; text-align:left;" />
+            <button class="btn" id="randSeedBtn" title="Random Seed (-1)">🎲</button>
+            <button class="btn" id="reuseSeedBtn" title="Reuse Last Resolved Seed">♻</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="field-group">
+          <div class="field-label"><span>Width (px)</span></div>
+          <div class="slider-row">
+            <input type="range" id="widthRange" min="256" max="2048" step="64" value="512" />
+            <input type="number" id="widthNum" min="256" max="2048" step="64" value="512" />
+          </div>
+        </div>
+        <div class="field-group">
+          <div class="field-label"><span>Height (px)</span></div>
+          <div class="slider-row">
+            <input type="range" id="heightRange" min="256" max="2048" step="64" value="512" />
+            <input type="number" id="heightNum" min="256" max="2048" step="64" value="512" />
+          </div>
+        </div>
+      </div>
+
+      <div class="preset-row">
+        <button class="btn preset-btn" data-w="512" data-h="512">1:1 (512×512)</button>
+        <button class="btn preset-btn" data-w="1024" data-h="1024">1:1 (1024×1024)</button>
+        <button class="btn preset-btn" data-w="1024" data-h="576">16:9 (1024×576)</button>
+        <button class="btn preset-btn" data-w="576" data-h="1024">9:16 (576×1024)</button>
+      </div>
+
+      <div class="toggles-card">
+        <label class="toggle" title="Adaptive Residual L1 Step-Skipping (~35-45% speedup)">
+          <input type="checkbox" id="teaCacheToggle" />
+          <span>Turbo Cache (TeaCache)</span>
+        </label>
+        <label class="toggle" title="Stream asynchronous D2H latent previews over WebSocket">
+          <input type="checkbox" id="livePreviewToggle" checked />
+          <span>Live Latent Preview</span>
+        </label>
+      </div>
+
+      <div class="grid-2">
+        <div class="field-group">
+          <div class="field-label"><span>LoRA Adapter (Zero-VRAM Host Fusion)</span></div>
+          <select id="loraSelect">
+            <option value="">None</option>
+          </select>
+        </div>
+        <div class="field-group">
+          <div class="field-label"><span>LoRA Strength</span></div>
+          <div class="slider-row">
+            <input type="range" id="loraRange" min="0" max="2" step="0.05" value="1.0" />
+            <input type="number" id="loraNum" min="0" max="2" step="0.05" value="1.0" />
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- RIGHT PANEL: Generate/Interrupt, Live Latent Canvas, Metadata & Gallery -->
+    <section class="panel">
+      <div class="primary-action">
+        <button id="generateBtn">Generate (Ctrl+Enter)</button>
+      </div>
+
+      <div class="progress-wrap">
+        <div class="progress-bar" id="progressBar"></div>
+        <div class="progress-label" id="progressLabel">Idle — Ready</div>
+      </div>
+
+      <div class="viewport">
+        <div class="placeholder-msg" id="placeholderMsg">
+          Zero-Compute CPU · 3-Stage VRAM Arena · Async PCIe Ping-Pong<br/>
+          Press Generate or Ctrl+Enter
+        </div>
+        <canvas id="previewCanvas" width="512" height="512" style="display:none;"></canvas>
+      </div>
+
+      <div class="toolbar-row">
+        <div style="display:flex; gap:8px;">
+          <button class="btn" id="downloadBtn" disabled>Download PNG</button>
+          <button class="btn" id="copyMetaBtn" disabled>Copy Metadata</button>
+        </div>
+        <span id="perfSummary" style="font-family:var(--mono); font-size:11.5px; color:var(--text-dim);"></span>
+      </div>
+
+      <div class="meta-box" id="metaBox">No generation metadata yet.</div>
+
+      <div class="field-group">
+        <div class="field-label"><span>Session Gallery</span></div>
+        <div class="gallery-strip" id="galleryStrip"></div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    (() => {
+      const $ = (id) => document.getElementById(id);
+      let isGenerating = false;
+      let lastResolvedSeed = -1;
+      let currentImageDataUrl = "";
+      let currentMetadataText = "";
+
+      function bindSliderPair(rangeId, numId) {
+        const r = $(rangeId), n = $(numId);
+        r.addEventListener("input", () => { n.value = r.value; });
+        n.addEventListener("change", () => { r.value = n.value; });
+      }
+      bindSliderPair("stepsRange", "stepsNum");
+      bindSliderPair("cfgRange", "cfgNum");
+      bindSliderPair("widthRange", "widthNum");
+      bindSliderPair("heightRange", "heightNum");
+      bindSliderPair("loraRange", "loraNum");
+
+      document.querySelectorAll(".preset-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          $("widthRange").value = $("widthNum").value = btn.dataset.w;
+          $("heightRange").value = $("heightNum").value = btn.dataset.h;
+        });
+      });
+
+      $("randSeedBtn").addEventListener("click", () => { $("seedInput").value = "-1"; });
+      $("reuseSeedBtn").addEventListener("click", () => {
+        if (lastResolvedSeed >= 0) $("seedInput").value = String(lastResolvedSeed);
+      });
+
+      async function loadModels() {
+        try {
+          const res = await fetch("/api/models");
+          const data = await res.json();
+          const sel = $("modelSelect");
+          sel.innerHTML = "";
+          if (!data.checkpoints || data.checkpoints.length === 0) {
+            const opt = document.createElement("option");
+            opt.value = "";
+            opt.textContent = "No checkpoints found in --models-dir";
+            sel.appendChild(opt);
+          } else {
+            data.checkpoints.forEach((m) => {
+              const opt = document.createElement("option");
+              opt.value = m.path;
+              opt.textContent = `${m.filename} ${m.tag} (${m.size_mb} MB)`;
+              if (m.path === data.active_model) opt.selected = true;
+              sel.appendChild(opt);
+            });
+          }
+
+          const lsel = $("loraSelect");
+          lsel.innerHTML = '<option value="">None</option>';
+          (data.loras || []).forEach((l) => {
+            const opt = document.createElement("option");
+            opt.value = l.path;
+            opt.textContent = l.filename;
+            lsel.appendChild(opt);
+          });
+        } catch (err) {
+          console.error("Failed to fetch models:", err);
+        }
+      }
+
+      function drawBase64ToCanvas(b64) {
+        const img = new Image();
+        img.onload = () => {
+          const canvas = $("previewCanvas");
+          canvas.width = img.width;
+          canvas.height = img.height;
+          const ctx = canvas.getContext("2d");
+          ctx.drawImage(img, 0, 0);
+          canvas.style.display = "block";
+          $("placeholderMsg").style.display = "none";
+        };
+        img.src = "data:image/png;base64," + b64;
+      }
+
+      function connectWebSocket() {
+        const proto = location.protocol === "https:" ? "wss:" : "ws:";
+        const ws = new WebSocket(`${proto}//${location.host}/ws`);
+        ws.onopen = () => { $("wsDot").classList.remove("offline"); };
+        ws.onclose = () => {
+          $("wsDot").classList.add("offline");
+          setTimeout(connectWebSocket, 1500);
+        };
+        ws.onmessage = (ev) => {
+          try {
+            const msg = JSON.parse(ev.data);
+            if (msg.type === "telemetry") {
+              $("telemetryText").textContent =
+                `GPU: ${msg.gpu_util}% | VRAM: ${msg.vram_used_gb.toFixed(2)} / ${msg.vram_total_gb.toFixed(2)} GB | PCIe: ${msg.pcie_gbs.toFixed(2)} GB/s | Temp: ${msg.temp_c}°C`;
+            } else if (msg.type === "progress") {
+              const pct = Math.min(100, Math.round((msg.step / Math.max(1, msg.total_steps)) * 100));
+              $("progressBar").style.width = `${pct}%`;
+              const tcNote = msg.teacache_skipped ? " [TeaCache ⚡]" : "";
+              $("progressLabel").textContent =
+                `Step ${msg.step} / ${msg.total_steps} (${pct}%) · ${msg.it_s.toFixed(2)} it/s${tcNote}`;
+              if (msg.preview_b64) {
+                drawBase64ToCanvas(msg.preview_b64);
+              }
+            }
+          } catch (_) {}
+        };
+      }
+
+      async function triggerGenerateOrInterrupt() {
+        if (isGenerating) {
+          await fetch("/api/interrupt", { method: "POST" });
+          $("progressLabel").textContent = "Aborting in-flight step...";
+          return;
+        }
+
+        isGenerating = true;
+        const btn = $("generateBtn");
+        btn.textContent = "Interrupt (Stop Mid-Step)";
+        btn.classList.add("interrupt-mode");
+        $("progressBar").style.width = "2%";
+        $("progressLabel").textContent = "Stage 1: Encoding Prompt...";
+
+        const payload = {
+          model: $("modelSelect").value,
+          prompt: $("posPrompt").value,
+          negative_prompt: $("negPrompt").value,
+          sampler_name: $("samplerSelect").value,
+          steps: parseInt($("stepsNum").value, 10) || 20,
+          cfg_scale: parseFloat($("cfgNum").value) || 7.0,
+          width: parseInt($("widthNum").value, 10) || 512,
+          height: parseInt($("heightNum").value, 10) || 512,
+          seed: parseInt($("seedInput").value, 10),
+          teacache: $("teaCacheToggle").checked,
+          live_preview: $("livePreviewToggle").checked,
+          lora: $("loraSelect").value,
+          lora_strength: parseFloat($("loraNum").value) || 1.0
+        };
+
+        try {
+          const res = await fetch("/api/generate", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload)
+          });
+          const data = await res.json();
+          if (data.error) {
+            $("progressLabel").textContent = `Error: ${data.error}`;
+          } else if (data.aborted) {
+            $("progressBar").style.width = "0%";
+            $("progressLabel").textContent = "Interrupted — Arena Cleaned";
+          } else if (data.images && data.images.length > 0) {
+            const b64 = data.images[0];
+            currentImageDataUrl = "data:image/png;base64," + b64;
+            currentMetadataText = data.info || "";
+            lastResolvedSeed = data.seed;
+            drawBase64ToCanvas(b64);
+
+            $("progressBar").style.width = "100%";
+            const m = data.metrics || {};
+            $("progressLabel").textContent =
+              `Done in ${(m.total_ms / 1000).toFixed(2)}s (${(m.it_s || 0).toFixed(2)} it/s)`;
+            $("perfSummary").textContent =
+              `Encode: ${(m.stage1_ms || 0).toFixed(0)}ms${m.prompt_cache_hit ? " (cached)" : ""} · Denoise: ${(m.stage2_ms || 0).toFixed(0)}ms · VAE: ${(m.stage3_ms || 0).toFixed(0)}ms`;
+            $("metaBox").textContent = currentMetadataText;
+            $("downloadBtn").disabled = false;
+            $("copyMetaBtn").disabled = false;
+
+            const thumb = document.createElement("img");
+            thumb.src = currentImageDataUrl;
+            thumb.className = "gallery-thumb active";
+            const savedMeta = currentMetadataText;
+            const savedUrl = currentImageDataUrl;
+            thumb.addEventListener("click", () => {
+              document.querySelectorAll(".gallery-thumb").forEach(t => t.classList.remove("active"));
+              thumb.classList.add("active");
+              currentImageDataUrl = savedUrl;
+              currentMetadataText = savedMeta;
+              $("metaBox").textContent = savedMeta;
+              drawBase64ToCanvas(savedUrl.split(",")[1]);
+            });
+            document.querySelectorAll(".gallery-thumb").forEach(t => t.classList.remove("active"));
+            $("galleryStrip").prepend(thumb);
+          }
+        } catch (err) {
+          $("progressLabel").textContent = `Network error: ${err.message}`;
+        } finally {
+          isGenerating = false;
+          btn.textContent = "Generate (Ctrl+Enter)";
+          btn.classList.remove("interrupt-mode");
+        }
+      }
+
+      $("generateBtn").addEventListener("click", triggerGenerateOrInterrupt);
+      $("refreshModelsBtn").addEventListener("click", loadModels);
+      $("unloadBtn").addEventListener("click", async () => {
+        await fetch("/api/unload", { method: "POST" });
+        $("progressBar").style.width = "0%";
+        $("progressLabel").textContent = "VRAM Purged — 0 MB Model Footprint";
+      });
+
+      $("downloadBtn").addEventListener("click", () => {
+        if (!currentImageDataUrl) return;
+        const a = document.createElement("a");
+        a.href = currentImageDataUrl;
+        a.download = `betterdiff_s${lastResolvedSeed >= 0 ? lastResolvedSeed : "img"}.png`;
+        a.click();
+      });
+
+      $("copyMetaBtn").addEventListener("click", async () => {
+        if (!currentMetadataText) return;
+        await navigator.clipboard.writeText(currentMetadataText);
+        $("copyMetaBtn").textContent = "Copied!";
+        setTimeout(() => { $("copyMetaBtn").textContent = "Copy Metadata"; }, 1200);
+      });
+
+      window.addEventListener("keydown", (e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+          e.preventDefault();
+          triggerGenerateOrInterrupt();
+        }
+      });
+
+      loadModels();
+      connectWebSocket();
+    })();
+  </script>
+</body>
+</html>

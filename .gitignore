@@ -1,0 +1,50 @@
+# Build directories
+build/
+build-*/
+cmake-build-*/
+out/
+bin/
+lib/
+
+# Model checkpoints & weights (never commit inside repo)
+models/
+checkpoints/
+loras/
+vae/
+text_encoders/
+*.gguf
+*.safetensors
+*.ckpt
+*.pt
+*.pth
+*.bin
+*.onnx
+
+# Generated outputs & caches
+outputs/
+*.png
+*.jpg
+*.jpeg
+*.webp
+.cache/
+
+# Benchmark & profiling artifacts
+*.nsys-rep
+*.qdrep
+*.ncu-rep
+perf.data*
+
+# Python / external tools (strictly forbidden in repo)
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Editor / OS files
+.vscode/
+.idea/
+.clangd/
+compile_commands.json
+.DS_Store
+Thumbs.db
+*~

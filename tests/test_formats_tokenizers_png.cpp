@@ -1,0 +1,156 @@
+#include "betterdiff/core/thread_pool.hpp"
+#include "betterdiff/cuda/kernels_quant.cuh"
+#include "betterdiff/formats/gguf_parser.hpp"
+#include "betterdiff/formats/model_inspector.hpp"
+#include "betterdiff/formats/safetensors_parser.hpp"
+#include "betterdiff/server/http_ws_server.hpp"
+#include "betterdiff/server/png_encoder.hpp"
+#include "betterdiff/tokenizers/bpe_tokenizer.hpp"
+#include "betterdiff/tokenizers/spm_tokenizer.hpp"
+
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <iostream>
+#include <stdexcept>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+#define BD_ASSERT(cond, msg)                                                                  \
+  do {                                                                                        \
+    if (!(cond)) {                                                                            \
+      std::cerr << "[FAIL] " << __FILE__ << ":" << __LINE__ << " — " << (msg) << std::endl;  \
+      return 1;                                                                               \
+    }                                                                                         \
+  } while (0)
+
+int main() {
+  const fs::path tmp_dir = fs::temp_directory_path() / "betterdiff_unit_formats";
+  fs::create_directories(tmp_dir);
+
+  // 1. Test Zero-Copy GGUF v3 Write + mmap Parse + Quantization Roundtrip
+  {
+    std::vector<float> orig_w(512);
+    for (int i = 0; i < 512; ++i) {
+      orig_w[i] = std::sin(static_cast<float>(i) * 0.07f) * 1.5f;
+    }
+    std::vector<betterdiff::cuda::BlockQ4_K> q4k_w(2);
+    betterdiff::cuda::QuantizeRowQ4_K(orig_w.data(), q4k_w.data(), 512);
+
+    const std::string gguf_path = (tmp_dir / "test_flux.gguf").string();
+    betterdiff::formats::GgufParser::write_gguf_v3(
+        gguf_path, {{"general.architecture", "flux"}},
+        {{"double_blocks.0.img_attn.qkv.weight", betterdiff::formats::WeightDType::Q4_K, {2, 256},
+          q4k_w.data(), q4k_w.size() * sizeof(betterdiff::cuda::BlockQ4_K)},
+         {"single_blocks.0.linear1.weight", betterdiff::formats::WeightDType::Q4_K, {2, 256},
+          q4k_w.data(), q4k_w.size() * sizeof(betterdiff::cuda::BlockQ4_K)},
+         {"img_in.weight", betterdiff::formats::WeightDType::F32, {32, 16}, orig_w.data(),
+          512 * sizeof(float)}});
+
+    betterdiff::formats::GgufParser parser;
+    parser.open(gguf_path);
+    BD_ASSERT(parser.version() == 3, "GGUF version must be 3");
+    BD_ASSERT(parser.get_string("general.architecture") == "flux", "GGUF string metadata mismatch");
+    BD_ASSERT(parser.tensors().size() == 3, "GGUF tensor count mismatch");
+
+    const auto* t = parser.find_tensor("double_blocks.0.img_attn.qkv.weight");
+    BD_ASSERT(t != nullptr, "GGUF tensor lookup failed");
+    BD_ASSERT(t->shape.size() == 2 && t->shape[0] == 2 && t->shape[1] == 256,
+              "GGUF reversed->PyTorch shape normalization failed");
+
+    auto insp = betterdiff::formats::ModelInspector::inspect_file(gguf_path);
+    BD_ASSERT(insp.arch == betterdiff::formats::ModelArch::FLUX_1, "ModelInspector FLUX.1 failed");
+    parser.close();
+  }
+
+  // 2. Test Zero-Copy Safetensors Write + JSON Header Parse + Inspector
+  {
+    std::vector<uint16_t> fp16_w(2048);
+    for (int i = 0; i < 2048; ++i) {
+      fp16_w[i] = betterdiff::cuda::FloatToFp16Bits(static_cast<float>(i % 17) * 0.1f);
+    }
+    const std::string st_path = (tmp_dir / "test_sdxl.safetensors").string();
+    betterdiff::formats::SafetensorsParser::write_safetensors(
+        st_path, {{"format", "pt"}},
+        {{"model.diffusion_model.input_blocks.0.0.weight", betterdiff::formats::WeightDType::F16,
+          {32, 4, 3, 3}, fp16_w.data(), 32 * 4 * 3 * 3 * sizeof(uint16_t)},
+         {"model.diffusion_model.label_emb.0.0.weight", betterdiff::formats::WeightDType::F16,
+          {32, 64}, fp16_w.data(), 32 * 64 * sizeof(uint16_t)}});
+
+    betterdiff::formats::SafetensorsParser st;
+    st.open(st_path);
+    BD_ASSERT(st.tensors().size() == 2, "Safetensors tensor count mismatch");
+    const auto* t = st.find_tensor("model.diffusion_model.label_emb.0.0.weight");
+    BD_ASSERT(t != nullptr && t->dtype == betterdiff::formats::WeightDType::F16,
+              "Safetensors dtype mismatch");
+
+    auto insp = betterdiff::formats::ModelInspector::inspect_file(st_path);
+    BD_ASSERT(insp.arch == betterdiff::formats::ModelArch::SDXL, "ModelInspector SDXL failed");
+    BD_ASSERT(insp.display_tag == "[SDXL FP16]", "ModelInspector display_tag mismatch");
+    st.close();
+  }
+
+  // 3. Test Scratch BPE & SentencePiece Viterbi Tokenizers
+  {
+    betterdiff::tokenizers::BpeTokenizer clip_tok(betterdiff::tokenizers::BpeFlavor::CLIP);
+    clip_tok.init_synthetic_fallback();
+    auto enc = clip_tok.encode("a (golden:1.3) sunset", 77);
+    BD_ASSERT(enc.ids.size() == 77, "CLIP sequence must pad to 77 tokens");
+    BD_ASSERT(enc.ids.front() == 49406, "CLIP BOS must be 49406");
+    bool saw_weighted = false;
+    for (float w : enc.weights) {
+      if (std::fabs(w - 1.3f) < 1e-4f) saw_weighted = true;
+    }
+    BD_ASSERT(saw_weighted, "CLIP A1111 prompt emphasis weight parsing failed");
+
+    betterdiff::tokenizers::SpmTokenizer spm_tok;
+    spm_tok.init_synthetic_fallback();
+    auto t5_ids = spm_tok.encode("cinematic portrait", 64, true);
+    BD_ASSERT(t5_ids.size() == 64, "T5 sequence must pad to 64");
+  }
+
+  // 4. Test Scratch DEFLATE + PNG Chunk Encoder + RFC-6455 WebSocket SHA-1 Accept Key
+  {
+    std::vector<uint8_t> rgb(64 * 64 * 3);
+    for (size_t i = 0; i < rgb.size(); ++i) rgb[i] = static_cast<uint8_t>((i * 13) & 0xFF);
+    betterdiff::server::PngMetadata meta;
+    meta.prompt = "unit test prompt";
+    meta.seed = 12345;
+    meta.width = 64;
+    meta.height = 64;
+
+    auto png = betterdiff::server::PngEncoder::encode_rgb8_to_memory(rgb.data(), 64, 64, &meta);
+    BD_ASSERT(png.size() > 64, "PNG output unexpectedly empty");
+    static constexpr uint8_t kSig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+    BD_ASSERT(std::memcmp(png.data(), kSig, 8) == 0, "Invalid PNG magic header");
+    const std::string png_str(reinterpret_cast<const char*>(png.data()), png.size());
+    BD_ASSERT(png_str.find("IHDR") != std::string::npos, "Missing IHDR chunk");
+    BD_ASSERT(png_str.find("tEXtparameters") != std::string::npos, "Missing tEXt parameters chunk");
+    BD_ASSERT(png_str.find("unit test prompt") != std::string::npos, "Missing embedded prompt");
+    BD_ASSERT(png_str.find("IDAT") != std::string::npos, "Missing IDAT chunk");
+    BD_ASSERT(png_str.find("IEND") != std::string::npos, "Missing IEND chunk");
+
+    // Official RFC-6455 Section 1.3 WebSocket handshake test vector
+    const std::string ws_accept =
+        betterdiff::server::ComputeWebSocketAcceptKey("dGhlIHNhbXBsZSBub25jZQ==");
+    BD_ASSERT(ws_accept == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=",
+              "RFC-6455 WebSocket SHA-1 Accept key mismatch");
+  }
+
+  // 5. Test Lock-Free ThreadPool parallel_for correctness
+  {
+    std::vector<int> vals(1000, 0);
+    betterdiff::core::ThreadPool::global().parallel_for(0, vals.size(), [&](size_t a, size_t b) {
+      for (size_t i = a; i < b; ++i) vals[i] = static_cast<int>(i * 2 + 1);
+    });
+    for (size_t i = 0; i < vals.size(); ++i) {
+      BD_ASSERT(vals[i] == static_cast<int>(i * 2 + 1), "ThreadPool parallel_for mismatch");
+    }
+  }
+
+  fs::remove_all(tmp_dir);
+  std::cout << "[PASS] All GGUF/Safetensors/Inspector/Tokenizer/PNG/WebSocket/ThreadPool tests!\n";
+  return 0;
+}

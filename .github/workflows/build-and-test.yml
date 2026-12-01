@@ -1,0 +1,45 @@
+name: Build, Format & Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  lint-and-build:
+    name: C++20 / CUDA Build & Formatting Check
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Install clang-format & Build Essentials
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-format ninja-build cmake g++
+
+      - name: Verify Code Formatting (clang-format)
+        run: |
+          find include/betterdiff src tests \
+            \( -name '*.hpp' -o -name '*.cuh' -o -name '*.cpp' -o -name '*.cu' \) \
+            -print0 | xargs -0 clang-format --dry-run --Werror
+
+      - name: Install CUDA Toolkit
+        uses: Jimver/cuda-toolkit@v0.2.22
+        with:
+          cuda: '12.6.3'
+          sub-packages: '["nvcc", "cudart", "culibos", "nvml_dev"]'
+
+      - name: Configure CMake (Release)
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBETTERDIFF_BUILD_TESTS=ON
+
+      - name: Compile betterdiff & Unit Tests
+        run: cmake --build build -j $(nproc)
+
+      - name: Run Host/Parser/Format Unit Tests
+        run: ctest --test-dir build --output-on-failure -L host_safe
