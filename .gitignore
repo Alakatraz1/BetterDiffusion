@@ -7,10 +7,10 @@ bin/
 lib/
 
 # Model checkpoints & weights (never commit inside repo)
-checkpoints/
-loras/
-vae/
-text_encoders/
+/checkpoints/
+/loras/
+/vae/
+/text_encoders/
 *.gguf
 *.safetensors
 *.ckpt
