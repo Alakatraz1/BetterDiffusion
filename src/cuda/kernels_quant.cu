@@ -719,16 +719,218 @@ __global__ void FusedQuantGemvKernel(const InT* __restrict__ A, const uint8_t* _
 }
 
 // ============================================================================
-// Tensor Core WMMA Fused Dequantization GEMM Kernel (BM=64, BN=64, BK=32)
-//   4 Warps (128 threads/CTA), each warp computes a 32x32 output tile via 2x2 WMMA 16x16x16.
+// Hyper-Optimized Tensor Core WMMA Fused Dequantization GEMM Kernel
+//   BM=128, BN=64, BK=32 | 8 Warps (256 threads/CTA) | 4x2 warp grid (32x32/warp)
+//   - Compile-time specialized WeightDType (zero inner-loop switch branches)
+//   - Vectorized 128-bit (uint4) coalesced loads & shared stores
+//   - Per-sub-block scale hoisting for Q4_K / Q5_K / Q6_K / Q8_0 (8x fewer scale decodes)
+//   - Register-pipelined double-buffered shared memory (1 __syncthreads() per BK tile)
 // ============================================================================
 
-template <typename InT, typename OutT>
-__global__ __launch_bounds__(128, 3) void FusedQuantWmmaGemmKernel(
-    const InT* __restrict__ A, const uint8_t* __restrict__ B, formats::WeightDType b_dtype,
+template <typename InT>
+__device__ __forceinline__ uint4 LoadA8Halfs(const InT* __restrict__ A, int gm, int gk, int M,
+                                             int K) {
+  __half vals[8];
+  if (gm < M) {
+    if constexpr (std::is_same_v<InT, __half>) {
+      if (gk + 8 <= K && ((K & 7) == 0)) {
+        return *reinterpret_cast<const uint4*>(A + static_cast<int64_t>(gm) * K + gk);
+      }
+      #pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        vals[j] = (gk + j < K) ? A[static_cast<int64_t>(gm) * K + gk + j] : __float2half(0.0f);
+      }
+    } else {
+      if (gk + 8 <= K && ((K & 3) == 0)) {
+        const float4 f0 = *reinterpret_cast<const float4*>(A + static_cast<int64_t>(gm) * K + gk);
+        const float4 f1 =
+            *reinterpret_cast<const float4*>(A + static_cast<int64_t>(gm) * K + gk + 4);
+        vals[0] = __float2half(f0.x);
+        vals[1] = __float2half(f0.y);
+        vals[2] = __float2half(f0.z);
+        vals[3] = __float2half(f0.w);
+        vals[4] = __float2half(f1.x);
+        vals[5] = __float2half(f1.y);
+        vals[6] = __float2half(f1.z);
+        vals[7] = __float2half(f1.w);
+      } else {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          vals[j] = (gk + j < K) ? __float2half(A[static_cast<int64_t>(gm) * K + gk + j])
+                                 : __float2half(0.0f);
+        }
+      }
+    }
+  } else {
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) vals[j] = __float2half(0.0f);
+  }
+  uint4 out;
+  memcpy(&out, vals, 16);
+  return out;
+}
+
+template <formats::WeightDType kDType>
+__device__ __forceinline__ uint4 LoadDequantB8Halfs(const uint8_t* __restrict__ B,
+                                                    formats::WeightDType runtime_dtype, int gn,
+                                                    int gk, int N, int K) {
+  __half vals[8];
+  if (gn >= N || gk >= K) {
+    uint4 z{0, 0, 0, 0};
+    return z;
+  }
+
+  if constexpr (kDType == formats::WeightDType::F16) {
+    if (gk + 8 <= K && ((K & 7) == 0)) {
+      return *reinterpret_cast<const uint4*>(reinterpret_cast<const __half*>(B) +
+                                             static_cast<int64_t>(gn) * K + gk);
+    }
+    const __half* row = reinterpret_cast<const __half*>(B) + static_cast<int64_t>(gn) * K;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) vals[j] = (gk + j < K) ? row[gk + j] : __float2half(0.0f);
+  } else if constexpr (kDType == formats::WeightDType::BF16) {
+    const uint16_t* row = reinterpret_cast<const uint16_t*>(B) + static_cast<int64_t>(gn) * K;
+    if (gk + 8 <= K && ((K & 7) == 0)) {
+      uint4 raw = *reinterpret_cast<const uint4*>(row + gk);
+      uint16_t b16[8];
+      memcpy(b16, &raw, 16);
+      #pragma unroll
+      for (int j = 0; j < 8; ++j) vals[j] = __float2half(DecodeBf16Bits(b16[j]));
+    } else {
+      #pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        vals[j] = (gk + j < K) ? __float2half(DecodeBf16Bits(row[gk + j])) : __float2half(0.0f);
+      }
+    }
+  } else if constexpr (kDType == formats::WeightDType::F32) {
+    const float* row = reinterpret_cast<const float*>(B) + static_cast<int64_t>(gn) * K;
+    if (gk + 8 <= K && ((K & 3) == 0)) {
+      float4 f0 = *reinterpret_cast<const float4*>(row + gk);
+      float4 f1 = *reinterpret_cast<const float4*>(row + gk + 4);
+      vals[0] = __float2half(f0.x);
+      vals[1] = __float2half(f0.y);
+      vals[2] = __float2half(f0.z);
+      vals[3] = __float2half(f0.w);
+      vals[4] = __float2half(f1.x);
+      vals[5] = __float2half(f1.y);
+      vals[6] = __float2half(f1.z);
+      vals[7] = __float2half(f1.w);
+    } else {
+      #pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        vals[j] = (gk + j < K) ? __float2half(row[gk + j]) : __float2half(0.0f);
+      }
+    }
+  } else if constexpr (kDType == formats::WeightDType::FP8_E4M3) {
+    const uint8_t* row = B + static_cast<int64_t>(gn) * K;
+    if (gk + 8 <= K && ((K & 7) == 0)) {
+      uint2 raw = *reinterpret_cast<const uint2*>(row + gk);
+      uint8_t b8[8];
+      memcpy(b8, &raw, 8);
+      #pragma unroll
+      for (int j = 0; j < 8; ++j) vals[j] = __float2half(DecodeFp8E4M3Byte(b8[j]));
+    } else {
+      #pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        vals[j] = (gk + j < K) ? __float2half(DecodeFp8E4M3Byte(row[gk + j])) : __float2half(0.0f);
+      }
+    }
+  } else if constexpr (kDType == formats::WeightDType::Q8_0) {
+    const int blocks_per_row = K >> 5;
+    const BlockQ8_0* blk = reinterpret_cast<const BlockQ8_0*>(B) +
+                           static_cast<int64_t>(gn) * blocks_per_row + (gk >> 5);
+    const float d = DecodeFp16Bits(blk->d);
+    const int base = gk & 31;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      vals[j] = __float2half(d * static_cast<float>(blk->qs[base + j]));
+    }
+  } else if constexpr (kDType == formats::WeightDType::Q4_K) {
+    const int blocks_per_row = K >> 8;
+    const BlockQ4_K* blk = reinterpret_cast<const BlockQ4_K*>(B) +
+                           static_cast<int64_t>(gn) * blocks_per_row + (gk >> 8);
+    const float d = DecodeFp16Bits(blk->d);
+    const float dmin = DecodeFp16Bits(blk->dmin);
+    const int sub = gk & 255;
+    const int chunk = sub >> 6;
+    const int is_high = (sub >> 5) & 1;
+    const int l = sub & 31;
+    uint8_t sc = 0, m = 0;
+    GetScaleMinK4(2 * chunk + is_high, blk->scales, &sc, &m);
+    const float ds = d * static_cast<float>(sc);
+    const float dm = dmin * static_cast<float>(m);
+    const uint8_t* qs = blk->qs + chunk * 32 + l;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const uint8_t qb = qs[j];
+      const int q = is_high ? (qb >> 4) : (qb & 0x0F);
+      vals[j] = __float2half(ds * static_cast<float>(q) - dm);
+    }
+  } else if constexpr (kDType == formats::WeightDType::Q5_K) {
+    const int blocks_per_row = K >> 8;
+    const BlockQ5_K* blk = reinterpret_cast<const BlockQ5_K*>(B) +
+                           static_cast<int64_t>(gn) * blocks_per_row + (gk >> 8);
+    const float d = DecodeFp16Bits(blk->d);
+    const float dmin = DecodeFp16Bits(blk->dmin);
+    const int sub = gk & 255;
+    const int chunk = sub >> 6;
+    const int is_high = (sub >> 5) & 1;
+    const int l = sub & 31;
+    uint8_t sc = 0, m = 0;
+    GetScaleMinK4(2 * chunk + is_high, blk->scales, &sc, &m);
+    const float ds = d * static_cast<float>(sc);
+    const float dm = dmin * static_cast<float>(m);
+    const int hbit = 2 * chunk + is_high;
+    const uint8_t* qs = blk->qs + chunk * 32 + l;
+    const uint8_t* qh = blk->qh + l;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const uint8_t qb = qs[j];
+      const int ql = is_high ? (qb >> 4) : (qb & 0x0F);
+      const int h = ((qh[j] >> hbit) & 1) ? 16 : 0;
+      vals[j] = __float2half(ds * static_cast<float>(ql + h) - dm);
+    }
+  } else if constexpr (kDType == formats::WeightDType::Q6_K) {
+    const int blocks_per_row = K >> 8;
+    const BlockQ6_K* blk = reinterpret_cast<const BlockQ6_K*>(B) +
+                           static_cast<int64_t>(gn) * blocks_per_row + (gk >> 8);
+    const float d = DecodeFp16Bits(blk->d);
+    const int sub = gk & 255;
+    const int half = sub >> 7;
+    const int q_idx = (sub >> 5) & 3;
+    const int l = sub & 31;
+    const int is = l >> 4;
+    const float scale = d * static_cast<float>(blk->scales[half * 8 + is + q_idx * 2]);
+    const uint8_t* ql_ptr = blk->ql + half * 64 + ((q_idx & 1) ? 32 : 0) + l;
+    const uint8_t* qh_ptr = blk->qh + half * 32 + l;
+    const int qh_shift = q_idx * 2;
+    const bool ql_hi = (q_idx >= 2);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int ql_val = ql_hi ? (ql_ptr[j] >> 4) : (ql_ptr[j] & 0x0F);
+      const int qh_val = (qh_ptr[j] >> qh_shift) & 3;
+      const int q = (ql_val | (qh_val << 4)) - 32;
+      vals[j] = __float2half(scale * static_cast<float>(q));
+    }
+  } else {
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      vals[j] = (gk + j < K) ? __float2half(DecodeWeightElem(B, runtime_dtype, gn, gk + j, K))
+                             : __float2half(0.0f);
+    }
+  }
+
+  uint4 out;
+  memcpy(&out, vals, 16);
+  return out;
+}
+
+template <typename InT, typename OutT, formats::WeightDType kDType>
+__global__ __launch_bounds__(256, 2) void FusedQuantWmmaGemmKernel(
+    const InT* __restrict__ A, const uint8_t* __restrict__ B, formats::WeightDType runtime_dtype,
     const void* __restrict__ bias, formats::WeightDType bias_dtype, OutT* __restrict__ C, int M,
     int N, int K, GemmActivation act, bool accumulate) {
-  constexpr int BM = 64;
+  constexpr int BM = 128;
   constexpr int BN = 64;
   constexpr int BK = 32;
   constexpr int SKEW = 8;
@@ -736,19 +938,22 @@ __global__ __launch_bounds__(128, 3) void FusedQuantWmmaGemmKernel(
 
   __shared__ union {
     struct {
-      __half smem_A[BM][LD_SMEM];
-      __half smem_B[BN][LD_SMEM];
+      __half smem_A[2][BM][LD_SMEM];
+      __half smem_B[2][BN][LD_SMEM];
     } ab;
-    float smem_C[4][16][20];  // Per-warp 16x16 epilogue staging with +4 skew
+    float smem_C[8][16][20];  // Per-warp 16x16 epilogue staging with +4 skew
   } shared;
 
-  const int tid = threadIdx.x;  // 0..127
-  const int warp_id = tid >> 5;
-  const int warp_m = (warp_id >> 1) * 32;  // 0 or 32
-  const int warp_n = (warp_id & 1) * 32;   // 0 or 32
+  const int tid = threadIdx.x;  // 0..255
+  const int warp_id = tid >> 5;  // 0..7
+  const int warp_m = (warp_id >> 1) * 32;  // 0, 32, 64, 96
+  const int warp_n = (warp_id & 1) * 32;   // 0, 32
 
   const int block_m = blockIdx.y * BM;
   const int block_n = blockIdx.x * BN;
+
+  const int load_r = tid >> 2;        // 0..63
+  const int load_c = (tid & 3) << 3;  // 0, 8, 16, 24
 
   wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2][2];
   #pragma unroll
@@ -759,44 +964,29 @@ __global__ __launch_bounds__(128, 3) void FusedQuantWmmaGemmKernel(
     }
   }
 
+  // Prologue: load first BK tile into shared buffer 0.
+  {
+    const uint4 a0 = LoadA8Halfs(A, block_m + load_r, load_c, M, K);
+    const uint4 a1 = LoadA8Halfs(A, block_m + load_r + 64, load_c, M, K);
+    const uint4 b0 = LoadDequantB8Halfs<kDType>(B, runtime_dtype, block_n + load_r, load_c, N, K);
+    *reinterpret_cast<uint4*>(&shared.ab.smem_A[0][load_r][load_c]) = a0;
+    *reinterpret_cast<uint4*>(&shared.ab.smem_A[0][load_r + 64][load_c]) = a1;
+    *reinterpret_cast<uint4*>(&shared.ab.smem_B[0][load_r][load_c]) = b0;
+  }
+  __syncthreads();
+
+  int buf = 0;
   for (int k_tile = 0; k_tile < K; k_tile += BK) {
-    // Cooperative load of A[BM=64, BK=32] = 2048 elems across 128 threads (16 elems/thread).
-    #pragma unroll
-    for (int iter = 0; iter < 16; ++iter) {
-      const int flat = tid + iter * 128;
-      const int r = flat >> 5;   // 0..63
-      const int c = flat & 31;   // 0..31
-      const int gm = block_m + r;
-      const int gk = k_tile + c;
-      __half val = __float2half(0.0f);
-      if (gm < M && gk < K) {
-        if constexpr (std::is_same_v<InT, __half>) {
-          val = A[static_cast<int64_t>(gm) * K + gk];
-        } else {
-          val = __float2half(A[static_cast<int64_t>(gm) * K + gk]);
-        }
-      }
-      shared.ab.smem_A[r][c] = val;
+    const int next_k = k_tile + BK;
+    uint4 next_a0{0, 0, 0, 0}, next_a1{0, 0, 0, 0}, next_b0{0, 0, 0, 0};
+    if (next_k < K) {
+      next_a0 = LoadA8Halfs(A, block_m + load_r, next_k + load_c, M, K);
+      next_a1 = LoadA8Halfs(A, block_m + load_r + 64, next_k + load_c, M, K);
+      next_b0 = LoadDequantB8Halfs<kDType>(B, runtime_dtype, block_n + load_r, next_k + load_c, N,
+                                           K);
     }
 
-    // Cooperative fused register dequantization of B[BN=64, BK=32] = 2048 weights (16/thread).
-    #pragma unroll
-    for (int iter = 0; iter < 16; ++iter) {
-      const int flat = tid + iter * 128;
-      const int r = flat >> 5;  // 0..63
-      const int c = flat & 31;  // 0..31
-      const int gn = block_n + r;
-      const int gk = k_tile + c;
-      __half w_half = __float2half(0.0f);
-      if (gn < N && gk < K) {
-        w_half = __float2half(DecodeWeightElem(B, b_dtype, gn, gk, K));
-      }
-      shared.ab.smem_B[r][c] = w_half;
-    }
-
-    __syncthreads();
-
-    // Tensor Core WMMA across BK=32 (two k_sub=0,16 steps).
+    // Tensor Core WMMA across BK=32 on current shared buffer while next tile loads in registers.
     #pragma unroll
     for (int k_sub = 0; k_sub < BK; k_sub += 16) {
       wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a_frag[2];
@@ -804,11 +994,13 @@ __global__ __launch_bounds__(128, 3) void FusedQuantWmmaGemmKernel(
 
       #pragma unroll
       for (int mi = 0; mi < 2; ++mi) {
-        wmma::load_matrix_sync(a_frag[mi], &shared.ab.smem_A[warp_m + mi * 16][k_sub], LD_SMEM);
+        wmma::load_matrix_sync(a_frag[mi], &shared.ab.smem_A[buf][warp_m + mi * 16][k_sub],
+                               LD_SMEM);
       }
       #pragma unroll
       for (int ni = 0; ni < 2; ++ni) {
-        wmma::load_matrix_sync(b_frag[ni], &shared.ab.smem_B[warp_n + ni * 16][k_sub], LD_SMEM);
+        wmma::load_matrix_sync(b_frag[ni], &shared.ab.smem_B[buf][warp_n + ni * 16][k_sub],
+                               LD_SMEM);
       }
 
       #pragma unroll
@@ -820,8 +1012,17 @@ __global__ __launch_bounds__(128, 3) void FusedQuantWmmaGemmKernel(
       }
     }
 
-    __syncthreads();
+    if (next_k < K) {
+      const int next_buf = buf ^ 1;
+      *reinterpret_cast<uint4*>(&shared.ab.smem_A[next_buf][load_r][load_c]) = next_a0;
+      *reinterpret_cast<uint4*>(&shared.ab.smem_A[next_buf][load_r + 64][load_c]) = next_a1;
+      *reinterpret_cast<uint4*>(&shared.ab.smem_B[next_buf][load_r][load_c]) = next_b0;
+      buf = next_buf;
+      __syncthreads();
+    }
   }
+
+  __syncthreads();
 
   // Epilogue: store each warp's 16x16 FP32 fragments via shared memory, fuse bias + activation.
   const int lane = tid & 31;
@@ -835,7 +1036,6 @@ __global__ __launch_bounds__(128, 3) void FusedQuantWmmaGemmKernel(
       const int tile_m = block_m + warp_m + mi * 16;
       const int tile_n = block_n + warp_n + ni * 16;
 
-      // 32 lanes write 256 elements (8 elements per lane).
       #pragma unroll
       for (int idx = lane; idx < 256; idx += 32) {
         const int r = idx >> 4;
@@ -862,6 +1062,62 @@ __global__ __launch_bounds__(128, 3) void FusedQuantWmmaGemmKernel(
       }
       __syncwarp();
     }
+  }
+}
+
+template <typename InT, typename OutT>
+void DispatchWmmaGemm(const InT* d_A, const void* d_B, formats::WeightDType b_dtype,
+                      const void* d_bias, formats::WeightDType bias_dtype, OutT* d_C, int M, int N,
+                      int K, cudaStream_t stream, GemmActivation act, bool accumulate) {
+  dim3 grid((N + 63) / 64, (M + 127) / 128);
+  const auto* b_raw = static_cast<const uint8_t*>(d_B);
+  if constexpr (std::is_same_v<InT, __half>) {
+    switch (b_dtype) {
+      case formats::WeightDType::F16:
+        FusedQuantWmmaGemmKernel<InT, OutT, formats::WeightDType::F16>
+            <<<grid, 256, 0, stream>>>(d_A, b_raw, b_dtype, d_bias, bias_dtype, d_C, M, N, K, act,
+                                       accumulate);
+        break;
+      case formats::WeightDType::BF16:
+        FusedQuantWmmaGemmKernel<InT, OutT, formats::WeightDType::BF16>
+            <<<grid, 256, 0, stream>>>(d_A, b_raw, b_dtype, d_bias, bias_dtype, d_C, M, N, K, act,
+                                       accumulate);
+        break;
+      case formats::WeightDType::FP8_E4M3:
+        FusedQuantWmmaGemmKernel<InT, OutT, formats::WeightDType::FP8_E4M3>
+            <<<grid, 256, 0, stream>>>(d_A, b_raw, b_dtype, d_bias, bias_dtype, d_C, M, N, K, act,
+                                       accumulate);
+        break;
+      case formats::WeightDType::Q8_0:
+        FusedQuantWmmaGemmKernel<InT, OutT, formats::WeightDType::Q8_0>
+            <<<grid, 256, 0, stream>>>(d_A, b_raw, b_dtype, d_bias, bias_dtype, d_C, M, N, K, act,
+                                       accumulate);
+        break;
+      case formats::WeightDType::Q4_K:
+        FusedQuantWmmaGemmKernel<InT, OutT, formats::WeightDType::Q4_K>
+            <<<grid, 256, 0, stream>>>(d_A, b_raw, b_dtype, d_bias, bias_dtype, d_C, M, N, K, act,
+                                       accumulate);
+        break;
+      case formats::WeightDType::Q5_K:
+        FusedQuantWmmaGemmKernel<InT, OutT, formats::WeightDType::Q5_K>
+            <<<grid, 256, 0, stream>>>(d_A, b_raw, b_dtype, d_bias, bias_dtype, d_C, M, N, K, act,
+                                       accumulate);
+        break;
+      case formats::WeightDType::Q6_K:
+        FusedQuantWmmaGemmKernel<InT, OutT, formats::WeightDType::Q6_K>
+            <<<grid, 256, 0, stream>>>(d_A, b_raw, b_dtype, d_bias, bias_dtype, d_C, M, N, K, act,
+                                       accumulate);
+        break;
+      default:
+        FusedQuantWmmaGemmKernel<InT, OutT, formats::WeightDType::UNKNOWN>
+            <<<grid, 256, 0, stream>>>(d_A, b_raw, b_dtype, d_bias, bias_dtype, d_C, M, N, K, act,
+                                       accumulate);
+        break;
+    }
+  } else {
+    FusedQuantWmmaGemmKernel<InT, OutT, formats::WeightDType::UNKNOWN>
+        <<<grid, 256, 0, stream>>>(d_A, b_raw, b_dtype, d_bias, bias_dtype, d_C, M, N, K, act,
+                                   accumulate);
   }
 }
 
@@ -914,10 +1170,8 @@ void launch_fused_quant_gemm_f16(const __half* d_A, const void* d_B, formats::We
         d_A, static_cast<const uint8_t*>(d_B), b_dtype, d_bias, bias_dtype, d_C, M, N, K, act,
         accumulate);
   } else {
-    dim3 grid((N + 63) / 64, (M + 63) / 64);
-    FusedQuantWmmaGemmKernel<__half, __half><<<grid, 128, 0, stream>>>(
-        d_A, static_cast<const uint8_t*>(d_B), b_dtype, d_bias, bias_dtype, d_C, M, N, K, act,
-        accumulate);
+    DispatchWmmaGemm<__half, __half>(d_A, d_B, b_dtype, d_bias, bias_dtype, d_C, M, N, K, stream,
+                                     act, accumulate);
   }
   BD_CUDA_CHECK(cudaGetLastError());
 }
@@ -933,10 +1187,8 @@ void launch_fused_quant_gemm_f32(const float* d_A, const void* d_B, formats::Wei
         d_A, static_cast<const uint8_t*>(d_B), b_dtype, d_bias, bias_dtype, d_C, M, N, K, act,
         accumulate);
   } else {
-    dim3 grid((N + 63) / 64, (M + 63) / 64);
-    FusedQuantWmmaGemmKernel<float, float><<<grid, 128, 0, stream>>>(
-        d_A, static_cast<const uint8_t*>(d_B), b_dtype, d_bias, bias_dtype, d_C, M, N, K, act,
-        accumulate);
+    DispatchWmmaGemm<float, float>(d_A, d_B, b_dtype, d_bias, bias_dtype, d_C, M, N, K, stream, act,
+                                   accumulate);
   }
   BD_CUDA_CHECK(cudaGetLastError());
 }

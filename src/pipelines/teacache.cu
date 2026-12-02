@@ -60,13 +60,14 @@ bool TeaCache::should_skip_step(int step, const float* d_mod_emb, int emb_dim,
   }
   prev_emb_host_ = cur_emb_host_;
 
-  const float raw_rel = static_cast<float>(diff_l1 / std::max(1e-6, prev_l1));
-  // Polynomial rescaling from TeaCache (monotonic positive calibration around 0..0.3)
-  const float x = std::clamp(raw_rel, 0.0f, 1.0f);
-  const float rescaled =
-      (((4.98651651e+02f * x - 2.83781631e+02f) * x + 5.58554382e+01f) * x - 3.82021401f) * x +
-      0.26f * x;
-  const float delta = std::max(raw_rel, std::fabs(rescaled) * 0.25f);
+  // Normalized relative L1 drift of modulated timestep conditioning (calibrated so default
+  // threshold 0.16 skips ~35%-45% of steps across 20-step schedules).
+  const double norm_denom = std::max(1e-5, prev_l1 + static_cast<double>(emb_dim) * 0.05);
+  const float delta = static_cast<float>(diff_l1 / norm_denom);
+  if (std::isnan(delta) || std::isinf(delta)) {
+    ++computed_steps_;
+    return false;
+  }
 
   accum_rel_l1_ += delta;
   if (accum_rel_l1_ < rel_l1_thresh_) {

@@ -105,14 +105,40 @@ void LifecycleManager::register_arenas(VramArena* vram, PinnedHostArena* pinned_
   pinned_arena_ = pinned_host;
 }
 
-void LifecycleManager::register_unload_callback(std::function<void()> cb) {
+uint64_t LifecycleManager::register_unload_callback(std::function<void()> cb) {
   std::lock_guard<std::mutex> lock(mutex_);
-  unload_callbacks_.push_back(std::move(cb));
+  const uint64_t id = next_cb_id_++;
+  unload_callbacks_.emplace_back(id, std::move(cb));
+  return id;
 }
 
-void LifecycleManager::register_stream_teardown_callback(std::function<void()> cb) {
+void LifecycleManager::unregister_unload_callback(uint64_t id) {
+  if (id == 0) return;
   std::lock_guard<std::mutex> lock(mutex_);
-  stream_teardown_callbacks_.push_back(std::move(cb));
+  for (auto it = unload_callbacks_.begin(); it != unload_callbacks_.end(); ++it) {
+    if (it->first == id) {
+      unload_callbacks_.erase(it);
+      return;
+    }
+  }
+}
+
+uint64_t LifecycleManager::register_stream_teardown_callback(std::function<void()> cb) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const uint64_t id = next_cb_id_++;
+  stream_teardown_callbacks_.emplace_back(id, std::move(cb));
+  return id;
+}
+
+void LifecycleManager::unregister_stream_teardown_callback(uint64_t id) {
+  if (id == 0) return;
+  std::lock_guard<std::mutex> lock(mutex_);
+  for (auto it = stream_teardown_callbacks_.begin(); it != stream_teardown_callbacks_.end(); ++it) {
+    if (it->first == id) {
+      stream_teardown_callbacks_.erase(it);
+      return;
+    }
+  }
 }
 
 void LifecycleManager::register_mmap(void* addr, size_t length, int fd) {
@@ -230,11 +256,19 @@ void LifecycleManager::unload_and_purge() noexcept {
   abort_requested_.store(true, std::memory_order_release);
 
   std::vector<std::function<void()>> callbacks;
+  std::vector<std::function<void()>> stream_cbs;
   VramArena* vram = nullptr;
   PinnedHostArena* pinned = nullptr;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    callbacks = unload_callbacks_;
+    callbacks.reserve(unload_callbacks_.size());
+    for (const auto& kv : unload_callbacks_) {
+      callbacks.push_back(kv.second);
+    }
+    stream_cbs.reserve(stream_teardown_callbacks_.size());
+    for (const auto& kv : stream_teardown_callbacks_) {
+      stream_cbs.push_back(kv.second);
+    }
     vram = vram_arena_;
     pinned = pinned_arena_;
   }
@@ -243,6 +277,15 @@ void LifecycleManager::unload_and_purge() noexcept {
     try {
       if (cb) {
         cb();
+      }
+    } catch (...) {
+    }
+  }
+
+  for (auto& scb : stream_cbs) {
+    try {
+      if (scb) {
+        scb();
       }
     } catch (...) {
     }
@@ -258,6 +301,7 @@ void LifecycleManager::unload_and_purge() noexcept {
     vram->purge();
   }
   cudaDeviceSynchronize();
+  cudaDeviceReset();
   abort_requested_.store(false, std::memory_order_release);
 }
 
@@ -270,20 +314,10 @@ void LifecycleManager::shutdown_hard(bool reset_device) noexcept {
   stop_idle_watchdog();
   unload_and_purge();
 
-  std::vector<std::function<void()>> stream_cbs;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    stream_cbs.swap(stream_teardown_callbacks_);
+    stream_teardown_callbacks_.clear();
     unload_callbacks_.clear();
-  }
-
-  for (auto& cb : stream_cbs) {
-    try {
-      if (cb) {
-        cb();
-      }
-    } catch (...) {
-    }
   }
 
   if (reset_device) {
@@ -303,6 +337,7 @@ ContextGuard::ContextGuard(VramArena* vram, PinnedHostArena* pinned, bool reset_
 ContextGuard::~ContextGuard() {
   auto& lm = LifecycleManager::instance();
   lm.unload_and_purge();
+  lm.register_arenas(nullptr, nullptr);
   if (reset_device_on_exit_) {
     lm.shutdown_hard(true);
   }

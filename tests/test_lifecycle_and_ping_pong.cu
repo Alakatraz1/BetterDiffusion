@@ -1,6 +1,7 @@
 #include "betterdiff/core/arena.hpp"
 #include "betterdiff/core/lifecycle.hpp"
 #include "betterdiff/cuda/cuda_context.cuh"
+#include "betterdiff/cuda/kernels_norms_acts.cuh"
 #include "betterdiff/cuda/kernels_quant.cuh"
 #include "betterdiff/formats/gguf_parser.hpp"
 #include "betterdiff/formats/model_inspector.hpp"
@@ -281,7 +282,7 @@ std::string SendHttpSimple(uint16_t port, const std::string& method, const std::
 }  // namespace
 
 int main() {
-  // Establish CUDA primary context first, then record exact pre-load free VRAM baseline!
+  // Record exact pre-load free VRAM baseline!
   BD_CUDA_CHECK(cudaSetDevice(0));
   BD_CUDA_CHECK(cudaFree(nullptr));
   BD_CUDA_CHECK(cudaDeviceSynchronize());
@@ -322,12 +323,12 @@ int main() {
     req.prompt = "futuristic neon skyline at dusk";
     req.width = 256;
     req.height = 256;
-    req.steps = 6;
+    req.steps = 10;
     req.cfg_scale = 3.5f;
     req.seed = 42;
     req.sampler = betterdiff::pipelines::SamplerType::FLOWMATCH_EULER;
     req.enable_teacache = true;
-    req.teacache_thresh = 0.50f;
+    req.teacache_thresh = 0.75f;
     req.force_ping_pong = true;  // Forces double-buffered Slot_A/Slot_B async PCIe streaming!
 
     auto res1 = pipe->execute(store, nullptr, req);
@@ -335,6 +336,7 @@ int main() {
                                res1.error_message);
     BD_CHECK(res1.rgb8.size() == 256 * 256 * 3, "Decoded RGB8 dimensions mismatch");
     BD_CHECK(res1.pcie_streamed_bytes > 0, "Expected non-zero async PCIe ping-pong streamed bytes");
+    BD_CHECK(res1.teacache_skipped_steps > 0, "Expected TeaCache adaptive step skips > 0");
     BD_CHECK(res1.peak_vram_arena_bytes <= vcfg.max_cap_bytes,
              "Peak VramArena exceeded 3.6 GB ceiling!");
     BD_CHECK(vram.malloc_call_count() == 1,
@@ -379,15 +381,34 @@ int main() {
     BD_CHECK(unload_resp.find("\"vram_purged\":true") != std::string::npos,
              "POST /api/unload failed");
 
+    // Re-query CUDA free VRAM after POST /api/unload (re-establishing minimal primary context to
+    // call cudaMemGetInfo) AND verify server STILL generates a fresh image cleanly AFTER unload!
+    BD_CUDA_CHECK(cudaSetDevice(0));
+    BD_CUDA_CHECK(cudaFree(nullptr));
     size_t after_unload_free = 0, dummy_tot = 0;
     BD_CUDA_CHECK(cudaMemGetInfo(&after_unload_free, &dummy_tot));
-    std::cout << "[VRAM Check] Baseline=" << baseline_free
+    std::cout << "[VRAM Check] Pre-load Baseline=" << baseline_free
               << " B, After POST /api/unload=" << after_unload_free << " B\n";
     BD_CHECK(after_unload_free >= baseline_free,
              "Residual VRAM leaked after POST /api/unload!");
 
+    // Verify seamless re-load & generation AFTER POST /api/unload!
+    const std::string regen_resp = SendHttpSimple(
+        port, "POST", "/sdapi/v1/txt2img",
+        "{\"prompt\":\"sunrise ocean\",\"width\":128,\"height\":128,\"steps\":2,\"seed\":11}");
+    BD_CHECK(regen_resp.find("\"images\":[\"") != std::string::npos,
+             "Generation after POST /api/unload failed!");
+
     srv.stop();
   }
+
+  BD_CUDA_CHECK(cudaSetDevice(0));
+  BD_CUDA_CHECK(cudaFree(nullptr));
+  size_t after_scope_free = 0, dummy_tot_scope = 0;
+  BD_CUDA_CHECK(cudaMemGetInfo(&after_scope_free, &dummy_tot_scope));
+  std::cout << "[VRAM Check] Pre-context Baseline=" << baseline_free
+            << " B, After Context Teardown=" << after_scope_free << " B\n";
+  BD_CHECK(after_scope_free >= baseline_free, "Residual VRAM leaked after CudaContext teardown!");
 
   // ==========================================================================
   // 3. Test SIGINT Child Process Hard Teardown & Byte-for-Byte VRAM Restoration

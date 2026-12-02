@@ -66,7 +66,7 @@ class ActiveBlockView {
 class PingPongStreamer {
  public:
   PingPongStreamer(CudaContext& ctx, core::VramArena& vram, core::PinnedHostArena& pinned);
-  ~PingPongStreamer() = default;
+  ~PingPongStreamer();
 
   PingPongStreamer(const PingPongStreamer&) = delete;
   PingPongStreamer& operator=(const PingPongStreamer&) = delete;

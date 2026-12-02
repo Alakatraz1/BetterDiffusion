@@ -9,7 +9,7 @@
 ```mermaid
 flowchart LR
     NVMe["NVMe Disk (.gguf / .safetensors)"] -->|Zero-Copy mmap| HostMap["OS Page Cache"]
-    HostMap -->|Host LoRA Fusion + Staging| Pinned["PinnedHostArena (cudaHostAlloc WriteCombined)"]
+    HostMap -->|Host LoRA Fusion + Staging| Pinned["PinnedHostArena (cudaHostAllocPortable)"]
     Pinned -->|stream_h2d cudaMemcpyAsync| PingPong["VramArena Master Slab (Single cudaMalloc)"]
 
     subgraph PingPong["VramArena Master Slab (Single cudaMalloc)"]
@@ -68,7 +68,7 @@ sequenceDiagram
 ```
 
 - Uses non-blocking CUDA streams (`stream_compute` at highest hardware priority, `stream_h2d` for H2D prefetch, `stream_d2h` for live WebSocket latent previews).
--Synchronizes strictly on the GPU command processor via `cudaEventCreateWithFlags(..., cudaEventDisableTiming)` + `cudaStreamWaitEvent`, avoiding host-blocking `cudaDeviceSynchronize()` stalls between transformer blocks.
+- Synchronizes strictly on the GPU command processor via `cudaEventCreateWithFlags(..., cudaEventDisableTiming)` + `cudaStreamWaitEvent`, avoiding host-blocking `cudaDeviceSynchronize()` stalls between transformer blocks.
 - **Zero-VRAM Host LoRA Fusion**: Low-rank adapters (`W' = W + scale * (up @ down)`) are fused into weight blocks on physical-core-pinned worker threads (`ThreadPool`) during host staging, consuming **0 bytes of additional VRAM**.
 
 ---

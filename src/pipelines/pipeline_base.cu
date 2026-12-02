@@ -238,6 +238,7 @@ GenerationResult PipelineBase::execute(formats::ModelTensorStore& store,
 
   const auto t_total_start = std::chrono::steady_clock::now();
   try {
+    ctx_.init();
     vram_.ensure_initialized();
     vram_.reset_stage();
 
@@ -1037,27 +1038,33 @@ VaeResBlockGpu UploadVaeResBlock(formats::ModelTensorStore& store, core::VramAre
 
 // Dynamic power-of-two (1/32 -> *32) exponent scaling around Tensor Core WMMA Conv2d prevents
 // IEEE FP16 overflow (> 65504) on unfixed SDXL 1.0 Base VAEs with zero mantissa rounding error.
-__global__ void ScaleVecF32Kernel(float* x, float scale, int64_t n) {
+__global__ void ScaleCopyF32Kernel(const float* __restrict__ src, float* __restrict__ dst,
+                                   float scale, int64_t n) {
   int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx < n) x[idx] *= scale;
+  if (idx < n) dst[idx] = src[idx] * scale;
 }
 
-__global__ void AddConvBiasNchwF32Kernel(float* __restrict__ x, const void* __restrict__ bias,
-                                         formats::WeightDType dt, int C, int HxW) {
+__global__ void ScaleAddConvBiasNchwF32Kernel(float* __restrict__ x, float scale,
+                                              const void* __restrict__ bias,
+                                              formats::WeightDType dt, int C, int HxW) {
   int64_t total = static_cast<int64_t>(C) * HxW;
   int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= total) return;
-  const int c = static_cast<int>(idx / HxW);
-  float bv = 0.0f;
-  if (dt == formats::WeightDType::F16) {
-    bv = __half2float(static_cast<const __half*>(bias)[c]);
-  } else if (dt == formats::WeightDType::BF16) {
-    uint32_t bits = static_cast<uint32_t>(static_cast<const uint16_t*>(bias)[c]) << 16;
-    memcpy(&bv, &bits, 4);
-  } else {
-    bv = static_cast<const float*>(bias)[c];
+  float v = x[idx] * scale;
+  if (bias != nullptr) {
+    const int c = static_cast<int>(idx / HxW);
+    float bv = 0.0f;
+    if (dt == formats::WeightDType::F16) {
+      bv = __half2float(static_cast<const __half*>(bias)[c]);
+    } else if (dt == formats::WeightDType::BF16) {
+      uint32_t bits = static_cast<uint32_t>(static_cast<const uint16_t*>(bias)[c]) << 16;
+      memcpy(&bv, &bits, 4);
+    } else {
+      bv = static_cast<const float*>(bias)[c];
+    }
+    v += bv;
   }
-  x[idx] += bv;
+  x[idx] = v;
 }
 
 void RunVaeConvF32(const float* d_in, const void* d_w, formats::WeightDType w_dt, const void* d_b,
@@ -1073,17 +1080,12 @@ void RunVaeConvF32(const float* d_in, const void* d_w, formats::WeightDType w_dt
   const int W_out = (W + 2 * pad - kW) / stride + 1;
   const int64_t out_n = static_cast<int64_t>(C_out) * H_out * W_out;
 
-  BD_CUDA_CHECK(cudaMemcpyAsync(d_scale_buf, d_in, in_n * sizeof(float), cudaMemcpyDeviceToDevice,
-                                stream));
-  ScaleVecF32Kernel<<<static_cast<int>((in_n + 255) / 256), 256, 0, stream>>>(
-      d_scale_buf, 0.03125f, in_n);
+  ScaleCopyF32Kernel<<<static_cast<int>((in_n + 255) / 256), 256, 0, stream>>>(
+      d_in, d_scale_buf, 0.03125f, in_n);
   cuda::launch_conv2d_nchw_f32(d_scale_buf, d_w, w_dt, nullptr, formats::WeightDType::F32, d_out,
                                1, C_in, H, W, C_out, kH, kW, stride, pad, stream);
-  ScaleVecF32Kernel<<<static_cast<int>((out_n + 255) / 256), 256, 0, stream>>>(d_out, 32.0f, out_n);
-  if (d_b != nullptr) {
-    AddConvBiasNchwF32Kernel<<<static_cast<int>((out_n + 255) / 256), 256, 0, stream>>>(
-        d_out, d_b, b_dt, C_out, H_out * W_out);
-  }
+  ScaleAddConvBiasNchwF32Kernel<<<static_cast<int>((out_n + 255) / 256), 256, 0, stream>>>(
+      d_out, 32.0f, d_b, b_dt, C_out, H_out * W_out);
 }
 
 void RunVaeResBlockF32(const VaeResBlockGpu& rb, const float* d_x, float* d_out, float* d_h1,

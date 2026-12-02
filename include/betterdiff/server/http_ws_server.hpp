@@ -80,6 +80,7 @@ class HttpWsServer {
 
   int listen_fd_ = -1;
   uint16_t bound_port_ = 0;
+  uint64_t unload_cb_id_ = 0;
   std::atomic<bool> running_{false};
   std::thread accept_thread_;
   std::thread telemetry_thread_;

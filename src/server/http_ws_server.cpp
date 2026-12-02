@@ -85,7 +85,7 @@ std::array<uint8_t, 20> Sha1Digest(const uint8_t* msg, size_t len) noexcept {
         k = 0x6ED9EBA1u;
       } else if (i < 60) {
         f = (b & c) | (b & d) | (c & d);
-        k = 0x8F1BBCDCBu;
+        k = 0x8F1BBCDCu;
       } else {
         f = b ^ c ^ d;
         k = 0xCA62C1D6u;
@@ -258,7 +258,7 @@ std::string ComputeWebSocketAcceptKey(const std::string& client_key) {
 HttpWsServer::HttpWsServer(const ServerConfig& cfg, cuda::CudaContext& ctx, core::VramArena& vram,
                            core::PinnedHostArena& pinned)
     : cfg_(cfg), ctx_(ctx), vram_(vram), pinned_(pinned) {
-  core::LifecycleManager::instance().register_unload_callback([this]() {
+  unload_cb_id_ = core::LifecycleManager::instance().register_unload_callback([this]() {
     std::lock_guard<std::mutex> lock(engine_mutex_);
     active_pipeline_.reset();
     lora_store_.close_all();
@@ -269,7 +269,10 @@ HttpWsServer::HttpWsServer(const ServerConfig& cfg, cuda::CudaContext& ctx, core
   });
 }
 
-HttpWsServer::~HttpWsServer() { stop(); }
+HttpWsServer::~HttpWsServer() {
+  core::LifecycleManager::instance().unregister_unload_callback(unload_cb_id_);
+  stop();
+}
 
 void HttpWsServer::unload_active_model() noexcept {
   core::LifecycleManager::instance().unload_and_purge();

@@ -96,14 +96,14 @@ ModelInspection ModelInspector::inspect_tensors(const std::vector<TensorInfo>& t
          n.find("img_mlp.") != std::string::npos)) {
       has_qwen_dit = true;
     }
+    if (n.find("label_emb.") != std::string::npos ||
+        n.find("add_embedding.") != std::string::npos) {
+      has_sdxl_adm = true;
+    }
     if (n.find("input_blocks.") != std::string::npos ||
         n.find("down_blocks.") != std::string::npos ||
         n.find("output_blocks.") != std::string::npos) {
       has_unet_blocks = true;
-      if (n.find("label_emb.") != std::string::npos ||
-          n.find("add_embedding.") != std::string::npos) {
-        has_sdxl_adm = true;
-      }
       if ((n.find("attn2.to_k.weight") != std::string::npos ||
            n.find("attn2_to_k.weight") != std::string::npos) &&
           t.shape.size() == 2) {

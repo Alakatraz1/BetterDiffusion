@@ -39,8 +39,10 @@ class LifecycleManager {
 
   // Registers core memory arenas and custom cleanup/unload callbacks.
   void register_arenas(VramArena* vram, PinnedHostArena* pinned_host);
-  void register_unload_callback(std::function<void()> cb);
-  void register_stream_teardown_callback(std::function<void()> cb);
+  uint64_t register_unload_callback(std::function<void()> cb);
+  void unregister_unload_callback(uint64_t id);
+  uint64_t register_stream_teardown_callback(std::function<void()> cb);
+  void unregister_stream_teardown_callback(uint64_t id);
 
   // Tracks active mmap descriptors so hard cleanup / unload can munmap deterministically.
   void register_mmap(void* addr, size_t length, int fd);
@@ -91,8 +93,9 @@ class LifecycleManager {
   VramArena* vram_arena_ = nullptr;
   PinnedHostArena* pinned_arena_ = nullptr;
   std::vector<MappedFileEntry> mmaps_;
-  std::vector<std::function<void()>> unload_callbacks_;
-  std::vector<std::function<void()>> stream_teardown_callbacks_;
+  uint64_t next_cb_id_ = 1;
+  std::vector<std::pair<uint64_t, std::function<void()>>> unload_callbacks_;
+  std::vector<std::pair<uint64_t, std::function<void()>>> stream_teardown_callbacks_;
 
   std::mutex watchdog_mutex_;
   std::condition_variable watchdog_cv_;

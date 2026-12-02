@@ -53,7 +53,13 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-set(CMAKE_CUDA_STANDARD 20)
+# nvcc < 12.4 cannot parse libstdc++-13 C++20 headers (<format>, <span>) in device TUs;
+# host .cpp sources remain strict C++20 regardless.
+if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS "12.4")
+  set(CMAKE_CUDA_STANDARD 17)
+else()
+  set(CMAKE_CUDA_STANDARD 20)
+endif()
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 set(CMAKE_CUDA_EXTENSIONS OFF)
 

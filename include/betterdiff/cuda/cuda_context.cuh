@@ -41,6 +41,7 @@ class CudaContext {
  private:
   int device_id_ = 0;
   bool initialized_ = false;
+  uint64_t teardown_cb_id_ = 0;
   cudaDeviceProp props_{};
 
   cudaStream_t stream_compute_ = nullptr;

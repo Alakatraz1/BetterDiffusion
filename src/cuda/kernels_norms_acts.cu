@@ -168,15 +168,12 @@ __global__ void FusedGroupNormSiluKernel(const T* __restrict__ x, const float* _
   const int c_start = g * c_per_group;
   const int64_t base_off = static_cast<int64_t>(n * C + c_start) * HxW;
 
-  double sum = 0.0;
-  double sum_sq = 0.0;
+  float sum = 0.0f;
   for (int idx = threadIdx.x; idx < group_elems; idx += blockDim.x) {
-    float v = ToFloat(x[base_off + idx]);
-    sum += static_cast<double>(v);
-    sum_sq += static_cast<double>(v) * static_cast<double>(v);
+    sum += ToFloat(x[base_off + idx]);
   }
 
-  float total_sum = BlockReduceSum(static_cast<float>(sum), smem_warp);
+  float total_sum = BlockReduceSum(sum, smem_warp);
   if (threadIdx.x == 0) {
     s_mean = total_sum / static_cast<float>(group_elems);
   }

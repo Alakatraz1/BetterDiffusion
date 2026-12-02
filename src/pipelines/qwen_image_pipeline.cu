@@ -449,7 +449,7 @@ void QwenImagePipeline::run_stage2_denoise(formats::ModelTensorStore& store,
         t_mlp0_b ? t_mlp0_b->dtype : formats::WeightDType::F32, d_tmid, 1, D, 256,
         ctx_.stream_compute(), cuda::GemmActivation::SILU);
     cuda::launch_fused_quant_gemm_f32(
-        d_tmid, d_tmlp2_w, t_mlp2_w->dtype, t_mlp2_b,
+        d_tmid, d_tmlp2_w, t_mlp2_w->dtype, d_tmlp2_b,
         t_mlp2_b ? t_mlp2_b->dtype : formats::WeightDType::F32, d_temb, 1, D, D,
         ctx_.stream_compute());
     float* d_temb_silu = vram_.alloc_typed<float>(static_cast<size_t>(D), 256);

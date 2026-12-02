@@ -153,10 +153,24 @@ bool ActiveBlockView::has(const std::string& key) const { return desc(key) != nu
 PingPongStreamer::PingPongStreamer(CudaContext& ctx, core::VramArena& vram,
                                    core::PinnedHostArena& pinned)
     : ctx_(ctx), vram_(vram), pinned_(pinned) {
-  slot_ready_events_[0] = ctx_.create_fast_event();
-  slot_ready_events_[1] = ctx_.create_fast_event();
-  slot_free_events_[0] = ctx_.create_fast_event();
-  slot_free_events_[1] = ctx_.create_fast_event();
+  ctx_.init();
+  for (int i = 0; i < 2; ++i) {
+    BD_CUDA_CHECK(cudaEventCreateWithFlags(&slot_ready_events_[i], cudaEventDisableTiming));
+    BD_CUDA_CHECK(cudaEventCreateWithFlags(&slot_free_events_[i], cudaEventDisableTiming));
+  }
+}
+
+PingPongStreamer::~PingPongStreamer() {
+  for (int i = 0; i < 2; ++i) {
+    if (slot_ready_events_[i] != nullptr) {
+      cudaEventDestroy(slot_ready_events_[i]);
+      slot_ready_events_[i] = nullptr;
+    }
+    if (slot_free_events_[i] != nullptr) {
+      cudaEventDestroy(slot_free_events_[i]);
+      slot_free_events_[i] = nullptr;
+    }
+  }
 }
 
 void PingPongStreamer::clear() {
@@ -274,10 +288,8 @@ size_t PingPongStreamer::prepare(size_t workspace_reserve_bytes, bool force_ping
 
   // Configure double-buffered Ping-Pong slots for remaining streamed blocks.
   max_streamed_block_bytes_ = 0;
-  size_t total_streamed_host_bytes = 0;
   for (size_t i = resident_count_; i < blocks_.size(); ++i) {
     max_streamed_block_bytes_ = std::max(max_streamed_block_bytes_, blocks_[i].total_aligned_bytes);
-    total_streamed_host_bytes += blocks_[i].total_aligned_bytes;
   }
 
   if (resident_count_ < blocks_.size()) {

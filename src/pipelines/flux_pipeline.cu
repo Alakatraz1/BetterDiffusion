@@ -400,7 +400,7 @@ void FluxPipeline::run_stage2_denoise(formats::ModelTensorStore& store,
           v_in0_b ? v_in0_b->dtype : formats::WeightDType::F32, d_mlp_mid, 1, D, cond.pooled_dim,
           ctx_.stream_compute(), cuda::GemmActivation::SILU);
       cuda::launch_fused_quant_gemm_f32(
-          d_mlp_mid, d_vin2_w, v_in2_w->dtype, v_in2_b,
+          d_mlp_mid, d_vin2_w, v_in2_w->dtype, d_vin2_b,
           v_in2_b ? v_in2_b->dtype : formats::WeightDType::F32, d_vec, 1, D, D,
           ctx_.stream_compute(), cuda::GemmActivation::NONE, /*accumulate=*/true);
     }
@@ -416,7 +416,7 @@ void FluxPipeline::run_stage2_denoise(formats::ModelTensorStore& store,
           g_in0_b ? g_in0_b->dtype : formats::WeightDType::F32, d_mlp_mid, 1, D, 256,
           ctx_.stream_compute(), cuda::GemmActivation::SILU);
       cuda::launch_fused_quant_gemm_f32(
-          d_mlp_mid, d_gin2_w, g_in2_w->dtype, g_in2_b,
+          d_mlp_mid, d_gin2_w, g_in2_w->dtype, d_gin2_b,
           g_in2_b ? g_in2_b->dtype : formats::WeightDType::F32, d_vec, 1, D, D,
           ctx_.stream_compute(), cuda::GemmActivation::NONE, /*accumulate=*/true);
     }

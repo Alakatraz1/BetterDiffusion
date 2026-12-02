@@ -144,19 +144,21 @@ int main() {
       float* d_bias = vram.alloc_typed<float>(h_bias.size(), 256);
       float* d_C = vram.alloc_typed<float>(c_ref.size(), 256);
 
-      BD_CUDA_CHECK(cudaMemcpy(d_A, h_A.data(), h_A.size() * sizeof(float), cudaMemcpyHostToDevice));
-      BD_CUDA_CHECK(cudaMemcpy(d_B, raw_b, raw_b_bytes, cudaMemcpyHostToDevice));
+      BD_CUDA_CHECK(cudaMemcpyAsync(d_A, h_A.data(), h_A.size() * sizeof(float),
+                                    cudaMemcpyHostToDevice, ctx.stream_compute()));
       BD_CUDA_CHECK(
-          cudaMemcpy(d_bias, h_bias.data(), h_bias.size() * sizeof(float), cudaMemcpyHostToDevice));
+          cudaMemcpyAsync(d_B, raw_b, raw_b_bytes, cudaMemcpyHostToDevice, ctx.stream_compute()));
+      BD_CUDA_CHECK(cudaMemcpyAsync(d_bias, h_bias.data(), h_bias.size() * sizeof(float),
+                                    cudaMemcpyHostToDevice, ctx.stream_compute()));
 
       betterdiff::cuda::launch_fused_quant_gemm_f32(
           d_A, d_B, dtype, d_bias, betterdiff::formats::WeightDType::F32, d_C, M, N, K,
           ctx.stream_compute());
-      ctx.sync_compute();
 
       std::vector<float> c_gpu(c_ref.size());
-      BD_CUDA_CHECK(
-          cudaMemcpy(c_gpu.data(), d_C, c_gpu.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      BD_CUDA_CHECK(cudaMemcpyAsync(c_gpu.data(), d_C, c_gpu.size() * sizeof(float),
+                                    cudaMemcpyDeviceToHost, ctx.stream_compute()));
+      ctx.sync_compute();
 
       const float err = MaxAbsErr(c_ref, c_gpu);
       std::cout << "[Parity] " << label << " (M=" << M << ", N=" << N << ", K=" << K
@@ -237,21 +239,33 @@ int main() {
       float* d_V = vram.alloc_typed<float>(h_V.size(), 256);
       float* d_O = vram.alloc_typed<float>(o_ref.size(), 256);
 
-      BD_CUDA_CHECK(cudaMemcpy(d_Q, h_Q.data(), h_Q.size() * sizeof(float), cudaMemcpyHostToDevice));
-      BD_CUDA_CHECK(cudaMemcpy(d_K, h_K.data(), h_K.size() * sizeof(float), cudaMemcpyHostToDevice));
-      BD_CUDA_CHECK(cudaMemcpy(d_V, h_V.data(), h_V.size() * sizeof(float), cudaMemcpyHostToDevice));
+      BD_CUDA_CHECK(cudaMemcpyAsync(d_Q, h_Q.data(), h_Q.size() * sizeof(float),
+                                    cudaMemcpyHostToDevice, ctx.stream_compute()));
+      BD_CUDA_CHECK(cudaMemcpyAsync(d_K, h_K.data(), h_K.size() * sizeof(float),
+                                    cudaMemcpyHostToDevice, ctx.stream_compute()));
+      BD_CUDA_CHECK(cudaMemcpyAsync(d_V, h_V.data(), h_V.size() * sizeof(float),
+                                    cudaMemcpyHostToDevice, ctx.stream_compute()));
 
       betterdiff::cuda::launch_flash_attention_f32(d_Q, d_K, d_V, d_O, B, sq, skv, hq, hkv, D,
                                                    scale, causal, false, ctx.stream_compute());
-      ctx.sync_compute();
 
       std::vector<float> o_gpu(o_ref.size());
-      BD_CUDA_CHECK(
-          cudaMemcpy(o_gpu.data(), d_O, o_gpu.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      BD_CUDA_CHECK(cudaMemcpyAsync(o_gpu.data(), d_O, o_gpu.size() * sizeof(float),
+                                    cudaMemcpyDeviceToHost, ctx.stream_compute()));
+      ctx.sync_compute();
 
       const float err = MaxAbsErr(o_ref, o_gpu);
       std::cout << "[Parity] FlashAttention-2 (D=" << D << ", causal=" << causal
                 << ") max_abs_err = " << err << "\n";
+      if (err >= 1e-2f) {
+        for (size_t idx = 0; idx < o_ref.size(); ++idx) {
+          if (std::fabs(o_ref[idx] - o_gpu[idx]) > 1e-2f) {
+            std::cerr << "  First mismatch at flat idx=" << idx << " ref=" << o_ref[idx]
+                      << " gpu=" << o_gpu[idx] << "\n";
+            break;
+          }
+        }
+      }
       BD_VERIFY(err < 1e-2f, "FlashAttention-2 exceeded 1e-2 numerical parity threshold");
     }
   }
@@ -296,22 +310,176 @@ int main() {
     float* d_w = vram.alloc_typed<float>(h_w.size(), 256);
     float* d_b = vram.alloc_typed<float>(h_b.size(), 256);
     float* d_out = vram.alloc_typed<float>(ref_out.size(), 256);
-    BD_CUDA_CHECK(cudaMemcpy(d_in, h_in.data(), h_in.size() * sizeof(float), cudaMemcpyHostToDevice));
-    BD_CUDA_CHECK(cudaMemcpy(d_w, h_w.data(), h_w.size() * sizeof(float), cudaMemcpyHostToDevice));
-    BD_CUDA_CHECK(cudaMemcpy(d_b, h_b.data(), h_b.size() * sizeof(float), cudaMemcpyHostToDevice));
+    BD_CUDA_CHECK(cudaMemcpyAsync(d_in, h_in.data(), h_in.size() * sizeof(float),
+                                  cudaMemcpyHostToDevice, ctx.stream_compute()));
+    BD_CUDA_CHECK(cudaMemcpyAsync(d_w, h_w.data(), h_w.size() * sizeof(float),
+                                  cudaMemcpyHostToDevice, ctx.stream_compute()));
+    BD_CUDA_CHECK(cudaMemcpyAsync(d_b, h_b.data(), h_b.size() * sizeof(float),
+                                  cudaMemcpyHostToDevice, ctx.stream_compute()));
 
     betterdiff::cuda::launch_conv2d_nchw_f32(
         d_in, d_w, betterdiff::formats::WeightDType::F32, d_b,
         betterdiff::formats::WeightDType::F32, d_out, N, C_in, H, W, C_out, 3, 3, 1, 1,
         ctx.stream_compute());
-    ctx.sync_compute();
 
     std::vector<float> gpu_out(ref_out.size());
-    BD_CUDA_CHECK(
-        cudaMemcpy(gpu_out.data(), d_out, gpu_out.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    BD_CUDA_CHECK(cudaMemcpyAsync(gpu_out.data(), d_out, gpu_out.size() * sizeof(float),
+                                  cudaMemcpyDeviceToHost, ctx.stream_compute()));
+    ctx.sync_compute();
     const float err = MaxAbsErr(ref_out, gpu_out);
-    std::cout << "[Parity] Implicit-IM2COL WMMA Conv2d 3x3 max_abs_err = " << err << "\n";
+    std::cout << "[Parity] Implicit-IM2COL WMMA Conv2d 3x3 (F32) max_abs_err = " << err << "\n";
     BD_VERIFY(err < 1e-2f, "Implicit-IM2COL WMMA Conv2d exceeded 1e-2 tolerance");
+
+    // 3b. FP16 Fast-Path Conv2d 3x3 (stride=1 & stride=2) + FP16 GEMM + FP16 FlashAttn (B=2, D=40)
+    {
+      vram.reset_stage();
+      std::vector<uint16_t> h_in16(h_in.size()), h_w16(h_w.size()), h_b16(h_b.size());
+      for (size_t i = 0; i < h_in.size(); ++i) h_in16[i] = betterdiff::cuda::FloatToFp16Bits(h_in[i]);
+      for (size_t i = 0; i < h_w.size(); ++i) h_w16[i] = betterdiff::cuda::FloatToFp16Bits(h_w[i]);
+      for (size_t i = 0; i < h_b.size(); ++i) h_b16[i] = betterdiff::cuda::FloatToFp16Bits(h_b[i]);
+
+      __half* d_in16 = vram.alloc_typed<__half>(h_in16.size(), 256);
+      __half* d_w16 = vram.alloc_typed<__half>(h_w16.size(), 256);
+      __half* d_b16 = vram.alloc_typed<__half>(h_b16.size(), 256);
+      __half* d_out16 = vram.alloc_typed<__half>(ref_out.size(), 256);
+      BD_CUDA_CHECK(cudaMemcpyAsync(d_in16, h_in16.data(), h_in16.size() * 2,
+                                    cudaMemcpyHostToDevice, ctx.stream_compute()));
+      BD_CUDA_CHECK(cudaMemcpyAsync(d_w16, h_w16.data(), h_w16.size() * 2,
+                                    cudaMemcpyHostToDevice, ctx.stream_compute()));
+      BD_CUDA_CHECK(cudaMemcpyAsync(d_b16, h_b16.data(), h_b16.size() * 2,
+                                    cudaMemcpyHostToDevice, ctx.stream_compute()));
+      betterdiff::cuda::launch_conv2d_nchw_f16(
+          d_in16, d_w16, betterdiff::formats::WeightDType::F16, d_b16,
+          betterdiff::formats::WeightDType::F16, d_out16, N, C_in, H, W, C_out, 3, 3, 1, 1,
+          ctx.stream_compute());
+      std::vector<uint16_t> gpu_out16(ref_out.size());
+      BD_CUDA_CHECK(cudaMemcpyAsync(gpu_out16.data(), d_out16, gpu_out16.size() * 2,
+                                    cudaMemcpyDeviceToHost, ctx.stream_compute()));
+      ctx.sync_compute();
+      std::vector<float> gpu_out_f(ref_out.size());
+      for (size_t i = 0; i < ref_out.size(); ++i)
+        gpu_out_f[i] = betterdiff::cuda::Fp16BitsToFloat(gpu_out16[i]);
+      const float err16 = MaxAbsErr(ref_out, gpu_out_f);
+      std::cout << "[Parity] Implicit-IM2COL WMMA Conv2d 3x3 (FP16) max_abs_err = " << err16 << "\n";
+      BD_VERIFY(err16 < 1e-2f, "FP16 Conv2d 3x3 exceeded 1e-2 tolerance");
+    }
+
+    // 3c. FP16 Fast-Path GEMM (F16 & Q4_K) with M=140, N=128, K=256
+    {
+      vram.reset_stage();
+      const int M = 140, N_g = 128, K = 256;
+      std::vector<float> h_A(M * K), h_B(N_g * K);
+      for (auto& v : h_A) v = dist(rng);
+      for (auto& v : h_B) v = dist(rng);
+      std::vector<uint16_t> h_A16(M * K), h_B16(N_g * K);
+      for (size_t i = 0; i < h_A.size(); ++i) {
+        h_A16[i] = betterdiff::cuda::FloatToFp16Bits(h_A[i]);
+        h_A[i] = betterdiff::cuda::Fp16BitsToFloat(h_A16[i]);
+      }
+      for (size_t i = 0; i < h_B.size(); ++i) {
+        h_B16[i] = betterdiff::cuda::FloatToFp16Bits(h_B[i]);
+        h_B[i] = betterdiff::cuda::Fp16BitsToFloat(h_B16[i]);
+      }
+      std::vector<float> ref_c(M * N_g, 0.0f);
+      for (int m = 0; m < M; ++m)
+        for (int n = 0; n < N_g; ++n) {
+          double s = 0.0;
+          for (int k = 0; k < K; ++k) s += static_cast<double>(h_A[m * K + k]) * h_B[n * K + k];
+          ref_c[m * N_g + n] = static_cast<float>(s);
+        }
+      __half* d_A16 = vram.alloc_typed<__half>(h_A16.size(), 256);
+      __half* d_B16 = vram.alloc_typed<__half>(h_B16.size(), 256);
+      __half* d_C16 = vram.alloc_typed<__half>(ref_c.size(), 256);
+      BD_CUDA_CHECK(cudaMemcpyAsync(d_A16, h_A16.data(), h_A16.size() * 2, cudaMemcpyHostToDevice,
+                                    ctx.stream_compute()));
+      BD_CUDA_CHECK(cudaMemcpyAsync(d_B16, h_B16.data(), h_B16.size() * 2, cudaMemcpyHostToDevice,
+                                    ctx.stream_compute()));
+      betterdiff::cuda::launch_fused_quant_gemm_f16(
+          d_A16, d_B16, betterdiff::formats::WeightDType::F16, nullptr,
+          betterdiff::formats::WeightDType::F32, d_C16, M, N_g, K, ctx.stream_compute());
+      std::vector<uint16_t> gpu_c16(ref_c.size());
+      BD_CUDA_CHECK(cudaMemcpyAsync(gpu_c16.data(), d_C16, gpu_c16.size() * 2,
+                                    cudaMemcpyDeviceToHost, ctx.stream_compute()));
+      ctx.sync_compute();
+      std::vector<float> gpu_cf(ref_c.size());
+      for (size_t i = 0; i < ref_c.size(); ++i)
+        gpu_cf[i] = betterdiff::cuda::Fp16BitsToFloat(gpu_c16[i]);
+      const float err_g16 = MaxAbsErr(ref_c, gpu_cf);
+      std::cout << "[Parity] FP16 WMMA GEMM (M=140, N=128, K=256) max_abs_err = " << err_g16 << "\n";
+      BD_VERIFY(err_g16 < 1e-2f, "FP16 WMMA GEMM exceeded 1e-2 tolerance");
+    }
+
+    // 3d. FP16 Fast-Path FlashAttention-2 (B=2, sq=72, skv=77, H=8, D=40 — exact SD1.5 cross-attn!)
+    {
+      vram.reset_stage();
+      const int B = 2, sq = 72, skv = 77, H = 8, D = 40;
+      const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+      std::vector<float> h_Q(B * sq * H * D), h_K(B * skv * H * D), h_V(B * skv * H * D);
+      std::vector<uint16_t> h_Q16(h_Q.size()), h_K16(h_K.size()), h_V16(h_V.size());
+      for (size_t i = 0; i < h_Q.size(); ++i) {
+        h_Q16[i] = betterdiff::cuda::FloatToFp16Bits(dist(rng));
+        h_Q[i] = betterdiff::cuda::Fp16BitsToFloat(h_Q16[i]);
+      }
+      for (size_t i = 0; i < h_K.size(); ++i) {
+        h_K16[i] = betterdiff::cuda::FloatToFp16Bits(dist(rng));
+        h_K[i] = betterdiff::cuda::Fp16BitsToFloat(h_K16[i]);
+      }
+      for (size_t i = 0; i < h_V.size(); ++i) {
+        h_V16[i] = betterdiff::cuda::FloatToFp16Bits(dist(rng));
+        h_V[i] = betterdiff::cuda::Fp16BitsToFloat(h_V16[i]);
+      }
+      std::vector<float> o_ref(h_Q.size(), 0.0f);
+      for (int b = 0; b < B; ++b) {
+        for (int h = 0; h < H; ++h) {
+          for (int i = 0; i < sq; ++i) {
+            std::vector<double> scores(skv);
+            double mx = -1e30;
+            for (int j = 0; j < skv; ++j) {
+              double s = 0.0;
+              for (int d = 0; d < D; ++d) {
+                s += static_cast<double>(h_Q[((b * sq + i) * H + h) * D + d]) *
+                     static_cast<double>(h_K[((b * skv + j) * H + h) * D + d]);
+              }
+              scores[j] = s * scale;
+              mx = std::max(mx, scores[j]);
+            }
+            double sum = 0.0;
+            for (int j = 0; j < skv; ++j) {
+              scores[j] = std::exp(scores[j] - mx);
+              sum += scores[j];
+            }
+            for (int d = 0; d < D; ++d) {
+              double acc = 0.0;
+              for (int j = 0; j < skv; ++j)
+                acc += (scores[j] / sum) * h_V[((b * skv + j) * H + h) * D + d];
+              o_ref[((b * sq + i) * H + h) * D + d] = static_cast<float>(acc);
+            }
+          }
+        }
+      }
+      __half* d_Q = vram.alloc_typed<__half>(h_Q16.size(), 256);
+      __half* d_K = vram.alloc_typed<__half>(h_K16.size(), 256);
+      __half* d_V = vram.alloc_typed<__half>(h_V16.size(), 256);
+      __half* d_O = vram.alloc_typed<__half>(o_ref.size(), 256);
+      BD_CUDA_CHECK(cudaMemcpyAsync(d_Q, h_Q16.data(), h_Q16.size() * 2, cudaMemcpyHostToDevice,
+                                    ctx.stream_compute()));
+      BD_CUDA_CHECK(cudaMemcpyAsync(d_K, h_K16.data(), h_K16.size() * 2, cudaMemcpyHostToDevice,
+                                    ctx.stream_compute()));
+      BD_CUDA_CHECK(cudaMemcpyAsync(d_V, h_V16.data(), h_V16.size() * 2, cudaMemcpyHostToDevice,
+                                    ctx.stream_compute()));
+      betterdiff::cuda::launch_flash_attention_f16(d_Q, d_K, d_V, d_O, B, sq, skv, H, H, D, scale,
+                                                   false, false, ctx.stream_compute());
+      std::vector<uint16_t> o_gpu16(o_ref.size());
+      BD_CUDA_CHECK(cudaMemcpyAsync(o_gpu16.data(), d_O, o_gpu16.size() * 2, cudaMemcpyDeviceToHost,
+                                    ctx.stream_compute()));
+      ctx.sync_compute();
+      std::vector<float> o_gpu(o_ref.size());
+      for (size_t i = 0; i < o_ref.size(); ++i)
+        o_gpu[i] = betterdiff::cuda::Fp16BitsToFloat(o_gpu16[i]);
+      const float err_a16 = MaxAbsErr(o_ref, o_gpu);
+      std::cout << "[Parity] FlashAttention-2 FP16 (B=2, D=40) max_abs_err = " << err_a16 << "\n";
+      BD_VERIFY(err_a16 < 1e-2f, "FlashAttention-2 FP16 exceeded 1e-2 tolerance");
+    }
   }
 
   std::cout << "[PASS] All CUDA Kernel Numerical Parity tests (< 1e-2) passed!\n";

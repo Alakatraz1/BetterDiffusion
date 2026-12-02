@@ -6,10 +6,14 @@ namespace betterdiff::cuda {
 
 CudaContext::CudaContext(int device_id) : device_id_(device_id) {
   init();
-  core::LifecycleManager::instance().register_stream_teardown_callback([this]() { teardown(); });
+  teardown_cb_id_ = core::LifecycleManager::instance().register_stream_teardown_callback(
+      [this]() { teardown(); });
 }
 
-CudaContext::~CudaContext() { teardown(); }
+CudaContext::~CudaContext() {
+  core::LifecycleManager::instance().unregister_stream_teardown_callback(teardown_cb_id_);
+  teardown();
+}
 
 void CudaContext::init() {
   if (initialized_) {

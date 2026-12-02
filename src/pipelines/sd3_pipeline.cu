@@ -381,17 +381,17 @@ void Sd3Pipeline::run_stage2_denoise(formats::ModelTensorStore& store,
         t_mlp0_b ? t_mlp0_b->dtype : formats::WeightDType::F32, d_mid, B, D, 256,
         ctx_.stream_compute(), cuda::GemmActivation::SILU);
     cuda::launch_fused_quant_gemm_f32(
-        d_mid, d_tmlp2_w, t_mlp2_w->dtype, t_mlp2_b,
+        d_mid, d_tmlp2_w, t_mlp2_w->dtype, d_tmlp2_b,
         t_mlp2_b ? t_mlp2_b->dtype : formats::WeightDType::F32, d_cvec, B, D, D,
         ctx_.stream_compute());
 
     if (d_ymlp0_w != nullptr && d_ymlp2_w != nullptr) {
       cuda::launch_fused_quant_gemm_f32(
-          d_y_pool, d_ymlp0_w, y_mlp0_w->dtype, y_mlp0_b,
+          d_y_pool, d_ymlp0_w, y_mlp0_w->dtype, d_ymlp0_b,
           y_mlp0_b ? y_mlp0_b->dtype : formats::WeightDType::F32, d_mid, B, D, 2048,
           ctx_.stream_compute(), cuda::GemmActivation::SILU);
       cuda::launch_fused_quant_gemm_f32(
-          d_mid, d_ymlp2_w, y_mlp2_w->dtype, y_mlp2_b,
+          d_mid, d_ymlp2_w, y_mlp2_w->dtype, d_ymlp2_b,
           y_mlp2_b ? y_mlp2_b->dtype : formats::WeightDType::F32, d_cvec, B, D, D,
           ctx_.stream_compute(), cuda::GemmActivation::NONE, /*accumulate=*/true);
     }

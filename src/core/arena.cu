@@ -168,10 +168,10 @@ void* PinnedHostArena::alloc(size_t bytes, size_t alignment, bool write_combined
 
   size_t alloc_cap = std::max(default_slab_bytes_, AlignUp(bytes, 4096));
   void* raw = nullptr;
+  // Use coherent cudaHostAllocPortable page-locked memory so x86/Zen PCIe snooping guarantees
+  // deterministic visibility of host memcpy writes prior to user-mode cudaMemcpyAsync doorbells.
+  (void)write_combined;
   unsigned int flags = cudaHostAllocPortable;
-  if (write_combined) {
-    flags |= cudaHostAllocWriteCombined;
-  }
   BD_CUDA_CHECK(cudaHostAlloc(&raw, alloc_cap, flags));
 
   Slab s;
