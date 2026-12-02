@@ -1,0 +1,209 @@
+{
+  "schema_version": "1.0",
+  "project": "BetterDiffusion (betterdiff)",
+  "git_commit_tested": "8057764",
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 3050 Laptop GPU",
+    "compute_capability": "sm_86",
+    "vram_total_mib": 4096,
+    "vram_usable_mib": 3770,
+    "system_ram_gb": 16,
+    "os": "Linux x86_64",
+    "cuda_toolkit": "12.2",
+    "build_flags": "Release (-O3 --use_fast_math)"
+  },
+  "common_generation_params": {
+    "prompt": "cinematic alpine valley at golden hour, volumetric sunlight, crisp details, 8k",
+    "negative_prompt": "blurry, watermark, low quality, deformed",
+    "steps": 20,
+    "cfg_scale": 7.0,
+    "sampler": "Euler",
+    "seed": 42,
+    "teacache_threshold": 0.16
+  },
+  "end_to_end_benchmarks": [
+    {
+      "workload": "sd15_fp16_512x512",
+      "checkpoint": "v1-5-pruned-emaonly-fp16.safetensors",
+      "checkpoint_size_gb": 2.13,
+      "resolution": [512, 512],
+      "engines": {
+        "betterdiff_exact": {
+          "cold_total_ms": 9252.1,
+          "warm_total_ms": 8970.0,
+          "stage1_encode_ms": 332.8,
+          "stage2_denoise_ms": 7842.3,
+          "stage3_vae_ms": 1076.4,
+          "avg_it_per_sec": 2.55,
+          "peak_arena_mb": 1785,
+          "idle_vram_mib": 4,
+          "status": "ok"
+        },
+        "betterdiff_teacache": {
+          "cold_total_ms": 5616.1,
+          "warm_total_ms": 5290.0,
+          "stage1_encode_ms": 324.9,
+          "stage2_denoise_ms": 4212.0,
+          "stage3_vae_ms": 1078.8,
+          "avg_it_per_sec": 4.75,
+          "teacache_skipped_steps": 10,
+          "peak_arena_mb": 1785,
+          "idle_vram_mib": 4,
+          "status": "ok"
+        },
+        "comfyui_lowvram": {
+          "cold_total_ms": 13880.0,
+          "warm_total_ms": 4630.0,
+          "peak_vram_mib": 2476,
+          "idle_vram_mib": 2698,
+          "status": "ok"
+        },
+        "automatic1111_lowvram": {
+          "cold_total_ms": 25270.0,
+          "warm_total_ms": 19510.0,
+          "peak_vram_mib": 1764,
+          "idle_vram_mib": 172,
+          "status": "ok"
+        }
+      }
+    },
+    {
+      "workload": "sd15_fp16_768x768",
+      "checkpoint": "v1-5-pruned-emaonly-fp16.safetensors",
+      "checkpoint_size_gb": 2.13,
+      "resolution": [768, 768],
+      "engines": {
+        "betterdiff_exact": {
+          "cold_total_ms": 26056.3,
+          "warm_total_ms": 25920.0,
+          "stage1_encode_ms": 331.1,
+          "stage2_denoise_ms": 22970.8,
+          "stage3_vae_ms": 2754.0,
+          "avg_it_per_sec": 0.87,
+          "peak_arena_mb": 1967,
+          "idle_vram_mib": 4,
+          "status": "ok"
+        },
+        "betterdiff_teacache": {
+          "cold_total_ms": 14941.4,
+          "warm_total_ms": 14610.0,
+          "stage1_encode_ms": 339.0,
+          "stage2_denoise_ms": 11841.6,
+          "stage3_vae_ms": 2760.4,
+          "avg_it_per_sec": 1.69,
+          "teacache_skipped_steps": 10,
+          "peak_arena_mb": 1967,
+          "idle_vram_mib": 4,
+          "status": "ok"
+        },
+        "comfyui_lowvram": {
+          "cold_total_ms": 14070.0,
+          "warm_total_ms": 12840.0,
+          "peak_vram_mib": 2840,
+          "status": "ok"
+        },
+        "automatic1111_lowvram": {
+          "cold_total_ms": 34050.0,
+          "warm_total_ms": 33370.0,
+          "peak_vram_mib": 3702,
+          "status": "ok"
+        }
+      }
+    },
+    {
+      "workload": "sd15_fp16_1024x1024",
+      "checkpoint": "v1-5-pruned-emaonly-fp16.safetensors",
+      "checkpoint_size_gb": 2.13,
+      "resolution": [1024, 1024],
+      "engines": {
+        "betterdiff_exact": {
+          "cold_total_ms": 61720.0,
+          "warm_total_ms": 61050.0,
+          "peak_vram_mib": 3432,
+          "idle_vram_mib": 4,
+          "status": "ok"
+        },
+        "betterdiff_teacache": {
+          "cold_total_ms": 34630.0,
+          "warm_total_ms": 33090.0,
+          "peak_vram_mib": 3432,
+          "idle_vram_mib": 4,
+          "status": "ok"
+        },
+        "comfyui_lowvram": {
+          "cold_total_ms": 26730.0,
+          "warm_total_ms": 25420.0,
+          "peak_vram_mib": 3148,
+          "status": "ok"
+        },
+        "automatic1111_lowvram": {
+          "status": "oom_crash",
+          "error": "HTTP 500 CUDA out of memory"
+        }
+      }
+    },
+    {
+      "workload": "sdxl_1_0_base_fp16_1024x1024",
+      "checkpoint": "sd_xl_base_1.0.safetensors",
+      "checkpoint_size_gb": 6.94,
+      "resolution": [1024, 1024],
+      "engines": {
+        "betterdiff_exact": {
+          "cold_total_ms": 63878.9,
+          "stage1_encode_ms": 2392.4,
+          "stage2_denoise_ms": 56415.0,
+          "stage3_vae_ms": 5071.2,
+          "avg_it_per_sec": 0.35,
+          "peak_arena_mb": 2835,
+          "peak_vram_mib": 3432,
+          "idle_vram_mib": 4,
+          "status": "ok"
+        },
+        "betterdiff_teacache": {
+          "cold_total_ms": 44971.5,
+          "stage1_encode_ms": 2262.3,
+          "stage2_denoise_ms": 37743.7,
+          "stage3_vae_ms": 4965.0,
+          "avg_it_per_sec": 0.53,
+          "teacache_skipped_steps": 8,
+          "peak_arena_mb": 2836,
+          "peak_vram_mib": 3432,
+          "idle_vram_mib": 4,
+          "status": "ok"
+        },
+        "comfyui_lowvram": {
+          "cold_total_ms": 68730.0,
+          "peak_vram_mib": 3148,
+          "idle_vram_mib": 3146,
+          "status": "ok"
+        },
+        "automatic1111_lowvram": {
+          "status": "stalled_oom",
+          "error": "Exhausted 32 GiB RAM+Swap during checkpoint load"
+        }
+      }
+    }
+  ],
+  "kernel_microbenchmarks_sm86": [
+    {"kernel": "WMMA GEMM FP16 (128x64x32)", "shape": "1024x3072x3072", "latency_ms": 1.72, "tflops": 11.25, "weight_mb": 18.00, "cpu_fp64_max_abs_err": 9.68e-4},
+    {"kernel": "Fused WMMA GEMM Q8_0", "shape": "1024x3072x3072", "latency_ms": 2.00, "tflops": 9.66, "weight_mb": 9.56, "cpu_fp64_max_abs_err": 2.93e-4},
+    {"kernel": "Fused WMMA GEMM FP8_E4M3", "shape": "1024x3072x3072", "latency_ms": 2.21, "tflops": 8.73, "weight_mb": 9.00, "cpu_fp64_max_abs_err": 2.11e-5},
+    {"kernel": "Fused WMMA GEMM Q4_K", "shape": "1024x3072x3072", "latency_ms": 2.74, "tflops": 7.06, "weight_mb": 5.06, "cpu_fp64_max_abs_err": 3.91e-4},
+    {"kernel": "Fused WMMA GEMM Q6_K", "shape": "1024x3072x3072", "latency_ms": 2.87, "tflops": 6.73, "weight_mb": 7.38, "cpu_fp64_max_abs_err": 2.22e-4},
+    {"kernel": "Fused WMMA GEMM Q5_K", "shape": "1024x3072x3072", "latency_ms": 3.12, "tflops": 6.20, "weight_mb": 6.19, "cpu_fp64_max_abs_err": 3.03e-4},
+    {"kernel": "Multi-Warp FlashAttention-2 FP16", "shape": "N=1024,H=20,D=64", "latency_ms": 1.71, "tflops": 3.15, "weight_mb": 0.0, "cpu_fp64_max_abs_err": 2.23e-5},
+    {"kernel": "Multi-Warp FlashAttention-2 FP16", "shape": "N=1024,H=24,D=128", "latency_ms": 5.13, "tflops": 2.51, "weight_mb": 0.0, "cpu_fp64_max_abs_err": 2.72e-5},
+    {"kernel": "Implicit-IM2COL WMMA Conv2d 3x3 FP16", "shape": "256->256,64x64", "latency_ms": 0.85, "tflops": 5.70, "weight_mb": 0.0, "cpu_fp64_max_abs_err": 2.48e-4}
+  ],
+  "install_footprint_mb": {
+    "betterdiff": 33,
+    "comfyui_venv": 6500,
+    "automatic1111_venv": 5300
+  },
+  "ctest_verification": {
+    "tests_passed": 3,
+    "tests_total": 3,
+    "vram_leak_bytes_after_unload": 0,
+    "cuda_malloc_count_multi_gen": 1
+  }
+}

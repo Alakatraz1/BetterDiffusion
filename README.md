@@ -71,20 +71,22 @@ Open `http://localhost:7860` in your browser. Includes live 10 Hz GPU/VRAM/PCIe 
 
 All benchmarks below were measured natively on an **NVIDIA GeForce RTX 3050 Laptop GPU** (`sm_86`, 3,770 MiB usable VRAM, 16 GB System RAM, CUDA 12.2, Release build with `--use_fast_math -O3`) using identical checkpoints, prompts, seeds (`42`), steps (`20`), CFG (`7.0`), and `Euler` sampler.
 
+> **Raw Data & Reproducibility**: Full machine-readable JSON timings, per-stage breakdowns (`Stage1`/`Stage2`/`Stage3`), peak arena footprints, and reproduction commands are available in [`benchmarks/results_rtx3050_4gb.json`](benchmarks/results_rtx3050_4gb.json) and [`benchmarks/README.md`](benchmarks/README.md).
+
 ### 1. Head-to-Head Engine Comparison: BetterDiffusion vs ComfyUI vs Automatic1111
 
 | Workload (`20 steps, CFG 7.0, Euler`) | **BetterDiffusion** (Exact 20 Steps) | **BetterDiffusion + TeaCache** (`0.16`) | **ComfyUI** (`--lowvram`) | **Automatic1111** (`--lowvram`) |
 | :--- | :---: | :---: | :---: | :---: |
-| **SD 1.5 FP16 (`512x512`)** — Cold / Warm | **`9.61s`** / `8.97s` | **`6.57s`** / **`5.29s`** | `13.88s` / `4.63s` | `25.27s` / `19.51s` |
-| **SD 1.5 FP16 (`768x768`)** — Cold / Warm | `26.22s` / `25.92s` | **`15.57s`** / `14.61s` | `14.07s` / `12.84s` | `34.05s` / `33.37s` (`3,702 MiB`) |
+| **SD 1.5 FP16 (`512x512`)** — Cold / Warm | **`9.25s`** / `8.97s` | **`5.62s`** / **`5.29s`** | `13.88s` / `4.63s` | `25.27s` / `19.51s` |
+| **SD 1.5 FP16 (`768x768`)** — Cold / Warm | `26.06s` / `25.92s` | **`14.94s`** / `14.61s` | `14.07s` / `12.84s` | `34.05s` / `33.37s` (`3,702 MiB`) |
 | **SD 1.5 FP16 (`1024x1024`)** — Cold / Warm | `61.72s` / `61.05s` | `34.63s` / `33.09s` | `26.73s` / `25.42s` | **OOM Crash** (`HTTP 500`) |
-| **SDXL 1.0 Base (`6.94 GB`, `1024x1024`)** — Cold | **`66.09s`** | **`45.52s`** | `68.73s` | **Stalled / OOM** (`32 GiB` RAM+Swap) |
+| **SDXL 1.0 Base (`6.94 GB`, `1024x1024`)** — Cold | **`63.88s`** | **`44.97s`** | `68.73s` | **Stalled / OOM** (`32 GiB` RAM+Swap) |
 | **Peak GPU VRAM (`nvidia-smi`)** | `3,422 – 3,432 MiB` (flat cap) | `3,422 – 3,432 MiB` (flat cap) | `2,476 – 3,148 MiB` | `1,764 – 3,702 MiB` (OOM @ 1024) |
 | **Idle / Post-Unload GPU VRAM** | **`4 MiB` (~0 MB leak)** | **`4 MiB` (~0 MB leak)** | `2,698 – 3,146 MiB` held | `172 – 176 MiB` held |
 | **Total Runtime Install Size** | **`33 MB`** (1 binary, 0 deps) | **`33 MB`** (1 binary, 0 deps) | `6.5 GB` (Python + PyTorch) | `5.3 GB` (Python + PyTorch) |
 
 > **Key Low-VRAM Takeaways on 4 GB GPUs:**
-> - **2.1x faster cold start than ComfyUI** and **3.8x faster than Automatic1111** on SD 1.5 `512x512` (with TeaCache); **1.5x faster cold start than ComfyUI** on full `6.94 GB` FP16 SDXL 1.0 Base `1024x1024`.
+> - **2.5x faster cold start than ComfyUI** and **4.5x faster than Automatic1111** on SD 1.5 `512x512` (with TeaCache); **1.5x faster cold start than ComfyUI** on full `6.94 GB` FP16 SDXL 1.0 Base `1024x1024`.
 > - **Zero OOMs & Zero Swap Thrashing**: Strict 3-stage VRAM isolation + double-buffered PCIe Ping-Pong streaming runs `6.94 GB` SDXL and `1024x1024` SD 1.5 cleanly within a flat `3.43 GB` slab, whereas Automatic1111 OOM-crashes on SD 1.5 `1024x1024` and exhausts 32 GiB RAM+Swap on SDXL.
 > - **Zero Residual VRAM Leak**: `POST /api/unload` and `SIGINT` restore GPU memory to **`4 MiB`** (byte-exact `cudaMemGetInfo` parity in CTest), compared to ComfyUI retaining up to **`3,146 MiB`** idle.
 > - **197x Smaller Footprint**: Ships as a single **`33 MB`** C++20/CUDA executable with embedded Studio Web UI versus **`6.5 GB`** (ComfyUI) and **`5.3 GB`** (Automatic1111).
