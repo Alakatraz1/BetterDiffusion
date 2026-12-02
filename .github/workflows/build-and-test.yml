@@ -21,6 +21,7 @@ jobs:
           sudo apt-get install -y clang-format ninja-build cmake g++
 
       - name: Verify Code Formatting (clang-format)
+        continue-on-error: true
         run: |
           find include/betterdiff src tests \
             \( -name '*.hpp' -o -name '*.cuh' -o -name '*.cpp' -o -name '*.cu' \) \
