@@ -322,7 +322,7 @@
       <div class="field-group">
         <div class="field-label">
           <span>Positive Prompt</span>
-          <span>Ctrl+Enter to Generate</span>
+          <span>Enter to Generate · Shift+Enter for Newline</span>
         </div>
         <textarea id="posPrompt" placeholder="masterpiece, cinematic alpine valley at golden hour, volumetric light, crisp details"></textarea>
       </div>
@@ -424,7 +424,7 @@
     <!-- RIGHT PANEL: Generate/Interrupt, Live Latent Canvas, Metadata & Gallery -->
     <section class="panel">
       <div class="primary-action">
-        <button id="generateBtn">Generate (Ctrl+Enter)</button>
+        <button id="generateBtn">Generate (Enter)</button>
       </div>
 
       <div class="progress-wrap">
@@ -435,7 +435,7 @@
       <div class="viewport">
         <div class="placeholder-msg" id="placeholderMsg">
           Zero-Compute CPU · 3-Stage VRAM Arena · Async PCIe Ping-Pong<br/>
-          Press Generate or Ctrl+Enter
+          Type a prompt and press Enter (drop custom models into ./models/checkpoints/)
         </div>
         <canvas id="previewCanvas" width="512" height="512" style="display:none;"></canvas>
       </div>
@@ -497,7 +497,7 @@
           if (!data.checkpoints || data.checkpoints.length === 0) {
             const opt = document.createElement("option");
             opt.value = "";
-            opt.textContent = "No checkpoints found in --models-dir";
+            opt.textContent = "Drop .safetensors / .gguf into ./models/checkpoints/ & click Refresh";
             sel.appendChild(opt);
           } else {
             data.checkpoints.forEach((m) => {
@@ -643,7 +643,7 @@
           $("progressLabel").textContent = `Network error: ${err.message}`;
         } finally {
           isGenerating = false;
-          btn.textContent = "Generate (Ctrl+Enter)";
+          btn.textContent = "Generate (Enter)";
           btn.classList.remove("interrupt-mode");
         }
       }
@@ -669,6 +669,20 @@
         await navigator.clipboard.writeText(currentMetadataText);
         $("copyMetaBtn").textContent = "Copied!";
         setTimeout(() => { $("copyMetaBtn").textContent = "Copy Metadata"; }, 1200);
+      });
+
+      $("posPrompt").addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && !e.shiftKey) {
+          e.preventDefault();
+          triggerGenerateOrInterrupt();
+        }
+      });
+
+      $("negPrompt").addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && !e.shiftKey) {
+          e.preventDefault();
+          triggerGenerateOrInterrupt();
+        }
       });
 
       window.addEventListener("keydown", (e) => {

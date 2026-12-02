@@ -232,14 +232,26 @@ int main(int argc, char** argv) {
     }
 
     // Studio Web UI + A1111 REST + 10 Hz WebSocket Server Mode
-    if (srv_cfg.models_dir.empty() && !srv_cfg.default_model_path.empty()) {
-      srv_cfg.models_dir = fs::path(srv_cfg.default_model_path).parent_path().string();
+    if (srv_cfg.models_dir.empty()) {
+      if (!srv_cfg.default_model_path.empty()) {
+        srv_cfg.models_dir = fs::path(srv_cfg.default_model_path).parent_path().string();
+      } else {
+        srv_cfg.models_dir = "./models";
+      }
     }
+    if (srv_cfg.output_dir.empty()) {
+      srv_cfg.output_dir = "./outputs";
+    }
+    std::error_code ec;
+    fs::create_directories(srv_cfg.models_dir, ec);
+    fs::create_directories(srv_cfg.output_dir, ec);
 
     betterdiff::server::HttpWsServer server(srv_cfg, ctx, vram, pinned);
     server.start();
-    std::cout << "[betterdiff] Studio UI & REST/WS API listening at http://" << srv_cfg.host << ":"
-              << server.bound_port() << "\n"
+    const std::string display_host = (srv_cfg.host == "0.0.0.0") ? "localhost" : srv_cfg.host;
+    std::cout << "[betterdiff] Studio UI & REST/WS API listening at http://" << display_host << ":"
+              << server.bound_port() << " (models: " << srv_cfg.models_dir
+              << ", outputs: " << srv_cfg.output_dir << ")\n"
               << "[betterdiff] Idle auto-unload: " << srv_cfg.idle_unload_sec
               << "s | Press Ctrl+C for zero-leak shutdown.\n";
     server.run_blocking();

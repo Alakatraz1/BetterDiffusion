@@ -7,7 +7,6 @@ bin/
 lib/
 
 # Model checkpoints & weights (never commit inside repo)
-models/
 checkpoints/
 loras/
 vae/

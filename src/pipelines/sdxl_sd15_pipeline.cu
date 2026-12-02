@@ -558,7 +558,7 @@ void SdxlSd15Pipeline::run_stage2_denoise(formats::ModelTensorStore& store,
   const size_t base_hw = static_cast<size_t>(lat_h * lat_w);
   const size_t workspace_reserve =
       std::max<size_t>(180ULL * 1024ULL * 1024ULL,
-                       static_cast<size_t>(B) * base_hw * 320 * sizeof(__half) * 22);
+                       static_cast<size_t>(B) * base_hw * 320 * sizeof(__half) * 23);
   streamer.prepare(workspace_reserve, req.force_ping_pong);
 
   // Upload prompt context [B, 77, context_dim] and optional SDXL ADM [B, 2816]
@@ -698,11 +698,13 @@ void SdxlSd15Pipeline::run_stage2_denoise(formats::ModelTensorStore& store,
       };
       std::vector<SkipSlot> skips(static_cast<size_t>(num_input_blocks));
 
-      // Reusable ping-pong feature buffers for ResBlock + Transformer inside VramArena
-      // Largest NCHW activation in SD1.5/SDXL UNet is 640 channels at full lat_h x lat_w
-      // (after skip concat) or 1280 at half-res (320 equiv) or 2560 at quarter-res (160 equiv).
+      // Reusable ping-pong feature buffers for ResBlock + Transformer inside VramArena.
+      // At full latent resolution (lat_h x lat_w), output_blocks after upsample concat
+      // up to 640 + 320 = 960 channels (ws_a holds GroupNorm(concat) input to Conv2d),
+      // while ws_b/ws_c/ws_d hold at most 640 channels at full latent resolution.
+      const size_t max_ws_a_elems = static_cast<size_t>(B) * 960 * lat_h * lat_w;
       const size_t max_feat_elems = static_cast<size_t>(B) * 640 * lat_h * lat_w;
-      __half* ws_a = vram_.alloc_typed<__half>(max_feat_elems, 256);
+      __half* ws_a = vram_.alloc_typed<__half>(max_ws_a_elems, 256);
       __half* ws_b = vram_.alloc_typed<__half>(max_feat_elems, 256);
       __half* ws_c = vram_.alloc_typed<__half>(max_feat_elems, 256);
       __half* ws_d = vram_.alloc_typed<__half>(max_feat_elems, 256);
