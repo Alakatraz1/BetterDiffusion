@@ -2,6 +2,7 @@
 #include "betterdiff/core/lifecycle.hpp"
 #include "betterdiff/core/telemetry.hpp"
 #include "betterdiff/cuda/cuda_context.cuh"
+#include "betterdiff/cuda/ping_pong_streamer.cuh"
 #include "betterdiff/formats/model_inspector.hpp"
 #include "betterdiff/pipelines/pipeline_base.hpp"
 #include "betterdiff/server/http_ws_server.hpp"
@@ -63,6 +64,8 @@ void PrintUsage(const char* argv0) {
             << "  --vram-reserve-mb <mb>     OS compositor VRAM safety buffer (default: 350)\n"
             << "  --max-vram-mb <mb>         Enforce strict VRAM slab ceiling (0 = auto)\n"
             << "  --device <id>              CUDA GPU device index (default: 0)\n"
+            << "  --clear-cache              Delete quantized .bdq SSD cache files & exit\n"
+            << "  --no-disk-cache            Skip writing/reading .bdq SSD cache files\n"
             << "  --help, -h                 Show this help message\n";
 }
 
@@ -76,6 +79,7 @@ int main(int argc, char** argv) {
   size_t max_vram_mb = 0;
   int device_id = 0;
   bool serve_explicit = false;
+  bool clear_cache = false;
 
   for (int i = 1; i < argc; ++i) {
     std::string arg = argv[i];
@@ -182,10 +186,30 @@ int main(int argc, char** argv) {
       max_vram_mb = static_cast<size_t>(std::stoull(next_val()));
     } else if (arg == "--device") {
       device_id = std::stoi(next_val());
+    } else if (arg == "--clear-cache") {
+      clear_cache = true;
+    } else if (arg == "--no-disk-cache") {
+#if defined(_WIN32)
+      _putenv_s("BETTERDIFF_NO_DISK_CACHE", "1");
+#else
+      setenv("BETTERDIFF_NO_DISK_CACHE", "1", 1);
+#endif
     } else {
       std::cerr << "Unknown argument: " << arg << "\n";
       PrintUsage(argv[0]);
       return 1;
+    }
+  }
+
+  if (clear_cache) {
+    const auto st = betterdiff::cuda::PingPongStreamer::clear_bdq_cache();
+    std::cout << "[betterdiff] Cleared " << st.file_count << " .bdq cache file(s) ("
+              << std::fixed << std::setprecision(1)
+              << (static_cast<double>(st.total_bytes) / (1024.0 * 1024.0))
+              << " MB freed) in " << betterdiff::cuda::PingPongStreamer::bdq_cache_dir()
+              << "\n";
+    if (!serve_explicit && cli_out_png.empty() && cli_req.model_path.empty()) {
+      return 0;
     }
   }
 

@@ -319,6 +319,9 @@
     <div class="ckpt-controls">
       <select id="modelSelect" title="Diffusion Checkpoint"></select>
       <button class="btn" id="refreshModelsBtn" title="Rescan Models Directory">&#x21bb; Refresh</button>
+      <button class="btn" id="clearCacheBtn" title="Delete quantized .bdq SSD cache files (~/.cache/betterdiff)">
+        Clear Cache (0 MB)
+      </button>
       <button class="btn btn-danger" id="unloadBtn" title="Unmap files & free 100% of VRAM slab">
         Unload / Purge VRAM
       </button>
@@ -376,7 +379,7 @@
 
       <div class="field-group">
         <div class="field-label"><span>Negative Prompt</span></div>
-        <textarea id="negPrompt" placeholder="blurry, watermark, low quality, deformed, artifacts"></textarea>
+        <textarea id="negPrompt" placeholder="blurry, watermark, low quality, deformed, artifacts">blurry, low quality, deformed, bad anatomy, extra limbs, text, watermark, signature, ugly, artifacts</textarea>
       </div>
 
       <div class="grid-2">
@@ -385,7 +388,7 @@
           <select id="samplerSelect">
             <option value="Euler">Euler</option>
             <option value="Euler a">Euler a</option>
-            <option value="DPM++ 2M Karras">DPM++ 2M Karras</option>
+            <option value="DPM++ 2M Karras" selected>DPM++ 2M Karras</option>
             <option value="DPM++ 2M SDE">DPM++ 2M SDE</option>
             <option value="UniPC">UniPC</option>
             <option value="FlowMatch Euler">FlowMatch Euler</option>
@@ -645,6 +648,18 @@
         if (lastResolvedSeed >= 0) $("seedInput").value = String(lastResolvedSeed);
       });
 
+      let initialArchApplied = false;
+      function applyArchDefaults() {
+        const sel = $("modelSelect");
+        const opt = sel.options[sel.selectedIndex];
+        const arch = opt ? (opt.dataset.arch || "") : "";
+        const isHiRes = arch.includes("SDXL") || arch.includes("FLUX") || arch.includes("SD3");
+        const target = isHiRes ? "1024" : "512";
+        $("widthRange").value = $("widthNum").value = target;
+        $("heightRange").value = $("heightNum").value = target;
+      }
+      $("modelSelect").addEventListener("change", applyArchDefaults);
+
       async function loadModels() {
         try {
           const res = await fetch("/api/models");
@@ -660,10 +675,15 @@
             data.checkpoints.forEach((m) => {
               const opt = document.createElement("option");
               opt.value = m.path;
+              opt.dataset.arch = m.arch || "";
               opt.textContent = `${m.filename} ${m.tag} (${m.size_mb} MB)`;
               if (m.path === data.active_model) opt.selected = true;
               sel.appendChild(opt);
             });
+            if (!initialArchApplied) {
+              applyArchDefaults();
+              initialArchApplied = true;
+            }
           }
 
           cachedLoras = data.loras || [];
@@ -811,11 +831,32 @@
           isGenerating = false;
           btn.textContent = "Generate (Enter)";
           btn.classList.remove("interrupt-mode");
+          refreshCacheInfo();
         }
+      }
+
+      async function refreshCacheInfo() {
+        try {
+          const r = await fetch("/api/cache");
+          const c = await r.json();
+          const mb = c.total_mb || 0;
+          const label = mb >= 1024 ? `${(mb / 1024).toFixed(2)} GB` : `${mb.toFixed(0)} MB`;
+          $("clearCacheBtn").textContent = `Clear Cache (${label})`;
+        } catch (_) {}
       }
 
       $("generateBtn").addEventListener("click", triggerGenerateOrInterrupt);
       $("refreshModelsBtn").addEventListener("click", loadModels);
+      $("clearCacheBtn").addEventListener("click", async () => {
+        const res = await fetch("/api/cache/clear", { method: "POST" });
+        const d = await res.json();
+        await refreshCacheInfo();
+        const freed = (d.freed_mb || 0) >= 1024
+          ? `${((d.freed_mb || 0) / 1024).toFixed(2)} GB`
+          : `${(d.freed_mb || 0).toFixed(0)} MB`;
+        $("progressLabel").textContent =
+          `Cleared ${freed} SSD cache (${d.files_removed || 0} file(s))`;
+      });
       $("unloadBtn").addEventListener("click", async () => {
         await fetch("/api/unload", { method: "POST" });
         $("progressBar").style.width = "0%";
@@ -859,6 +900,7 @@
       });
 
       loadModels();
+      refreshCacheInfo();
       connectWebSocket();
     })();
   </script>

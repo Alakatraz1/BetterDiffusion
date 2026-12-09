@@ -266,9 +266,11 @@ CachedConditioning SdxlSd15Pipeline::run_stage1_encode(formats::ModelTensorStore
     auto build_adm = [&](const std::vector<float>& pool_g, std::vector<float>& adm_out) {
       adm_out = pool_g;
       adm_out.resize(1280, 0.0f);
-      // orig_size = (H, W), crop_top_left = (0, 0), target_size = (H, W)
-      AppendSinusoidalScalar256(static_cast<float>(req.height), adm_out);
-      AppendSinusoidalScalar256(static_cast<float>(req.width), adm_out);
+      // orig_size clamped >= 1024 to prevent aesthetic degradation at lower target resolutions
+      const float orig_h = std::max(1024.0f, static_cast<float>(req.height));
+      const float orig_w = std::max(1024.0f, static_cast<float>(req.width));
+      AppendSinusoidalScalar256(orig_h, adm_out);
+      AppendSinusoidalScalar256(orig_w, adm_out);
       AppendSinusoidalScalar256(0.0f, adm_out);
       AppendSinusoidalScalar256(0.0f, adm_out);
       AppendSinusoidalScalar256(static_cast<float>(req.height), adm_out);

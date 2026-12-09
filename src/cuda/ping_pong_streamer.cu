@@ -412,11 +412,12 @@ size_t PingPongStreamer::prepare(size_t workspace_reserve_bytes, bool force_ping
     }
   }
 
+  const char* no_disk = std::getenv("BETTERDIFF_NO_DISK_CACHE");
+  const bool disk_cache_enabled = (no_disk == nullptr || std::string(no_disk) != "1");
   std::string bdq_path;
-  if (eff_q != QuantMode::FP16 && !cache_key.empty() && !any_lora &&
+  if (disk_cache_enabled && eff_q != QuantMode::FP16 && !cache_key.empty() && !any_lora &&
       total_all_blocks > 100ULL * 1024ULL * 1024ULL) {
-    const char* home = std::getenv("HOME");
-    std::string cache_dir = home ? (std::string(home) + "/.cache/betterdiff") : "/tmp/betterdiff";
+    std::string cache_dir = bdq_cache_dir();
     std::error_code ec;
     fs::create_directories(cache_dir, ec);
     std::ostringstream ss;
@@ -757,6 +758,52 @@ void PingPongStreamer::release_block(size_t block_idx) {
   BD_CUDA_CHECK(cudaEventRecord(slot_free_events_[slot], ctx_.stream_compute()));
   slot_has_inflight_compute_[slot] = true;
   slot_loaded_block_[slot] = -1;
+}
+
+static bool IsBdqCacheFilename(const std::string& name) {
+  auto ends_with = [&](const char* suf) {
+    const size_t sl = std::strlen(suf);
+    return name.size() >= sl && name.compare(name.size() - sl, sl, suf) == 0;
+  };
+  return ends_with(".bdq") || ends_with(".bdq.tmp");
+}
+
+std::string PingPongStreamer::bdq_cache_dir() {
+  const char* home = std::getenv("HOME");
+  return home ? (std::string(home) + "/.cache/betterdiff") : "/tmp/betterdiff";
+}
+
+PingPongStreamer::BdqCacheStats PingPongStreamer::inspect_bdq_cache() {
+  BdqCacheStats st;
+  const fs::path dir(bdq_cache_dir());
+  std::error_code ec;
+  if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec)) return st;
+  for (const auto& entry : fs::directory_iterator(dir, ec)) {
+    if (!entry.is_regular_file(ec)) continue;
+    if (IsBdqCacheFilename(entry.path().filename().string())) {
+      st.file_count++;
+      st.total_bytes += entry.file_size(ec);
+    }
+  }
+  return st;
+}
+
+PingPongStreamer::BdqCacheStats PingPongStreamer::clear_bdq_cache() {
+  BdqCacheStats removed;
+  const fs::path dir(bdq_cache_dir());
+  std::error_code ec;
+  if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec)) return removed;
+  for (const auto& entry : fs::directory_iterator(dir, ec)) {
+    if (!entry.is_regular_file(ec)) continue;
+    if (IsBdqCacheFilename(entry.path().filename().string())) {
+      const uint64_t sz = entry.file_size(ec);
+      if (fs::remove(entry.path(), ec)) {
+        removed.file_count++;
+        removed.total_bytes += sz;
+      }
+    }
+  }
+  return removed;
 }
 
 }  // namespace betterdiff::cuda

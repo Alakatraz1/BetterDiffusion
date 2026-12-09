@@ -11,6 +11,14 @@ lib/
 /loras/
 /vae/
 /text_encoders/
+models/checkpoints/*
+!models/checkpoints/.gitkeep
+models/loras/*
+!models/loras/.gitkeep
+models/vae/*
+!models/vae/.gitkeep
+models/encoders/*
+!models/encoders/.gitkeep
 *.gguf
 *.safetensors
 *.ckpt
@@ -18,6 +26,7 @@ lib/
 *.pth
 *.bin
 *.onnx
+*.bdq
 
 # Generated outputs & caches
 outputs/

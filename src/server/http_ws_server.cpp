@@ -870,6 +870,31 @@ void HttpWsServer::handle_http_client(int client_fd, const std::string& raw_req)
     return;
   }
 
+  if (method == "GET" && path == "/api/cache") {
+    const auto st = cuda::PingPongStreamer::inspect_bdq_cache();
+    std::ostringstream js;
+    js << "{\"files\":" << st.file_count << ",\"total_mb\":" << std::fixed << std::setprecision(1)
+       << (static_cast<double>(st.total_bytes) / (1024.0 * 1024.0))
+       << ",\"dir\":\"" << JsonEscape(cuda::PingPongStreamer::bdq_cache_dir()) << "\"}";
+    const std::string j = js.str();
+    SendHttpResponse(client_fd, 200, "application/json", j.data(), j.size());
+    ::close(client_fd);
+    return;
+  }
+
+  if (method == "POST" && path == "/api/cache/clear") {
+    std::lock_guard<std::mutex> lock(engine_mutex_);
+    const auto cleared = cuda::PingPongStreamer::clear_bdq_cache();
+    std::ostringstream js;
+    js << "{\"cleared\":true,\"files_removed\":" << cleared.file_count
+       << ",\"freed_mb\":" << std::fixed << std::setprecision(1)
+       << (static_cast<double>(cleared.total_bytes) / (1024.0 * 1024.0)) << "}";
+    const std::string j = js.str();
+    SendHttpResponse(client_fd, 200, "application/json", j.data(), j.size());
+    ::close(client_fd);
+    return;
+  }
+
   if (method == "POST" &&
       (path == "/api/generate" || path == "/sdapi/v1/txt2img" || path == "/sdapi/v1/img2img")) {
     int status_code = 200;

@@ -104,6 +104,14 @@ class PingPongStreamer {
   size_t slot_bytes() const noexcept { return max_streamed_block_bytes_; }
   uint64_t total_pcie_streamed_bytes() const noexcept { return total_streamed_bytes_; }
 
+  struct BdqCacheStats {
+    size_t file_count = 0;
+    uint64_t total_bytes = 0;
+  };
+  static std::string bdq_cache_dir();
+  static BdqCacheStats inspect_bdq_cache();
+  static BdqCacheStats clear_bdq_cache();
+
  private:
   void issue_prefetch_async(size_t block_idx);
   static void stage_block_to_host(StreamBlockPack& block, uint8_t* dst_host,
