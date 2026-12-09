@@ -85,7 +85,7 @@ CachedConditioning Sd3Pipeline::run_stage1_encode(formats::ModelTensorStore& sto
         s = &ext;
         pfx = "";
       }
-      ClipEncoderConfig cfg{pfx, 768, 12, 12, 3072, true, true, 2, 49407};
+      ClipEncoderConfig cfg{pfx, 768, 12, 12, 3072, true, true, 2, 49407, false};
       execute_clip_encoder_gpu(*s, cfg, clip_tokenizer_.encode(text, 77, 49407), l_hid, l_pool);
       ext.close_all();
       vram_.reset_stage();
@@ -102,7 +102,7 @@ CachedConditioning Sd3Pipeline::run_stage1_encode(formats::ModelTensorStore& sto
         s = &ext;
         pfx = "";
       }
-      ClipEncoderConfig cfg{pfx, 1280, 32, 20, 5120, false, true, 2, 0};
+      ClipEncoderConfig cfg{pfx, 1280, 32, 20, 5120, false, true, 2, 0, false};
       execute_clip_encoder_gpu(*s, cfg, clip_tokenizer_.encode(text, 77, 0), g_hid, g_pool);
       ext.close_all();
       vram_.reset_stage();

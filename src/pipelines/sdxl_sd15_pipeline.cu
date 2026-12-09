@@ -218,7 +218,8 @@ CachedConditioning SdxlSd15Pipeline::run_stage1_encode(formats::ModelTensorStore
     cfg_l.num_layers = 12;
     cfg_l.num_heads = 12;
     cfg_l.quick_gelu = true;
-    cfg_l.clip_skip = std::max(2, req.clip_skip);
+    cfg_l.apply_final_ln = false;
+    cfg_l.clip_skip = std::clamp(req.clip_skip, 1, 4);
 
     ClipEncoderConfig cfg_g;
     cfg_g.prefix = g_prefix;
@@ -227,7 +228,8 @@ CachedConditioning SdxlSd15Pipeline::run_stage1_encode(formats::ModelTensorStore
     cfg_g.num_heads = 20;
     cfg_g.quick_gelu = false;  // OpenCLIP ViT-bigG uses standard GELU!
     cfg_g.has_text_projection = true;
-    cfg_g.clip_skip = std::max(2, req.clip_skip);
+    cfg_g.apply_final_ln = false;
+    cfg_g.clip_skip = std::clamp(req.clip_skip, 1, 4);
 
     const auto pos_l_toks = clip_tokenizer_.encode(req.prompt, 77, 49407);
     const auto neg_l_toks = clip_tokenizer_.encode(req.negative_prompt, 77, 49407);
@@ -719,12 +721,40 @@ void SdxlSd15Pipeline::run_stage2_denoise(formats::ModelTensorStore& store,
     }
   }
 
+  // Detect v-prediction and Zero-Terminal-SNR markers from checkpoint metadata or overrides
+  const auto lower_str = [](std::string s) {
+    for (size_t i = 0; i < s.size(); ++i) {
+      s[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(s[i])));
+    }
+    return s;
+  };
+  const std::string model_low = lower_str(req.model_path);
+  const bool meta_vpred =
+      (store.find("v_pred") != nullptr || store.find("model_sampling.v_pred") != nullptr ||
+       model_low.find("vpred") != std::string::npos ||
+       model_low.find("v-pred") != std::string::npos ||
+       model_low.find("v_pred") != std::string::npos);
+  const bool meta_ztsnr =
+      (store.find("ztsnr") != nullptr ||
+       model_low.find("ztsnr") != std::string::npos ||
+       (meta_vpred && model_low.find("noob") != std::string::npos));
+  const bool use_v_pred =
+      (req.prediction_type == PredictionType::V_PRED) ? true
+      : (req.prediction_type == PredictionType::EPS)  ? false
+                                                      : meta_vpred;
+  const bool use_ztsnr =
+      (req.zero_terminal_snr == 1) ? true
+      : (req.zero_terminal_snr == 0) ? false
+                                     : meta_ztsnr;
+
   // Build noise schedule
   std::vector<float> sigmas;
   std::vector<float> explicit_timesteps;
-  if (req.sampler == SamplerType::DPMPP_2M_KARRAS ||
-      req.sampler == SamplerType::DPMPP_2M_SDE ||
-      req.sampler == SamplerType::UNIPC) {
+  if (use_ztsnr) {
+    sigmas = build_ztsnr_sigmas(req.steps, explicit_timesteps);
+  } else if (req.sampler == SamplerType::DPMPP_2M_KARRAS ||
+             req.sampler == SamplerType::DPMPP_2M_SDE ||
+             req.sampler == SamplerType::UNIPC) {
     sigmas = build_karras_sigmas(req.steps);
   } else {
     sigmas = build_linear_quad_sigmas(req.steps, explicit_timesteps);
@@ -1196,9 +1226,24 @@ void SdxlSd15Pipeline::run_stage2_denoise(formats::ModelTensorStore& store,
       }
     }
 
-    // Compute denoised prediction x0_hat = x - sigma * eps
-    cuda::launch_axpby_f32(1.0f, d_x_lat, -sigma, d_eps, d_denoised, lat_numel,
-                           ctx_.stream_compute());
+    if (use_v_pred) {
+      // Karras / EDM v-prediction conversion:
+      //   c_skip = 1 / (sigma^2 + 1), c_out = -sigma / sqrt(sigma^2 + 1)
+      //   x0_hat = c_skip * x + c_out * v_out
+      //   eps_eff = (x - x0_hat) / sigma (used by Euler/Euler-a/etc.)
+      const float inv_s2p1 = 1.0f / (sigma * sigma + 1.0f);
+      const float c_skip = inv_s2p1;
+      const float c_out = -sigma * std::sqrt(inv_s2p1);
+      cuda::launch_axpby_f32(c_skip, d_x_lat, c_out, d_eps, d_denoised, lat_numel,
+                             ctx_.stream_compute());
+      const float inv_s = 1.0f / std::max(sigma, 1e-6f);
+      cuda::launch_axpby_f32(inv_s, d_x_lat, -inv_s, d_denoised, d_eps, lat_numel,
+                             ctx_.stream_compute());
+    } else {
+      // Standard epsilon prediction: x0_hat = x - sigma * eps
+      cuda::launch_axpby_f32(1.0f, d_x_lat, -sigma, d_eps, d_denoised, lat_numel,
+                             ctx_.stream_compute());
+    }
 
     // Solver update step -> d_x_lat
     if ((req.sampler == SamplerType::DPMPP_2M_KARRAS || req.sampler == SamplerType::UNIPC) &&

@@ -34,6 +34,15 @@ std::string SamplerToString(SamplerType s);
 cuda::QuantMode ParseQuantMode(const std::string& name);
 std::string QuantModeToString(cuda::QuantMode q);
 
+enum class PredictionType {
+  AUTO = 0,
+  EPS = 1,
+  V_PRED = 2
+};
+
+PredictionType ParsePredictionType(const std::string& name);
+std::string PredictionTypeToString(PredictionType p);
+
 struct LoraSpec {
   std::string path;
   float strength = 1.0f;
@@ -80,6 +89,16 @@ struct GenerationRequest {
   float hires_scale = 1.5f;
   int hires_steps = 12;
   float hires_denoise = 0.5f;
+
+  // Group 1 v-prediction / Zero-Terminal-SNR overrides (Illustrious / NoobAI v-pred)
+  PredictionType prediction_type = PredictionType::AUTO;
+  int zero_terminal_snr = -1;  // -1 = auto, 0 = off, 1 = on
+
+  // Wan 2.1 Video Generation parameters (T2V & I2V)
+  int num_frames = 17;       // 1 + 4*k (e.g. 17, 33, 49, 81)
+  int fps = 16;
+  float flow_shift = 5.0f;
+  std::string out_video_path;
 };
 
 struct StepProgress {
@@ -113,6 +132,8 @@ struct GenerationResult {
   int teacache_skipped_steps = 0;
   size_t peak_vram_arena_bytes = 0;
   uint64_t pcie_streamed_bytes = 0;
+  std::string video_mp4_path;
+  int video_frame_count = 0;
 };
 
 // Host-side cached prompt conditioning (and optional VAE-encoded init latents) produced by Stage 1.
@@ -157,6 +178,8 @@ class PipelineBase {
 
   void clear_prompt_cache() { prompt_cache_.clear(); }
 
+  static std::vector<float> build_ztsnr_sigmas(int steps, std::vector<float>& timesteps_out);
+
  protected:
   // Stage 1: Streams text encoder(s), writes embeddings to CachedConditioning in host RAM.
   virtual CachedConditioning run_stage1_encode(formats::ModelTensorStore& store,
@@ -186,6 +209,7 @@ class PipelineBase {
     bool has_text_projection = false;
     int clip_skip = 1;
     int32_t pad_token_id = 49407;
+    bool apply_final_ln = true;
   };
 
   void execute_clip_encoder_gpu(formats::ModelTensorStore& store, const ClipEncoderConfig& cfg,
@@ -194,7 +218,8 @@ class PipelineBase {
                                 std::vector<float>& pooled_out_f32);
 
   void execute_t5_encoder_gpu(formats::ModelTensorStore& store, const std::vector<int32_t>& ids,
-                              std::vector<float>& hidden_out_f32);
+                              std::vector<float>& hidden_out_f32, size_t valid_len = 0,
+                              bool zero_pad_output = false);
 
   void execute_kl_vae_decoder_gpu(formats::ModelTensorStore& store,
                                   const std::vector<float>& host_latents, int lat_c, int lat_h,
@@ -218,12 +243,19 @@ class PipelineBase {
   void emit_live_preview(const float* d_latents, int lat_c, int lat_h, int lat_w, bool is_flux_16ch,
                          StepProgress& prog);
 
+  void set_video_output(const std::string& mp4_path, int frame_count) {
+    last_video_mp4_path_ = mp4_path;
+    last_video_frame_count_ = frame_count;
+  }
+
   cuda::CudaContext& ctx_;
   core::VramArena& vram_;
   core::PinnedHostArena& pinned_;
   PromptEmbeddingCache prompt_cache_;
   uint8_t* preview_pinned_buf_ = nullptr;
   size_t preview_pinned_cap_ = 0;
+  std::string last_video_mp4_path_;
+  int last_video_frame_count_ = 0;
 };
 
 // Factory that instantiates the appropriate hardware-native pipeline from ModelArch.

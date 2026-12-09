@@ -1,4 +1,4 @@
-# BetterDiffusion v2.0 Benchmarks & Raw Data
+# BetterDiffusion v3.0 Benchmarks & Raw Data
 
 Machine-readable raw benchmark data is stored in [`results_rtx3050_4gb.json`](results_rtx3050_4gb.json) for both human inspection and automated agent analysis.
 
@@ -38,6 +38,15 @@ Machine-readable raw benchmark data is stored in [`results_rtx3050_4gb.json`](re
      --init-image out_512.png --denoise 0.65 -p "cyberpunk neon astronaut" -s 77 -o out_img2img.png
    ./build/betterdiff -m models/checkpoints/v1-5-pruned-emaonly-fp16.safetensors \
      -p "$PROMPT" -n "$NEG" -W 512 -H 512 --steps 16 --hires-fix --hires-scale 1.5 --hires-steps 10 --hires-denoise 0.5 -s 42 -o out_hires.png
+
+   # Wan 2.1 1.3B Text-to-Video (832x480, 17 frames @ 16 FPS, 4 GB VRAM)
+   ./build/betterdiff -m /path/to/wan2.1_t2v_1.3B_fp16.safetensors \
+     --umt5 /path/to/umt5-xxl-encoder-Q4_K_M.gguf \
+     --vae /path/to/wan_2.1_vae.safetensors \
+     -p "A cinematic drone shot gliding over misty emerald pine mountains at sunrise, golden sunbeams, crisp foliage" \
+     -n "blurry, static, worst quality, low quality" \
+     -W 832 -H 480 --frames 17 --fps 16 --steps 20 --cfg 5.0 --shift 5.0 \
+     --sampler UniPC --quant auto -s 77 --out-video wan_exact.mp4
    ```
 
 Each CLI run prints exact per-stage wall-clock latency (`Stage1`, `Stage2`, `Stage3`, `it/s`) and `PeakArena` directly to stdout. Note that `--quant auto` / `fp8` / `q4_k` builds a deterministic quantized mmap cache under `~/.cache/betterdiff/*.bdq` on first load for zero-overhead warm launches.

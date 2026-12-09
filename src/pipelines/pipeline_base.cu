@@ -10,6 +10,7 @@
 #include "betterdiff/pipelines/qwen_image_pipeline.hpp"
 #include "betterdiff/pipelines/sd3_pipeline.hpp"
 #include "betterdiff/pipelines/sdxl_sd15_pipeline.hpp"
+#include "betterdiff/pipelines/wan_pipeline.hpp"
 #include "betterdiff/server/png_encoder.hpp"
 
 #include <algorithm>
@@ -73,6 +74,28 @@ std::string QuantModeToString(cuda::QuantMode q) {
     case cuda::QuantMode::FP8_E4M3: return "FP8_E4M3";
     case cuda::QuantMode::Q4_K: return "Q4_K";
     default: return "Auto";
+  }
+}
+
+PredictionType ParsePredictionType(const std::string& name) {
+  std::string low;
+  for (unsigned char c : name) low.push_back(static_cast<char>(std::tolower(c)));
+  if (low.find("v_pred") != std::string::npos || low.find("vpred") != std::string::npos ||
+      low.find("v-pred") != std::string::npos || low == "v") {
+    return PredictionType::V_PRED;
+  }
+  if (low.find("eps") != std::string::npos) {
+    return PredictionType::EPS;
+  }
+  return PredictionType::AUTO;
+}
+
+std::string PredictionTypeToString(PredictionType p) {
+  switch (p) {
+    case PredictionType::EPS: return "eps";
+    case PredictionType::V_PRED: return "v_pred";
+    case PredictionType::AUTO:
+    default: return "auto";
   }
 }
 
@@ -321,6 +344,8 @@ GenerationResult PipelineBase::execute(formats::ModelTensorStore& store,
   }
 
   GenerationResult res;
+  last_video_mp4_path_.clear();
+  last_video_frame_count_ = 0;
   res.width = (req.width / 16) * 16;
   res.height = (req.height / 16) * 16;
   if (res.width < 64) res.width = 64;
@@ -408,7 +433,7 @@ GenerationResult PipelineBase::execute(formats::ModelTensorStore& store,
       prompt_cache_.insert(cache_key, cond);
     }
 
-    if (!eff_req.init_image_rgb8.empty()) {
+    if (!eff_req.init_image_rgb8.empty() && arch() != formats::ModelArch::WAN_2_1) {
       vram_.reset_stage();
       pinned_.reset();
       int enc_c = 4, enc_h = res.height / 8, enc_w = res.width / 8;
@@ -488,6 +513,8 @@ GenerationResult PipelineBase::execute(formats::ModelTensorStore& store,
     const auto t_s3_end = std::chrono::steady_clock::now();
     res.stage3_vae_ms = ElapsedMs(t_s3_start, t_s3_end);
     res.total_ms = ElapsedMs(t_total_start, t_s3_end);
+    res.video_mp4_path = last_video_mp4_path_;
+    res.video_frame_count = last_video_frame_count_;
     res.success = !res.rgb8.empty();
   } catch (const std::exception& ex) {
     vram_.reset_stage();
@@ -880,9 +907,22 @@ void PipelineBase::execute_clip_encoder_gpu(formats::ModelTensorStore& store,
   cuda::launch_fused_layernorm_adaln_f16(d_x, d_fln_w, d_fln_b, nullptr, nullptr, d_final_normed, 1,
                                          seq_len, D, 1e-5f, ctx_.stream_compute());
 
-  // Choose hidden output: in SDXL/SD3 dual-CLIP, penultimate hidden state (without final LN) is
-  // used when clip_skip >= 2; in SD1.5 (clip_skip == 1) final_layer_norm is applied.
-  const __half* d_chosen_hidden = (cfg.clip_skip >= 2) ? d_penultimate : d_final_normed;
+  // Hidden states: SDXL takes raw penultimate/hidden state without final LN; SD1.5 applies
+  // final_layer_norm to the selected stop_for_hidden layer (even when clip_skip >= 2).
+  const __half* d_chosen_hidden = nullptr;
+  if (cfg.apply_final_ln) {
+    if (cfg.clip_skip >= 2) {
+      __half* d_skip_normed = vram_.alloc_typed<__half>(static_cast<size_t>(seq_len * D), 256);
+      cuda::launch_fused_layernorm_adaln_f16(d_penultimate, d_fln_w, d_fln_b, nullptr, nullptr,
+                                             d_skip_normed, 1, seq_len, D, 1e-5f,
+                                             ctx_.stream_compute());
+      d_chosen_hidden = d_skip_normed;
+    } else {
+      d_chosen_hidden = d_final_normed;
+    }
+  } else {
+    d_chosen_hidden = (cfg.clip_skip >= 2) ? d_penultimate : d_x;
+  }
   float* d_hidden_f32 = vram_.alloc_typed<float>(static_cast<size_t>(seq_len * D), 256);
   cuda::launch_fp16_to_fp32(d_chosen_hidden, d_hidden_f32, seq_len * D, ctx_.stream_compute());
 
@@ -970,13 +1010,119 @@ void PipelineBase::execute_clip_encoder_gpu(formats::ModelTensorStore& store,
   }
 }
 
+namespace {
+
+// Exact T5 / UMT5 Self-Attention with 32-bucket bidirectional relative position bias and valid_len mask.
+// Q, K, V, O are packed [seq_len, H, D] FP16 (H=64, D=64 for T5-XXL / UMT5-XXL).
+// Note: T5 uses unscaled dot-product (softmax_scale = 1.0f)!
+// rel_bias is [num_buckets, H] FP32 (may be nullptr).
+__global__ void T5MaskedRelBiasAttentionF16Kernel(const __half* __restrict__ Q,
+                                                 const __half* __restrict__ K,
+                                                 const __half* __restrict__ V,
+                                                 const float* __restrict__ rel_bias,
+                                                 __half* __restrict__ O, int seq_len,
+                                                 int valid_len, int num_heads, int head_dim,
+                                                 int num_buckets, int max_distance) {
+  const int q = blockIdx.x;
+  const int h = blockIdx.y;
+  const int lane = threadIdx.x;  // 0..31 (1 warp handles head_dim <= 64 -> 2 elems/lane)
+  if (q >= seq_len || h >= num_heads) return;
+
+  const int eff_kv_len = (valid_len > 0 && valid_len < seq_len) ? valid_len : seq_len;
+  const int64_t q_off = (static_cast<int64_t>(q) * num_heads + h) * head_dim;
+
+  // Support head_dim up to 128 cleanly (4 elems/lane across 32 threads).
+  float q_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  float o_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  for (int i = 0; i < 4; ++i) {
+    const int d = lane + i * 32;
+    if (d < head_dim) {
+      q_reg[i] = __half2float(Q[q_off + d]);
+    }
+  }
+
+  float m_prev = -1e30f;
+  float l_prev = 0.0f;
+  const int half_buckets = num_buckets >> 1;  // 16
+  const int max_exact = half_buckets >> 1;    // 8
+  const float log_ratio = logf(static_cast<float>(max_distance) / static_cast<float>(max_exact));
+
+  for (int k = 0; k < eff_kv_len; ++k) {
+    const int64_t kv_off = (static_cast<int64_t>(k) * num_heads + h) * head_dim;
+    float dot = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int d = lane + i * 32;
+      if (d < head_dim) {
+        dot += q_reg[i] * __half2float(K[kv_off + d]);
+      }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      dot += __shfl_down_sync(0xFFFFFFFFu, dot, off);
+    }
+    float s = __shfl_sync(0xFFFFFFFFu, dot, 0);
+
+    if (rel_bias != nullptr) {
+      const int rel = k - q;
+      int bucket = (rel > 0) ? half_buckets : 0;
+      const int dist = (rel >= 0) ? rel : -rel;
+      if (dist < max_exact) {
+        bucket += dist;
+      } else {
+        int val = max_exact + static_cast<int>(
+                                  (logf(static_cast<float>(dist) / static_cast<float>(max_exact)) /
+                                   log_ratio) *
+                                  static_cast<float>(half_buckets - max_exact));
+        if (val >= half_buckets) val = half_buckets - 1;
+        bucket += val;
+      }
+      s += rel_bias[bucket * num_heads + h];
+    }
+
+    const float m_new = fmaxf(m_prev, s);
+    const float alpha = (m_prev <= -1e29f) ? 0.0f : __expf(m_prev - m_new);
+    const float p = __expf(s - m_new);
+    l_prev = alpha * l_prev + p;
+    m_prev = m_new;
+
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int d = lane + i * 32;
+      if (d < head_dim) {
+        o_reg[i] = o_reg[i] * alpha + p * __half2float(V[kv_off + d]);
+      }
+    }
+  }
+
+  const float inv_l = (l_prev > 1e-20f) ? (1.0f / l_prev) : 0.0f;
+  for (int i = 0; i < 4; ++i) {
+    const int d = lane + i * 32;
+    if (d < head_dim) {
+      O[q_off + d] = __float2half(o_reg[i] * inv_l);
+    }
+  }
+}
+
+__global__ void ElemMulF16ScaledKernel(__half* __restrict__ a, const __half* __restrict__ b,
+                                       int64_t n, float scale) {
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < n) {
+    float v = __half2float(a[idx]) * __half2float(b[idx]) * scale;
+    a[idx] = __float2half(fminf(60000.0f, fmaxf(-60000.0f, v)));
+  }
+}
+
+}  // namespace
+
 // ============================================================================
-// Shared GPU T5-XXL Encoder (Streamed via PingPongStreamer inside VramArena)
+// Shared GPU T5-XXL / UMT5-XXL Encoder (Streamed via PingPongStreamer)
 // ============================================================================
 
 void PipelineBase::execute_t5_encoder_gpu(formats::ModelTensorStore& store,
                                           const std::vector<int32_t>& ids,
-                                          std::vector<float>& hidden_out_f32) {
+                                          std::vector<float>& hidden_out_f32, size_t valid_len,
+                                          bool zero_pad_output) {
   vram_.reset_stage();
   pinned_.reset();
 
@@ -984,29 +1130,52 @@ void PipelineBase::execute_t5_encoder_gpu(formats::ModelTensorStore& store,
   const auto* tok_emb = store.find_any(
       {"shared.weight", "encoder.embed_tokens.weight", "token_embd.weight", "t5xxl.shared.weight"});
   if (tok_emb == nullptr) {
-    // Graceful zero-embedding fallback when optional T5-XXL companion is omitted (supported by
-    // SD3.5! SD3.5 was trained with T5 dropout so zero-T5 is an official low-RAM mode).
+    // Graceful zero-embedding fallback when optional T5-XXL companion is omitted.
     hidden_out_f32.assign(static_cast<size_t>(seq_len * 4096), 0.0f);
     return;
   }
 
   const int D = static_cast<int>(tok_emb->shape.back());
+  const int vocab_size =
+      (tok_emb->shape.size() >= 2) ? static_cast<int>(tok_emb->shape[0]) : 32128;
   const int H = (D == 4096) ? 64 : std::max(1, D / 64);
   const int head_dim = D / H;
 
-  int32_t* d_ids = vram_.alloc_typed<int32_t>(static_cast<size_t>(seq_len), 256);
-  BD_CUDA_CHECK(cudaMemcpyAsync(d_ids, ids.data(), seq_len * sizeof(int32_t),
-                                cudaMemcpyHostToDevice, ctx_.stream_compute()));
-  void* d_tok_w = UploadTensorRaw(vram_, pinned_, ctx_, tok_emb);
-  __half* d_x = vram_.alloc_typed<__half>(static_cast<size_t>(seq_len * D), 256);
-  cuda::launch_token_pos_embedding_f16(d_ids, d_tok_w, tok_emb->dtype, nullptr,
-                                       formats::WeightDType::F32, d_x, seq_len, seq_len, D,
-                                       ctx_.stream_compute());
+  // Zero-VRAM-spike Token Embedding lookup in FP32 (prevents T5/UMT5 BF16-range FP16 overflow!)
+  float* d_x_f32 = vram_.alloc_typed<float>(static_cast<size_t>(seq_len * D), 256);
+  const auto traits = formats::GetWeightTypeTraits(tok_emb->dtype);
+  if (tok_emb->data != nullptr && D % static_cast<int>(traits.block_elements) == 0) {
+    const size_t blocks_per_row = static_cast<size_t>(D) / traits.block_elements;
+    const size_t row_bytes = blocks_per_row * traits.block_bytes;
+    std::vector<uint8_t> staged_rows(static_cast<size_t>(seq_len) * row_bytes, 0);
+    const uint8_t* src_base = static_cast<const uint8_t*>(tok_emb->data);
+    for (int t = 0; t < seq_len; ++t) {
+      int tid = std::clamp(ids[t], 0, vocab_size - 1);
+      std::memcpy(staged_rows.data() + static_cast<size_t>(t) * row_bytes,
+                  src_base + static_cast<size_t>(tid) * row_bytes, row_bytes);
+    }
+    void* d_staged = vram_.alloc(staged_rows.size(), 256);
+    BD_CUDA_CHECK(cudaMemcpyAsync(d_staged, staged_rows.data(), staged_rows.size(),
+                                  cudaMemcpyHostToDevice, ctx_.stream_compute()));
+    cuda::launch_dequantize_to_fp32(d_staged, tok_emb->dtype, d_x_f32,
+                                    static_cast<int64_t>(seq_len) * D, ctx_.stream_compute());
+  } else {
+    int32_t* d_ids = vram_.alloc_typed<int32_t>(static_cast<size_t>(seq_len), 256);
+    BD_CUDA_CHECK(cudaMemcpyAsync(d_ids, ids.data(), seq_len * sizeof(int32_t),
+                                  cudaMemcpyHostToDevice, ctx_.stream_compute()));
+    void* d_tok_w = UploadTensorRaw(vram_, pinned_, ctx_, tok_emb);
+    __half* d_x_h = vram_.alloc_typed<__half>(static_cast<size_t>(seq_len * D), 256);
+    cuda::launch_token_pos_embedding_f16(d_ids, d_tok_w, tok_emb->dtype, nullptr,
+                                         formats::WeightDType::F32, d_x_h, seq_len, seq_len, D,
+                                         ctx_.stream_compute());
+    cuda::launch_fp16_to_fp32(d_x_h, d_x_f32, static_cast<int64_t>(seq_len) * D,
+                               ctx_.stream_compute());
+  }
   BD_CUDA_CHECK(cudaStreamSynchronize(ctx_.stream_compute()));
 
-  // Reclaim embedding weight table immediately before streaming the 24 T5-XXL blocks!
-  std::vector<__half> h_x_save(static_cast<size_t>(seq_len * D));
-  BD_CUDA_CHECK(cudaMemcpy(h_x_save.data(), d_x, h_x_save.size() * sizeof(__half),
+  // Reclaim temporary staging buffer immediately before streaming the 24 T5/UMT5 blocks!
+  std::vector<float> h_x_save(static_cast<size_t>(seq_len * D));
+  BD_CUDA_CHECK(cudaMemcpy(h_x_save.data(), d_x_f32, h_x_save.size() * sizeof(float),
                            cudaMemcpyDeviceToHost));
   vram_.reset_stage();
   pinned_.reset();
@@ -1019,56 +1188,90 @@ void PipelineBase::execute_t5_encoder_gpu(formats::ModelTensorStore& store,
     const std::string ls = std::to_string(l);
     const auto* ln1 = store.find_any({
         "encoder.block." + ls + ".layer.0.layer_norm.weight",
+        "enc.blk." + ls + ".attn_norm.weight",
         "blk." + ls + ".attn_norm.weight"});
     if (ln1 == nullptr) break;
     ++num_layers;
 
-    const auto* q_w = store.find_any(
-        {"encoder.block." + ls + ".layer.0.SelfAttention.q.weight", "blk." + ls + ".attn_q.weight"});
-    const auto* k_w = store.find_any(
-        {"encoder.block." + ls + ".layer.0.SelfAttention.k.weight", "blk." + ls + ".attn_k.weight"});
-    const auto* v_w = store.find_any(
-        {"encoder.block." + ls + ".layer.0.SelfAttention.v.weight", "blk." + ls + ".attn_v.weight"});
-    const auto* o_w = store.find_any({"encoder.block." + ls + ".layer.0.SelfAttention.o.weight",
-                                      "blk." + ls + ".attn_output.weight"});
+    const auto* q_w = store.find_any({
+        "encoder.block." + ls + ".layer.0.SelfAttention.q.weight",
+        "enc.blk." + ls + ".attn_q.weight",
+        "blk." + ls + ".attn_q.weight"});
+    const auto* k_w = store.find_any({
+        "encoder.block." + ls + ".layer.0.SelfAttention.k.weight",
+        "enc.blk." + ls + ".attn_k.weight",
+        "blk." + ls + ".attn_k.weight"});
+    const auto* v_w = store.find_any({
+        "encoder.block." + ls + ".layer.0.SelfAttention.v.weight",
+        "enc.blk." + ls + ".attn_v.weight",
+        "blk." + ls + ".attn_v.weight"});
+    const auto* o_w = store.find_any({
+        "encoder.block." + ls + ".layer.0.SelfAttention.o.weight",
+        "enc.blk." + ls + ".attn_o.weight",
+        "enc.blk." + ls + ".attn_output.weight",
+        "blk." + ls + ".attn_output.weight"});
+    const auto* rel_b = store.find_any({
+        "encoder.block." + ls + ".layer.0.SelfAttention.relative_attention_bias.weight",
+        "enc.blk." + ls + ".attn_rel_b.weight",
+        "blk." + ls + ".attn_rel_b.weight"});
     const auto* ln2 = store.find_any({
         "encoder.block." + ls + ".layer.1.layer_norm.weight",
+        "enc.blk." + ls + ".ffn_norm.weight",
         "blk." + ls + ".ffn_norm.weight"});
-    const auto* wi0 = store.find_any({"encoder.block." + ls + ".layer.1.DenseReluDense.wi_0.weight",
-                                      "blk." + ls + ".ffn_gate.weight"});
-    const auto* wi1 = store.find_any({"encoder.block." + ls + ".layer.1.DenseReluDense.wi_1.weight",
-                                      "blk." + ls + ".ffn_up.weight"});
-    const auto* wo = store.find_any({"encoder.block." + ls + ".layer.1.DenseReluDense.wo.weight",
-                                     "blk." + ls + ".ffn_down.weight"});
+    const auto* wi0 = store.find_any({
+        "encoder.block." + ls + ".layer.1.DenseReluDense.wi_0.weight",
+        "enc.blk." + ls + ".ffn_gate.weight",
+        "blk." + ls + ".ffn_gate.weight"});
+    const auto* wi1 = store.find_any({
+        "encoder.block." + ls + ".layer.1.DenseReluDense.wi_1.weight",
+        "enc.blk." + ls + ".ffn_up.weight",
+        "blk." + ls + ".ffn_up.weight"});
+    const auto* wo = store.find_any({
+        "encoder.block." + ls + ".layer.1.DenseReluDense.wo.weight",
+        "enc.blk." + ls + ".ffn_down.weight",
+        "blk." + ls + ".ffn_down.weight"});
     if (wi0 != nullptr && !wi0->shape.empty()) {
       d_ff = static_cast<int>(wi0->shape[0]);
     }
 
-    streamer.add_block("t5_blk_" + ls,
-                       {MakeDesc("ln1", ln1), MakeDesc("q", q_w), MakeDesc("k", k_w),
-                        MakeDesc("v", v_w), MakeDesc("o", o_w), MakeDesc("ln2", ln2),
-                        MakeDesc("wi0", wi0), MakeDesc("wi1", wi1), MakeDesc("wo", wo)});
+    std::vector<cuda::StreamTensorDesc> descs = {
+        MakeDesc("ln1", ln1), MakeDesc("q", q_w), MakeDesc("k", k_w), MakeDesc("v", v_w),
+        MakeDesc("o", o_w),   MakeDesc("ln2", ln2), MakeDesc("wi0", wi0), MakeDesc("wi1", wi1),
+        MakeDesc("wo", wo)};
+    if (rel_b != nullptr) {
+      descs.push_back(MakeDesc("rel_b", rel_b));
+    }
+    streamer.add_block("t5_blk_" + ls, std::move(descs));
   }
 
   streamer.prepare(64ULL * 1024ULL * 1024ULL);
 
-  d_x = vram_.alloc_typed<__half>(static_cast<size_t>(seq_len * D), 256);
-  BD_CUDA_CHECK(cudaMemcpyAsync(d_x, h_x_save.data(), h_x_save.size() * sizeof(__half),
+  d_x_f32 = vram_.alloc_typed<float>(static_cast<size_t>(seq_len * D), 256);
+  BD_CUDA_CHECK(cudaMemcpyAsync(d_x_f32, h_x_save.data(), h_x_save.size() * sizeof(float),
                                 cudaMemcpyHostToDevice, ctx_.stream_compute()));
+  float* d_norm_f32 = vram_.alloc_typed<float>(static_cast<size_t>(seq_len * D), 256);
+  float* d_proj_f32 = vram_.alloc_typed<float>(static_cast<size_t>(seq_len * D), 256);
   __half* d_norm = vram_.alloc_typed<__half>(static_cast<size_t>(seq_len * D), 256);
   __half* d_q = vram_.alloc_typed<__half>(static_cast<size_t>(seq_len * D), 256);
   __half* d_k = vram_.alloc_typed<__half>(static_cast<size_t>(seq_len * D), 256);
   __half* d_v = vram_.alloc_typed<__half>(static_cast<size_t>(seq_len * D), 256);
   __half* d_attn = vram_.alloc_typed<__half>(static_cast<size_t>(seq_len * D), 256);
+  __half* d_proj_h = vram_.alloc_typed<__half>(static_cast<size_t>(seq_len * D), 256);
   __half* d_g0 = vram_.alloc_typed<__half>(static_cast<size_t>(seq_len * d_ff), 256);
   __half* d_g1 = vram_.alloc_typed<__half>(static_cast<size_t>(seq_len * d_ff), 256);
   float* d_ln_w = vram_.alloc_typed<float>(static_cast<size_t>(D), 256);
+  // T5-XXL shares block 0's relative bias across layers; UMT5-XXL provides per-layer rel_b.
+  float* d_shared_rel_b = vram_.alloc_typed<float>(static_cast<size_t>(32 * H), 256);
+  bool has_shared_rel_b = false;
 
   for (int l = 0; l < num_layers; ++l) {
     auto view = streamer.acquire_block(static_cast<size_t>(l));
     cuda::launch_dequantize_to_fp32(view.ptr("ln1"), view.desc("ln1")->dtype, d_ln_w, D,
                                     ctx_.stream_compute());
-    cuda::launch_rmsnorm_f16(d_x, d_ln_w, d_norm, seq_len, D, 1e-6f, ctx_.stream_compute());
+    cuda::launch_rmsnorm_f32(d_x_f32, d_ln_w, d_norm_f32, seq_len, D, 1e-6f,
+                             ctx_.stream_compute());
+    cuda::launch_fp32_to_fp16(d_norm_f32, d_norm, static_cast<int64_t>(seq_len) * D,
+                               ctx_.stream_compute());
 
     cuda::launch_fused_quant_gemm_f16(d_norm, view.ptr("q"), view.desc("q")->dtype, nullptr,
                                       formats::WeightDType::F32, d_q, seq_len, D, D,
@@ -1080,21 +1283,42 @@ void PipelineBase::execute_t5_encoder_gpu(formats::ModelTensorStore& store,
                                       formats::WeightDType::F32, d_v, seq_len, D, D,
                                       ctx_.stream_compute());
 
-    // Note: T5 uses unscaled dot-product attention (softmax_scale = 1.0f)!
-    cuda::launch_flash_attention_f16(d_q, d_k, d_v, d_attn, 1, seq_len, seq_len, H, H, head_dim,
-                                     1.0f, /*is_causal=*/false, /*head_major=*/false,
-                                     ctx_.stream_compute());
+    const auto* rb_desc = view.desc("rel_b");
+    if (rb_desc != nullptr) {
+      cuda::launch_dequantize_to_fp32(view.ptr("rel_b"), rb_desc->dtype, d_shared_rel_b, 32 * H,
+                                      ctx_.stream_compute());
+      has_shared_rel_b = true;
+    }
+
+    if (has_shared_rel_b || valid_len > 0) {
+      dim3 grid(static_cast<unsigned>(seq_len), static_cast<unsigned>(H), 1);
+      T5MaskedRelBiasAttentionF16Kernel<<<grid, 32, 0, ctx_.stream_compute()>>>(
+          d_q, d_k, d_v, has_shared_rel_b ? d_shared_rel_b : nullptr, d_attn, seq_len,
+          static_cast<int>(valid_len), H, head_dim, 32, 128);
+      BD_CUDA_CHECK(cudaGetLastError());
+    } else {
+      // Unscaled dot-product FlashAttention fallback
+      cuda::launch_flash_attention_f16(d_q, d_k, d_v, d_attn, 1, seq_len, seq_len, H, H, head_dim,
+                                       1.0f, /*is_causal=*/false, /*head_major=*/false,
+                                       ctx_.stream_compute());
+    }
 
     cuda::launch_fused_quant_gemm_f16(d_attn, view.ptr("o"), view.desc("o")->dtype, nullptr,
-                                      formats::WeightDType::F32, d_x, seq_len, D, D,
-                                      ctx_.stream_compute(), cuda::GemmActivation::NONE,
-                                      /*accumulate=*/true);
+                                      formats::WeightDType::F32, d_proj_h, seq_len, D, D,
+                                      ctx_.stream_compute());
+    cuda::launch_fp16_to_fp32(d_proj_h, d_proj_f32, static_cast<int64_t>(seq_len) * D,
+                               ctx_.stream_compute());
+    cuda::launch_residual_add_f32(d_x_f32, d_proj_f32, d_x_f32, static_cast<int64_t>(seq_len) * D,
+                                  ctx_.stream_compute());
 
     cuda::launch_dequantize_to_fp32(view.ptr("ln2"), view.desc("ln2")->dtype, d_ln_w, D,
                                     ctx_.stream_compute());
-    cuda::launch_rmsnorm_f16(d_x, d_ln_w, d_norm, seq_len, D, 1e-6f, ctx_.stream_compute());
+    cuda::launch_rmsnorm_f32(d_x_f32, d_ln_w, d_norm_f32, seq_len, D, 1e-6f,
+                             ctx_.stream_compute());
+    cuda::launch_fp32_to_fp16(d_norm_f32, d_norm, static_cast<int64_t>(seq_len) * D,
+                               ctx_.stream_compute());
 
-    // T5-v1.1 Gated-GELU FFN: gelu_tanh(wi_0(x)) * wi_1(x), then wo(g0) -> residual x
+    // T5-v1.1 / UMT5 Gated-GELU FFN scaled by 1/64 in FP16 to eliminate BF16->FP16 overflow
     cuda::launch_fused_quant_gemm_f16(d_norm, view.ptr("wi0"), view.desc("wi0")->dtype, nullptr,
                                       formats::WeightDType::F32, d_g0, seq_len, d_ff, D,
                                       ctx_.stream_compute(), cuda::GemmActivation::GELU_TANH);
@@ -1103,33 +1327,40 @@ void PipelineBase::execute_t5_encoder_gpu(formats::ModelTensorStore& store,
                                       ctx_.stream_compute());
 
     const int64_t ffn_elems = static_cast<int64_t>(seq_len) * d_ff;
-    ElemMulF16InplaceKernel<<<static_cast<int>((ffn_elems + 255) / 256), 256, 0,
-                              ctx_.stream_compute()>>>(d_g0, d_g1, ffn_elems);
+    ElemMulF16ScaledKernel<<<static_cast<int>((ffn_elems + 255) / 256), 256, 0,
+                             ctx_.stream_compute()>>>(d_g0, d_g1, ffn_elems, 1.0f / 64.0f);
 
     cuda::launch_fused_quant_gemm_f16(d_g0, view.ptr("wo"), view.desc("wo")->dtype, nullptr,
-                                      formats::WeightDType::F32, d_x, seq_len, D, d_ff,
-                                      ctx_.stream_compute(), cuda::GemmActivation::NONE,
-                                      /*accumulate=*/true);
+                                      formats::WeightDType::F32, d_proj_h, seq_len, D, d_ff,
+                                      ctx_.stream_compute());
+    cuda::launch_fp16_to_fp32(d_proj_h, d_proj_f32, static_cast<int64_t>(seq_len) * D,
+                               ctx_.stream_compute());
+    cuda::launch_axpby_f32(1.0f, d_x_f32, 64.0f, d_proj_f32, d_x_f32,
+                           static_cast<int64_t>(seq_len) * D, ctx_.stream_compute());
 
     streamer.release_block(static_cast<size_t>(l));
   }
 
-  // Final RMSNorm
-  const auto* final_ln =
-      store.find_any({"encoder.final_layer_norm.weight", "output_norm.weight"});
+  // Final RMSNorm in FP32
+  const auto* final_ln = store.find_any(
+      {"encoder.final_layer_norm.weight", "enc.output_norm.weight", "output_norm.weight"});
   if (final_ln != nullptr) {
     float* d_fln = UploadVecAsFp32(vram_, pinned_, ctx_, final_ln);
-    cuda::launch_rmsnorm_f16(d_x, d_fln, d_norm, seq_len, D, 1e-6f, ctx_.stream_compute());
-    d_x = d_norm;
+    cuda::launch_rmsnorm_f32(d_x_f32, d_fln, d_norm_f32, seq_len, D, 1e-6f,
+                             ctx_.stream_compute());
+    d_x_f32 = d_norm_f32;
   }
 
-  float* d_out_f32 = vram_.alloc_typed<float>(static_cast<size_t>(seq_len * D), 256);
-  cuda::launch_fp16_to_fp32(d_x, d_out_f32, seq_len * D, ctx_.stream_compute());
   hidden_out_f32.resize(static_cast<size_t>(seq_len * D));
-  BD_CUDA_CHECK(cudaMemcpyAsync(hidden_out_f32.data(), d_out_f32,
+  BD_CUDA_CHECK(cudaMemcpyAsync(hidden_out_f32.data(), d_x_f32,
                                 hidden_out_f32.size() * sizeof(float), cudaMemcpyDeviceToHost,
                                 ctx_.stream_compute()));
   BD_CUDA_CHECK(cudaStreamSynchronize(ctx_.stream_compute()));
+
+  if (zero_pad_output && valid_len > 0 && static_cast<int>(valid_len) < seq_len) {
+    std::fill(hidden_out_f32.begin() + static_cast<size_t>(valid_len) * D, hidden_out_f32.end(),
+              0.0f);
+  }
 }
 
 namespace {
@@ -1913,6 +2144,47 @@ std::vector<float> PipelineBase::build_linear_quad_sigmas(int steps,
   return sigmas;
 }
 
+std::vector<float> PipelineBase::build_ztsnr_sigmas(int steps,
+                                                    std::vector<float>& timesteps_out) {
+  static const std::vector<float> ztsnr_table = []() {
+    std::vector<float> s(1000);
+    std::vector<double> sqrt_ab(1000);
+    const double b_start = std::sqrt(0.00085);
+    const double b_end = std::sqrt(0.0120);
+    double alpha_cumprod = 1.0;
+    for (int i = 0; i < 1000; ++i) {
+      double beta_sqrt = b_start + (b_end - b_start) * (static_cast<double>(i) / 999.0);
+      alpha_cumprod *= (1.0 - beta_sqrt * beta_sqrt);
+      sqrt_ab[i] = std::sqrt(alpha_cumprod);
+    }
+    const double sab_0 = sqrt_ab[0];
+    const double sab_T = sqrt_ab[999];
+    const double scale = sab_0 / (sab_0 - sab_T);
+    for (int i = 0; i < 1000; ++i) {
+      const double sab_new = std::max(1e-4, (sqrt_ab[i] - sab_T) * scale);
+      const double ab_new = sab_new * sab_new;
+      s[i] = static_cast<float>(std::sqrt(std::max(0.0, 1.0 - ab_new)) / sab_new);
+    }
+    return s;
+  }();
+
+  std::vector<float> sigmas(static_cast<size_t>(steps + 1), 0.0f);
+  timesteps_out.resize(static_cast<size_t>(steps));
+  for (int i = 0; i < steps; ++i) {
+    float t_idx = (steps > 1)
+                      ? (999.0f * static_cast<float>(steps - 1 - i) / static_cast<float>(steps - 1))
+                      : 999.0f;
+    timesteps_out[i] = t_idx;
+    const int lo = std::clamp(static_cast<int>(std::floor(t_idx)), 0, 999);
+    const int hi = std::clamp(lo + 1, 0, 999);
+    const float frac = t_idx - static_cast<float>(lo);
+    const float log_s = (1.0f - frac) * std::log(ztsnr_table[lo]) + frac * std::log(ztsnr_table[hi]);
+    sigmas[i] = std::exp(log_s);
+  }
+  sigmas[steps] = 0.0f;
+  return sigmas;
+}
+
 std::vector<float> PipelineBase::build_flowmatch_sigmas(int steps, int image_seq_len,
                                                         bool dynamic_shift) {
   std::vector<float> sigmas(static_cast<size_t>(steps + 1), 0.0f);
@@ -1971,6 +2243,8 @@ std::unique_ptr<PipelineBase> CreatePipelineForArch(formats::ModelArch arch,
       return std::make_unique<QwenImagePipeline>(ctx, vram, pinned);
     case formats::ModelArch::SD3_5:
       return std::make_unique<Sd3Pipeline>(ctx, vram, pinned);
+    case formats::ModelArch::WAN_2_1:
+      return std::make_unique<WanPipeline>(ctx, vram, pinned);
     case formats::ModelArch::SDXL:
     case formats::ModelArch::SD1_5:
     default:

@@ -340,6 +340,33 @@
         <button class="btn tab-btn active" data-mode="txt2img">Txt2Img</button>
         <button class="btn tab-btn" data-mode="img2img">Img2Img</button>
         <button class="btn tab-btn" data-mode="inpaint">Inpaint</button>
+        <button class="btn tab-btn" data-mode="video">Video (Wan)</button>
+      </div>
+
+      <div id="videoBox" style="display:none; padding:10px; border-radius:6px; border:1px dashed var(--border); background:var(--panel-2);">
+        <div class="grid-2">
+          <div class="field-group">
+            <div class="field-label"><span>Frames (1+4k)</span></div>
+            <select id="framesSelect">
+              <option value="17" selected>17 frames (~1.0s)</option>
+              <option value="33">33 frames (~2.0s)</option>
+              <option value="49">49 frames (~3.0s)</option>
+              <option value="81">81 frames (~5.0s)</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <div class="field-label"><span>FPS / Flow Shift</span></div>
+            <div class="slider-row">
+              <input type="number" id="fpsNum" min="1" max="60" value="16" title="FPS" />
+              <input type="number" id="shiftNum" min="0.5" max="15" step="0.5" value="5.0" title="FlowMatch Shift" />
+            </div>
+          </div>
+        </div>
+        <div class="preset-row" style="margin-top:6px;">
+          <button class="btn preset-btn vid-res-btn" data-w="512" data-h="320">Fast (512×320)</button>
+          <button class="btn preset-btn vid-res-btn" data-w="832" data-h="480">HD (832×480)</button>
+          <button class="btn preset-btn vid-res-btn" data-w="448" data-h="256">Draft (448×256)</button>
+        </div>
       </div>
 
       <div class="img2img-box" id="img2imgBox">
@@ -465,6 +492,26 @@
         <button class="btn preset-btn res-btn" data-w="576" data-h="1024">9:16 (576×1024)</button>
       </div>
 
+      <div class="grid-2">
+        <div class="field-group">
+          <div class="field-label"><span>CLIP Skip (Pony=2)</span></div>
+          <select id="clipSkipSelect">
+            <option value="1">1 (SD1.5 Standard)</option>
+            <option value="2" selected>2 (SDXL / Pony Default)</option>
+            <option value="3">3</option>
+            <option value="4">4</option>
+          </select>
+        </div>
+        <div class="field-group">
+          <div class="field-label"><span>Prediction (NoobAI/Illustrious)</span></div>
+          <select id="predSelect">
+            <option value="auto" selected>Auto-Detect (Metadata)</option>
+            <option value="eps">Epsilon (Standard)</option>
+            <option value="v_pred">v-prediction</option>
+          </select>
+        </div>
+      </div>
+
       <div class="toggles-card">
         <label class="toggle" title="Adaptive Residual L1 Step-Skipping (~35-45% speedup)">
           <input type="checkbox" id="teaCacheToggle" />
@@ -473,6 +520,10 @@
         <label class="toggle" title="Drop uncond batch on final 25% steps (~1.3x faster)">
           <input type="checkbox" id="cfgZeroToggle" />
           <span>CFG-Zero Late</span>
+        </label>
+        <label class="toggle" title="Zero-Terminal-SNR (Illustrious / NoobAI v-pred)">
+          <input type="checkbox" id="ztsnrToggle" />
+          <span>Zero-SNR</span>
         </label>
         <label class="toggle" title="2-Pass Crisp Pixel+Latent Upscaling">
           <input type="checkbox" id="hiresToggle" />
@@ -483,6 +534,30 @@
           <span>Live Preview</span>
         </label>
       </div>
+
+      <details style="background:var(--panel-2); border:1px solid var(--border); border-radius:6px; padding:8px 10px;">
+        <summary style="cursor:pointer; font-size:11px; text-transform:uppercase; color:var(--text-dim); letter-spacing:0.6px;">
+          Companion Models (VAE / CLIP / T5 / UMT5 / Qwen-VL)
+        </summary>
+        <div class="grid-2" style="margin-top:8px;">
+          <div class="field-group">
+            <div class="field-label"><span>VAE (models/vae/)</span></div>
+            <select id="vaeSelect"><option value="">Bundled / Auto</option></select>
+          </div>
+          <div class="field-group">
+            <div class="field-label"><span>T5 / UMT5 (models/encoders/)</span></div>
+            <select id="t5Select"><option value="">Bundled / Auto</option></select>
+          </div>
+          <div class="field-group">
+            <div class="field-label"><span>CLIP-L (encoders/)</span></div>
+            <select id="clipLSelect"><option value="">Bundled / Auto</option></select>
+          </div>
+          <div class="field-group">
+            <div class="field-label"><span>CLIP-G / Qwen-VL</span></div>
+            <select id="clipGSelect"><option value="">Bundled / Auto</option></select>
+          </div>
+        </div>
+      </details>
 
       <div class="field-group">
         <div class="field-label">
@@ -515,11 +590,13 @@
           Type a prompt and press Enter (drop custom models into ./models/checkpoints/)
         </div>
         <canvas id="previewCanvas" width="512" height="512" style="display:none;"></canvas>
+        <video id="outVideo" controls autoplay loop playsinline style="display:none; max-width:100%; max-height:620px; border-radius:4px;"></video>
       </div>
 
       <div class="toolbar-row">
         <div style="display:flex; gap:8px;">
           <button class="btn" id="downloadBtn" disabled>Download PNG</button>
+          <a class="btn" id="downloadVideoBtn" style="display:none; text-decoration:none;" download="betterdiff_wan21.mp4">Download MP4</a>
           <button class="btn" id="copyMetaBtn" disabled>Copy Metadata</button>
         </div>
         <span id="perfSummary" style="font-family:var(--mono); font-size:11.5px; color:var(--text-dim);"></span>
@@ -563,6 +640,7 @@
           document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
           btn.classList.add("active");
           activeMode = btn.dataset.mode;
+          $("videoBox").style.display = (activeMode === "video") ? "block" : "none";
           $("img2imgBox").classList.toggle("visible", activeMode !== "txt2img");
           $("brushGroup").style.display = (activeMode === "inpaint") ? "flex" : "none";
           $("clearMaskBtn").style.display = (activeMode === "inpaint") ? "inline-block" : "none";
@@ -570,7 +648,7 @@
         });
       });
 
-      document.querySelectorAll(".res-btn").forEach((btn) => {
+      document.querySelectorAll(".res-btn, .vid-res-btn").forEach((btn) => {
         btn.addEventListener("click", () => {
           $("widthRange").value = $("widthNum").value = btn.dataset.w;
           $("heightRange").value = $("heightNum").value = btn.dataset.h;
@@ -653,10 +731,23 @@
         const sel = $("modelSelect");
         const opt = sel.options[sel.selectedIndex];
         const arch = opt ? (opt.dataset.arch || "") : "";
-        const isHiRes = arch.includes("SDXL") || arch.includes("FLUX") || arch.includes("SD3");
-        const target = isHiRes ? "1024" : "512";
-        $("widthRange").value = $("widthNum").value = target;
-        $("heightRange").value = $("heightNum").value = target;
+        if (arch.includes("Wan")) {
+          $("widthRange").value = $("widthNum").value = "512";
+          $("heightRange").value = $("heightNum").value = "320";
+          $("stepsRange").value = $("stepsNum").value = "25";
+          $("cfgRange").value = $("cfgNum").value = "5.0";
+          $("samplerSelect").value = "FlowMatch Euler";
+          $("videoBox").style.display = "block";
+        } else {
+          const isHiRes = arch.includes("SDXL") || arch.includes("FLUX") || arch.includes("SD3");
+          const target = isHiRes ? "1024" : "512";
+          $("widthRange").value = $("widthNum").value = target;
+          $("heightRange").value = $("heightNum").value = target;
+          $("clipSkipSelect").value = arch.includes("SDXL") ? "2" : "1";
+          if (opt && opt.dataset.vpred === "1") $("predSelect").value = "v_pred";
+          else $("predSelect").value = "auto";
+          $("ztsnrToggle").checked = !!(opt && opt.dataset.ztsnr === "1");
+        }
       }
       $("modelSelect").addEventListener("change", applyArchDefaults);
 
@@ -676,6 +767,8 @@
               const opt = document.createElement("option");
               opt.value = m.path;
               opt.dataset.arch = m.arch || "";
+              opt.dataset.vpred = m.is_v_pred ? "1" : "0";
+              opt.dataset.ztsnr = m.is_ztsnr ? "1" : "0";
               opt.textContent = `${m.filename} ${m.tag} (${m.size_mb} MB)`;
               if (m.path === data.active_model) opt.selected = true;
               sel.appendChild(opt);
@@ -688,6 +781,21 @@
 
           cachedLoras = data.loras || [];
           document.querySelectorAll(".lora-sel").forEach(populateLoraSelect);
+
+          const fillSel = (id, list) => {
+            const s = $(id), prev = s.value;
+            s.innerHTML = '<option value="">Bundled / Auto</option>';
+            (list || []).forEach(it => {
+              const o = document.createElement("option");
+              o.value = it.path; o.textContent = `${it.filename} ${it.tag || ""}`;
+              if (it.path === prev) o.selected = true;
+              s.appendChild(o);
+            });
+          };
+          fillSel("vaeSelect", data.vaes);
+          fillSel("t5Select", data.encoders);
+          fillSel("clipLSelect", data.encoders);
+          fillSel("clipGSelect", data.encoders);
         } catch (err) {
           console.error("Failed to fetch models:", err);
         }
@@ -755,10 +863,21 @@
 
         const payload = {
           model: $("modelSelect").value,
+          vae_path: $("vaeSelect").value,
+          clip_l_path: $("clipLSelect").value,
+          clip_g_path: $("clipGSelect").value,
+          t5_path: $("t5Select").value,
+          qwen_vl_path: $("clipGSelect").value,
           prompt: $("posPrompt").value,
           negative_prompt: $("negPrompt").value,
           sampler_name: $("samplerSelect").value,
           quant_mode: $("quantSelect").value,
+          clip_skip: parseInt($("clipSkipSelect").value, 10) || 1,
+          prediction_type: $("predSelect").value,
+          zero_terminal_snr: $("ztsnrToggle").checked,
+          num_frames: parseInt($("framesSelect").value, 10) || 17,
+          fps: parseInt($("fpsNum").value, 10) || 16,
+          flow_shift: parseFloat($("shiftNum").value) || 5.0,
           steps: parseInt($("stepsNum").value, 10) || 20,
           cfg_scale: parseFloat($("cfgNum").value) || 7.0,
           width: parseInt($("widthNum").value, 10) || 512,
@@ -797,7 +916,20 @@
             currentImageDataUrl = "data:image/png;base64," + b64;
             currentMetadataText = data.info || "";
             lastResolvedSeed = data.seed;
-            drawBase64ToCanvas(b64);
+            if (data.video_url) {
+              $("previewCanvas").style.display = "none";
+              $("placeholderMsg").style.display = "none";
+              const vid = $("outVideo");
+              vid.src = data.video_url;
+              vid.style.display = "block";
+              const dlv = $("downloadVideoBtn");
+              dlv.href = data.video_url;
+              dlv.style.display = "inline-block";
+            } else {
+              $("outVideo").style.display = "none";
+              $("downloadVideoBtn").style.display = "none";
+              drawBase64ToCanvas(b64);
+            }
 
             $("progressBar").style.width = "100%";
             const m = data.metrics || {};

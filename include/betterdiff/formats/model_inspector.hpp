@@ -15,6 +15,7 @@ enum class ModelArch {
   SD3_5,
   SDXL,
   SD1_5,
+  WAN_2_1,
   COMPONENT_VAE,
   COMPONENT_CLIP,
   COMPONENT_T5,
@@ -35,6 +36,10 @@ struct ModelInspection {
   bool has_bundled_clip_g = false;
   bool has_bundled_t5 = false;
   bool is_flux_guidance_embed = false;  // FLUX.1-dev (true) vs FLUX.1-schnell (false)
+  bool is_v_pred = false;
+  bool is_ztsnr = false;
+  bool is_wan_i2v = false;
+  int wan_in_dim = 0;
   int unet_context_dim = 0;
   int dit_hidden_dim = 0;
   int num_double_blocks = 0;

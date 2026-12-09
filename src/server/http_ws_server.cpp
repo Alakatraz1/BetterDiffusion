@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <sstream>
 #include <stdexcept>
@@ -520,6 +521,9 @@ std::string HttpWsServer::handle_get_models_json(bool a1111_format) {
        << ",\"filename\":\"" << JsonEscape(m.filename) << "\""
        << ",\"tag\":\"" << JsonEscape(m.display_tag) << "\""
        << ",\"arch\":\"" << JsonEscape(formats::ModelInspector::arch_to_string(m.arch)) << "\""
+       << ",\"is_v_pred\":" << (m.is_v_pred ? "true" : "false")
+       << ",\"is_ztsnr\":" << (m.is_ztsnr ? "true" : "false")
+       << ",\"is_i2v\":" << (m.is_wan_i2v ? "true" : "false")
        << ",\"size_mb\":" << (m.file_size_bytes / (1024 * 1024)) << "}";
   }
   ss << "],\"loras\":[";
@@ -528,6 +532,23 @@ std::string HttpWsServer::handle_get_models_json(bool a1111_format) {
     const auto& l = cat.loras[i];
     ss << "{\"path\":\"" << JsonEscape(l.path) << "\""
        << ",\"filename\":\"" << JsonEscape(l.filename) << "\"}";
+  }
+  ss << "],\"vaes\":[";
+  for (size_t i = 0; i < cat.companion_vaes.size(); ++i) {
+    if (i > 0) ss << ",";
+    const auto& v = cat.companion_vaes[i];
+    ss << "{\"path\":\"" << JsonEscape(v.path) << "\""
+       << ",\"filename\":\"" << JsonEscape(v.filename) << "\""
+       << ",\"tag\":\"" << JsonEscape(v.display_tag) << "\"}";
+  }
+  ss << "],\"encoders\":[";
+  for (size_t i = 0; i < cat.companion_encoders.size(); ++i) {
+    if (i > 0) ss << ",";
+    const auto& e = cat.companion_encoders[i];
+    ss << "{\"path\":\"" << JsonEscape(e.path) << "\""
+       << ",\"filename\":\"" << JsonEscape(e.filename) << "\""
+       << ",\"arch\":\"" << JsonEscape(formats::ModelInspector::arch_to_string(e.arch)) << "\""
+       << ",\"tag\":\"" << JsonEscape(e.display_tag) << "\"}";
   }
   ss << "],\"active_model\":\"" << JsonEscape(loaded_model_path_) << "\"}";
   return ss.str();
@@ -612,6 +633,21 @@ std::string HttpWsServer::handle_post_generate_json(const std::string& body, boo
   req.hires_scale = static_cast<float>(ExtractJsonNumber(body, "hires_scale", 1.5));
   req.hires_steps = std::clamp(static_cast<int>(ExtractJsonNumber(body, "hires_steps", 12.0)), 2, 80);
   req.hires_denoise = static_cast<float>(ExtractJsonNumber(body, "hires_denoise", 0.5));
+  req.prediction_type =
+      pipelines::ParsePredictionType(ExtractJsonString(body, "prediction_type", "auto"));
+  if (body.find("\"zero_terminal_snr\"") != std::string::npos) {
+    req.zero_terminal_snr = ExtractJsonBool(body, "zero_terminal_snr", false) ? 1 : 0;
+  }
+  req.num_frames = std::clamp(static_cast<int>(ExtractJsonNumber(body, "num_frames", 17.0)), 1, 161);
+  req.fps = std::clamp(static_cast<int>(ExtractJsonNumber(body, "fps", 16.0)), 1, 60);
+  req.flow_shift = static_cast<float>(ExtractJsonNumber(body, "flow_shift", 5.0));
+  if (!cfg_.output_dir.empty()) {
+    const auto vts = std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::system_clock::now().time_since_epoch())
+                         .count();
+    req.out_video_path =
+        (fs::path(cfg_.output_dir) / ("betterdiff_vid_" + std::to_string(vts) + ".mp4")).string();
+  }
 
   // Decode optional base64 init image and mask PNGs for Studio img2img & Canvas Inpainting
   std::string init_b64 = ExtractJsonString(body, "init_image_b64", "");
@@ -739,8 +775,13 @@ std::string HttpWsServer::handle_post_generate_json(const std::string& body, boo
   std::ostringstream out;
   out << "{\"images\":[\"" << b64 << "\"]"
       << ",\"seed\":" << result.resolved_seed
-      << ",\"info\":\"" << JsonEscape(info_str) << "\""
-      << ",\"metrics\":{"
+      << ",\"info\":\"" << JsonEscape(info_str) << "\"";
+  if (!result.video_mp4_path.empty()) {
+    out << ",\"video_url\":\"/api/video/"
+        << JsonEscape(fs::path(result.video_mp4_path).filename().string()) << "\""
+        << ",\"video_frames\":" << result.video_frame_count;
+  }
+  out << ",\"metrics\":{"
       << "\"total_ms\":" << std::fixed << std::setprecision(1) << result.total_ms
       << ",\"stage1_ms\":" << result.stage1_encode_ms
       << ",\"stage2_ms\":" << result.stage2_denoise_ms
@@ -901,6 +942,27 @@ void HttpWsServer::handle_http_client(int client_fd, const std::string& raw_req)
     std::string resp = handle_post_generate_json(
         body, path == "/sdapi/v1/txt2img" || path == "/sdapi/v1/img2img", status_code);
     SendHttpResponse(client_fd, status_code, "application/json", resp.data(), resp.size());
+    ::close(client_fd);
+    return;
+  }
+
+  if (method == "GET" && path.rfind("/api/video/", 0) == 0) {
+    const std::string fname = path.substr(11);
+    if (fname.empty() || fname.find("..") != std::string::npos ||
+        fname.find('/') != std::string::npos || fname.find('\\') != std::string::npos) {
+      SendHttpResponse(client_fd, 400, "application/json", "{\"error\":\"Invalid filename\"}", 28);
+      ::close(client_fd);
+      return;
+    }
+    const fs::path vpath = fs::path(cfg_.output_dir.empty() ? "./outputs" : cfg_.output_dir) / fname;
+    std::ifstream vf(vpath, std::ios::binary);
+    if (!vf.is_open()) {
+      SendHttpResponse(client_fd, 404, "application/json", "{\"error\":\"Video not found\"}", 27);
+      ::close(client_fd);
+      return;
+    }
+    std::vector<char> vbytes((std::istreambuf_iterator<char>(vf)), std::istreambuf_iterator<char>());
+    SendHttpResponse(client_fd, 200, "video/mp4", vbytes.data(), vbytes.size());
     ::close(client_fd);
     return;
   }

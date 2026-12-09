@@ -31,11 +31,17 @@ void PrintUsage(const char* argv0) {
             << "  --vae <path>               Optional companion VAE decoder file\n"
             << "  --clip-l <path>            Optional companion CLIP-L text encoder\n"
             << "  --clip-g <path>            Optional companion OpenCLIP-G text encoder\n"
-            << "  --t5xxl <path>             Optional companion T5-XXL text encoder\n"
+            << "  --t5xxl, --umt5 <path>   Optional companion T5-XXL / UMT5-XXL text encoder\n"
             << "  --qwen-vl <path>           Optional companion Qwen2.5-VL encoder\n"
             << "  --lora <path[:strength]>   Optional LoRA adapter (repeatable, 0 MB VRAM)\n"
             << "  --lora-strength <float>    Default LoRA multiplier (default: 1.0)\n"
             << "  --quant <mode>             auto | fp16 | fp8 | q4_k (default: auto)\n"
+            << "  --v-pred                   Force v-prediction sampling\n"
+            << "  --ztsnr                    Force Zero-Terminal-SNR noise schedule\n"
+            << "  --frames <int>             Video frames for Wan 2.1 (default: 17)\n"
+            << "  --fps <int>                Video FPS for MP4 export (default: 16)\n"
+            << "  --shift <float>            FlowMatch shift for Wan 2.1 (default: 5.0)\n"
+            << "  --out-video <file.mp4>     Run headless CLI & save H.264 MP4 output\n"
             << "  --cfg-zero                 Drop uncond on final 25% steps (~1.3x speedup)\n"
             << "  --init-image <file.png>    Input PNG for img2img or inpainting\n"
             << "  --mask-image <file.png>    Mask PNG for inpainting (white = inpaint)\n"
@@ -101,7 +107,7 @@ int main(int argc, char** argv) {
       cli_req.clip_l_path = srv_cfg.default_clip_l_path = next_val();
     } else if (arg == "--clip-g") {
       cli_req.clip_g_path = srv_cfg.default_clip_g_path = next_val();
-    } else if (arg == "--t5xxl") {
+    } else if (arg == "--t5xxl" || arg == "--umt5") {
       cli_req.t5_path = srv_cfg.default_t5_path = next_val();
     } else if (arg == "--qwen-vl") {
       cli_req.qwen_vl_path = srv_cfg.default_qwen_vl_path = next_val();
@@ -126,6 +132,18 @@ int main(int argc, char** argv) {
       cli_req.lora_strength = std::stof(next_val());
     } else if (arg == "--quant") {
       cli_req.quant_mode = betterdiff::pipelines::ParseQuantMode(next_val());
+    } else if (arg == "--v-pred") {
+      cli_req.prediction_type = betterdiff::pipelines::PredictionType::V_PRED;
+    } else if (arg == "--ztsnr") {
+      cli_req.zero_terminal_snr = 1;
+    } else if (arg == "--frames") {
+      cli_req.num_frames = std::max(1, std::stoi(next_val()));
+    } else if (arg == "--fps") {
+      cli_req.fps = std::max(1, std::stoi(next_val()));
+    } else if (arg == "--shift") {
+      cli_req.flow_shift = std::stof(next_val());
+    } else if (arg == "--out-video") {
+      cli_req.out_video_path = next_val();
     } else if (arg == "--cfg-zero") {
       cli_req.cfg_zero_last_steps = true;
     } else if (arg == "--init-image") {
@@ -208,7 +226,8 @@ int main(int argc, char** argv) {
               << (static_cast<double>(st.total_bytes) / (1024.0 * 1024.0))
               << " MB freed) in " << betterdiff::cuda::PingPongStreamer::bdq_cache_dir()
               << "\n";
-    if (!serve_explicit && cli_out_png.empty() && cli_req.model_path.empty()) {
+    if (!serve_explicit && cli_out_png.empty() && cli_req.out_video_path.empty() &&
+        cli_req.model_path.empty()) {
       return 0;
     }
   }
@@ -228,10 +247,10 @@ int main(int argc, char** argv) {
     std::cout << "[betterdiff] GPU: " << snap.gpu_name << " (sm_" << ctx.sm_version() << ") | "
               << std::fixed << std::setprecision(2) << snap.vram_total_gb << " GB Total VRAM\n";
 
-    // Headless Single-Shot CLI Mode when -o / --output is provided without --serve
-    if (!cli_out_png.empty() && !serve_explicit) {
+    // Headless Single-Shot CLI Mode when -o / --out-video is provided without --serve
+    if ((!cli_out_png.empty() || !cli_req.out_video_path.empty()) && !serve_explicit) {
       if (cli_req.model_path.empty()) {
-        std::cerr << "[betterdiff] Error: --model <checkpoint> is required with -o <out.png>\n";
+        std::cerr << "[betterdiff] Error: --model <checkpoint> is required with -o / --out-video\n";
         return 1;
       }
 
@@ -276,16 +295,23 @@ int main(int argc, char** argv) {
       meta.height = res.height;
       meta.teacache = cli_req.enable_teacache;
 
-      if (fs::path(cli_out_png).has_parent_path()) {
-        fs::create_directories(fs::path(cli_out_png).parent_path());
-      }
-      if (!betterdiff::server::PngEncoder::write_rgb8_to_file(cli_out_png, res.rgb8.data(),
-                                                              res.width, res.height, &meta)) {
-        std::cerr << "[betterdiff] Failed to write PNG output to: " << cli_out_png << "\n";
-        return 1;
+      if (!cli_out_png.empty()) {
+        if (fs::path(cli_out_png).has_parent_path()) {
+          fs::create_directories(fs::path(cli_out_png).parent_path());
+        }
+        if (!betterdiff::server::PngEncoder::write_rgb8_to_file(cli_out_png, res.rgb8.data(),
+                                                                res.width, res.height, &meta)) {
+          std::cerr << "[betterdiff] Failed to write PNG output to: " << cli_out_png << "\n";
+          return 1;
+        }
       }
 
-      std::cout << "[betterdiff] Saved " << cli_out_png << " (" << res.width << "x" << res.height
+      std::cout << "[betterdiff] Saved "
+                << (!res.video_mp4_path.empty() ? res.video_mp4_path : cli_out_png)
+                << " (" << res.width << "x" << res.height
+                << (res.video_frame_count > 0
+                        ? (", " + std::to_string(res.video_frame_count) + " frames")
+                        : "")
                 << ") in " << std::fixed << std::setprecision(1) << res.total_ms
                 << " ms [Stage1=" << res.stage1_encode_ms << "ms, Stage2=" << res.stage2_denoise_ms
                 << "ms (" << std::setprecision(2) << res.avg_it_per_sec

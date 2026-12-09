@@ -168,6 +168,52 @@ int main() {
     }
   }
 
+  // 6. Wan 2.1 T2V/I2V & v-pred/ZTSNR ModelInspector detection + SpmTokenizer valid_len
+  {
+    std::vector<betterdiff::formats::TensorInfo> wan_t2v = {
+        {"model.diffusion_model.patch_embedding.weight", betterdiff::formats::WeightDType::F32,
+         {1536, 16, 1, 2, 2}, 0, 0, nullptr},
+        {"model.diffusion_model.blocks.0.self_attn.q.weight", betterdiff::formats::WeightDType::F16,
+         {1536, 1536}, 0, 0, nullptr},
+    };
+    auto mi_t2v = betterdiff::formats::ModelInspector::inspect_tensors(wan_t2v, "wan2.1_t2v_1.3B.safetensors");
+    BD_ASSERT(mi_t2v.arch == betterdiff::formats::ModelArch::WAN_2_1 && !mi_t2v.is_wan_i2v &&
+                  mi_t2v.wan_in_dim == 16,
+              "Wan 2.1 T2V inspection mismatch");
+
+    std::vector<betterdiff::formats::TensorInfo> wan_i2v = {
+        {"patch_embedding.weight", betterdiff::formats::WeightDType::F16, {1536, 36, 1, 2, 2}, 0,
+         0, nullptr},
+        {"blocks.0.self_attn.q.weight", betterdiff::formats::WeightDType::F16, {1536, 1536}, 0, 0,
+         nullptr},
+    };
+    auto mi_i2v = betterdiff::formats::ModelInspector::inspect_tensors(wan_i2v, "wan2.1_fun_inp.safetensors");
+    BD_ASSERT(mi_i2v.arch == betterdiff::formats::ModelArch::WAN_2_1 && mi_i2v.is_wan_i2v &&
+                  mi_i2v.wan_in_dim == 36,
+              "Wan 2.1 I2V inspection mismatch");
+
+    std::vector<betterdiff::formats::TensorInfo> noob_vpred = {
+        {"model.diffusion_model.input_blocks.0.0.weight", betterdiff::formats::WeightDType::F16,
+         {320, 4, 3, 3}, 0, 0, nullptr},
+        {"model.diffusion_model.label_emb.0.0.weight", betterdiff::formats::WeightDType::F16,
+         {1280, 2816}, 0, 0, nullptr},
+        {"v_pred", betterdiff::formats::WeightDType::F32, {1}, 0, 4, nullptr},
+        {"ztsnr", betterdiff::formats::WeightDType::F32, {1}, 0, 4, nullptr},
+    };
+    auto mi_vp = betterdiff::formats::ModelInspector::inspect_tensors(noob_vpred, "noobai_vpred.safetensors");
+    BD_ASSERT(mi_vp.arch == betterdiff::formats::ModelArch::SDXL && mi_vp.is_v_pred &&
+                  mi_vp.is_ztsnr,
+              "v-pred/ZTSNR inspection mismatch");
+
+    betterdiff::tokenizers::SpmTokenizer spm;
+    spm.init_synthetic_fallback();
+    size_t vlen = 0;
+    auto spm_ids = spm.encode("hello", 64, true, &vlen);
+    BD_ASSERT(spm_ids.size() == 64 && vlen > 1 && vlen < 64 && spm_ids[vlen - 1] == 1 &&
+                  spm_ids[vlen] == 0,
+              "SpmTokenizer valid_len/padding mismatch");
+  }
+
   fs::remove_all(tmp_dir);
   std::cout << "[PASS] All GGUF/Safetensors/Inspector/Tokenizer/PNG/WebSocket/ThreadPool tests!\n";
   return 0;

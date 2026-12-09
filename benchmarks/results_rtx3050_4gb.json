@@ -1,7 +1,7 @@
 {
-  "schema_version": "2.0",
+  "schema_version": "3.0",
   "project": "BetterDiffusion (betterdiff)",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "hardware": {
     "gpu": "NVIDIA GeForce RTX 3050 Laptop GPU",
     "compute_capability": "sm_86",
@@ -266,6 +266,47 @@
         "automatic1111_lowvram": {
           "status": "stalled_oom",
           "error": "Exhausted 32 GiB RAM+Swap during checkpoint load"
+        }
+      }
+    },
+    {
+      "workload": "wan21_t2v_1_3b_832x480_17f",
+      "checkpoint": "wan2.1_t2v_1.3B_fp16.safetensors",
+      "text_encoder": "umt5-xxl-encoder-Q4_K_M.gguf",
+      "vae": "wan_2.1_vae.safetensors",
+      "resolution": [832, 480],
+      "frames": 17,
+      "fps": 16,
+      "params": {
+        "prompt": "A cinematic drone shot gliding over misty emerald pine mountains at sunrise, golden sunbeams, crisp foliage",
+        "negative_prompt": "blurry, static, worst quality, low quality",
+        "steps": 20,
+        "cfg_scale": 5.0,
+        "shift": 5.0,
+        "sampler": "UniPC",
+        "quant": "auto",
+        "seed": 77
+      },
+      "engines": {
+        "betterdiff_v3_auto_fp8_exact": {
+          "total_ms": 275965.1,
+          "stage1_encode_ms": 4090.1,
+          "stage2_denoise_ms": 185317.2,
+          "stage3_vae_ms": 86557.4,
+          "avg_it_per_sec": 0.11,
+          "peak_arena_mb": 3005,
+          "status": "ok"
+        },
+        "betterdiff_v3_auto_fp8_teacache_cfgzero": {
+          "total_ms": 206938.0,
+          "stage1_encode_ms": 3332.9,
+          "stage2_denoise_ms": 116639.2,
+          "stage3_vae_ms": 86965.6,
+          "avg_it_per_sec": 0.17,
+          "cfg_zero_tail_it_per_sec": 0.22,
+          "teacache_skipped_steps": 6,
+          "peak_arena_mb": 3007,
+          "status": "ok"
         }
       }
     }

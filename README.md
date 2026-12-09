@@ -1,4 +1,4 @@
-# BetterDiffusion (`betterdiff`) v2.0
+# BetterDiffusion (`betterdiff`) v3.0
 
 **A Hardware-Native C++20/CUDA Diffusion Inference Engine & Zero-Bloat Studio for Consumer GPUs**
 
@@ -7,7 +7,7 @@
 
 `betterdiff` is a complete local image generation engine and embedded Automatic1111-style web studio written **100% from scratch in C++20 and CUDA C++**. It has **zero Python, zero PyTorch, zero Gradio, zero Node.js, and zero external tensor/image/library dependencies** (including an embedded OpenAI CLIP BPE tokenizer and scratch RFC-1951 PNG encoder/decoder), compiling into a single self-contained **`39 MB`** executable.
 
-Engineered specifically for **4 GB to 8 GB VRAM consumer NVIDIA GPUs** (Turing `sm_75`, Ampere `sm_86`, Ada `sm_89`, Blackwell `sm_120`), `betterdiff` v2.0 combines deterministic single-slab VRAM management, strict 3-stage pipeline isolation, **on-the-fly Auto-Quantization (`FP8_E4M3` / `Q4_K`) with mmap `.bdq` caching**, **CUDA Graph step replay**, **Ampere PTX `mma.sync` FlashAttention-2**, and custom quantized Tensor Core kernels to run **FLUX.1 / FLUX.2**, **Qwen-Image**, **SD 3.5**, **SDXL**, and **SD 1.5** with **0 MB residual VRAM leaks**.
+Engineered specifically for **4 GB to 8 GB VRAM consumer NVIDIA GPUs** (Turing `sm_75`, Ampere `sm_86`, Ada `sm_89`, Blackwell `sm_120`), `betterdiff` v3.0 combines deterministic single-slab VRAM management, strict 3-stage pipeline isolation, **on-the-fly Auto-Quantization (`FP8_E4M3` / `Q4_K`) with mmap `.bdq` caching**, **CUDA Graph step replay**, **Ampere PTX `mma.sync` FlashAttention-2**, and **chunked Causal Conv3D VAE + 3D Axial RoPE** to run **Wan 2.1 1.3B (T2V / I2V Video)**, **FLUX.1 / Krea Dev / Chroma**, **Qwen-Image**, **SD 3.5**, **SDXL (incl. Pony / Illustrious / NoobAI v-pred + Zero-Terminal-SNR + CLIP Skip 1-4)**, and **SD 1.5** with **0 MB residual VRAM leaks**.
 
 ---
 
@@ -20,8 +20,8 @@ flowchart TB
 
     subgraph Engine["3-Stage Isolated Execution Engine"]
       direction LR
-      S1["Stage 1: Text Encode\n(CLIP-L/G, T5-XXL, Qwen2.5-VL)\n+ Host RAM Embedding Cache"] -->|"vram.reset_stage()"| S2["Stage 2: Denoise\n(Pinned + Ping-Pong Streamed\nMMDiT / UNet + TeaCache)"]
-      S2 -->|"vram.reset_stage()"| S3["Stage 3: Spatial Tiled VAE\n(512x512 Tiles, 64px Feather,\n< 600 MB Peak VRAM)"]
+      S1["Stage 1: Text Encode\n(CLIP-L/G, UMT5-XXL, T5-XXL, Qwen2.5-VL)\n+ Host RAM Embedding Cache"] -->|"vram.reset_stage()"| S2["Stage 2: Denoise\n(Pinned + Ping-Pong Streamed\nWan 3D DiT / MMDiT / UNet + TeaCache)"]
+      S2 -->|"vram.reset_stage()"| S3["Stage 3: Tiled 2D / Causal 3D VAE\n(Spatial Tiling + Temporal Cache,\nZero Cross-Stage Coexistence)"]
     end
 
     Engine --> Kernels["Native Multi-Arch CUDA Kernels (sm_75 / sm_86 / sm_89 / sm_120)"]
@@ -53,7 +53,7 @@ ctest --test-dir build --output-on-failure
 ```bash
 ./build/betterdiff --models-dir /path/to/models --port 7860 --idle-unload-sec 300
 ```
-Open `http://localhost:7860` in your browser. Includes **Txt2Img / Img2Img / Canvas Brush Inpainting**, **1-Click Hires.Fix**, **Quantization (`Auto` / `FP16` / `FP8` / `Q4_K`)**, **4-Step Turbo Preset**, **CFG-Zero**, **TeaCache**, **Multi-LoRA** (`0 MB` VRAM host fusion), live 10 Hz GPU/VRAM telemetry, instant mid-step **Interrupt**, and one-click **Unload / Purge VRAM**.
+Open `http://localhost:7860` in your browser. Includes **Txt2Img / Img2Img / Canvas Brush Inpainting / Video (Wan 2.1 T2V & I2V)** tabs, **Companion Model Pickers (`models/vae/`, `models/encoders/`)**, **CLIP Skip (`1-4`)**, **v-prediction + Zero-Terminal-SNR (`ZTSNR`)**, **1-Click Hires.Fix**, **Quantization (`Auto` / `FP16` / `FP8` / `Q4_K`)**, **4-Step Turbo Preset**, **CFG-Zero**, **TeaCache**, **Multi-LoRA** (`0 MB` VRAM host fusion), live 10 Hz GPU/VRAM telemetry, instant mid-step **Interrupt**, `.bdq` cache cleanup, and one-click **Unload / Purge VRAM**.
 
 ### Headless CLI Generation
 ```bash
@@ -82,7 +82,8 @@ All benchmarks below were measured natively on an **NVIDIA GeForce RTX 3050 Lapt
 | **SD 1.5 FP16 (`1024x1024`)** — Cold CLI | **`38.57s`** (`0.60 it/s`) | **`21.36s`** (`1.23 it/s`) | `26.73s` (`25.42s` warm) | **OOM Crash** (`HTTP 500`) |
 | **SDXL 1.0 Base (`6.94 GB`, `1024x1024`)** — Auto-FP8 (`.bdq`) | **`51.90s`** (`2,947 MB` Arena) | **`31.34s`** (**`17.16s`** 4-step `Euler a`) | `68.73s` | **Stalled / OOM** (`32 GiB` RAM+Swap) |
 | **SDXL 1.0 Base (`6.94 GB`, `1024x1024`)** — `--quant q4_k` | — | **`31.97s`** warm / `36.49s` cold (**`2,045 MB`** Arena) | `68.73s` | **Stalled / OOM** |
-| **Peak Arena / GPU VRAM (`nvidia-smi`)** | `1,800 – 2,947 MB` (flat cap) | `1,800 – 2,947 MB` (flat cap) | `2,476 – 3,148 MiB` | `1,764 – 3,702 MiB` (OOM @ 1024) |
+| **Wan 2.1 T2V 1.3B (`832x480`, 17f @ 16 FPS)** — Auto-FP8 (v3.0) | **`275.97s`** (`3,005 MB` Arena) | **`206.94s`** (`3,007 MB` Arena) | — | — |
+| **Peak Arena / GPU VRAM (`nvidia-smi`)** | `1,800 – 3,005 MB` (flat cap) | `1,800 – 3,007 MB` (flat cap) | `2,476 – 3,148 MiB` | `1,764 – 3,702 MiB` (OOM @ 1024) |
 | **Idle / Post-Unload GPU VRAM** | **`4 MiB` (~0 MB leak)** | **`4 MiB` (~0 MB leak)** | `2,698 – 3,146 MiB` held | `172 – 176 MiB` held |
 | **Total Runtime Install Size** | **`39 MB`** (1 binary, 0 deps) | **`39 MB`** (1 binary, 0 deps) | `6.5 GB` (Python + PyTorch) | `5.3 GB` (Python + PyTorch) |
 
@@ -90,6 +91,7 @@ All benchmarks below were measured natively on an **NVIDIA GeForce RTX 3050 Lapt
 > - **2.87x faster cold CLI than ComfyUI** and **5.23x faster than Automatic1111** on SD 1.5 `512x512` (`4.83s`), plus **`21.36s`** at `1024x1024` (beating even ComfyUI's `26.73s` cold start).
 > - **2.19x faster than ComfyUI on full `6.94 GB` SDXL 1.0 Base (`31.34s`)**: Auto-Quant (`FP8` -> `2.4 GB` `.bdq` cache / `Q4_K` -> `1.6 GB` `.bdq` cache) + 3-cycle bit-shift FP8 decode + **CUDA Graph step replay** eliminates PCIe streaming stalls during SDXL denoising and fits `1024x1024` SDXL inside a **`2,045 MB` Q4_K / `2,947 MB` FP8** arena.
 > - **End-to-End Studio Workflows**: SD 1.5 `img2img` (`512x512`, `denoise=0.65`) completes in **`9.10s`** using our scratch GPU KL-VAE Encoder, and `1-Click Hires.Fix` (`512 -> 768`) completes in **`19.92s`**.
+> - **4 GB VRAM Video Generation (`Wan 2.1 1.3B`)**: Strict 3-stage isolation (`UMT5-XXL Q4_K_M` -> 30-block `Wan2.1` 3D DiT in Auto-FP8 -> chunked `Causal Conv3D` VAE) generates sharp `832x480` 17-frame MP4 clips in **`275.97s`** (exact UniPC, `3,005 MB` Peak Arena) or **`206.94s`** (`--teacache --cfg-zero`, `3,007 MB` Peak Arena) with zero swap on 16 GB system RAM.
 > - **Zero Residual VRAM Leak & Zero External Files Required**: `POST /api/unload` and `SIGINT` restore GPU memory to **`4 MiB`** (`0 B` leaked in CTest), and embedded `clip_bpe_embedded.zlib` tokenizes prompts without external `vocab.json`/`merges.txt`.
 
 ### 2. Native Scratch CUDA Kernel Throughput & FP64 Numerical Parity
@@ -119,7 +121,10 @@ All benchmarks below were measured natively on an **NVIDIA GeForce RTX 3050 Lapt
 | Flag / Endpoint | Description |
 | :--- | :--- |
 | `--model, -m <path>` | Primary `.gguf` or `.safetensors` diffusion checkpoint |
-| `--vae / --clip-l / --clip-g / --t5xxl` | Optional external VAE or text encoder files |
+| `--vae / --clip-l / --clip-g / --t5xxl / --umt5` | Optional external VAE, T5-XXL / UMT5-XXL, or CLIP encoders |
+| `--v-pred` / `--ztsnr` | Force v-prediction sampling / Zero-Terminal-SNR schedule |
+| `--frames <n> --fps <n> --shift <f>` | Video frames (`17`), export FPS (`16`), and FlowMatch shift (`5.0`) for Wan 2.1 |
+| `--out-video <file.mp4>` | Save headless Wan 2.1 video output as H.264 MP4 (via `ffmpeg`) |
 | `--lora <path[:str]> [--lora ...]` | Repeatable Multi-LoRA host fusion (`0 MB` extra VRAM) |
 | `--quant <auto\|fp16\|fp8\|q4_k>` | On-the-fly quantization & `.bdq` mmap disk caching (default `auto`) |
 | `--cfg-zero` | Drop unconditional pass on final 25% steps (~1.3x speedup) |

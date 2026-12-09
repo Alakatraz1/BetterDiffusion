@@ -27,9 +27,10 @@ class SpmTokenizer {
   size_t vocab_size() const noexcept { return pieces_.size(); }
 
   // Segments text via exact Viterbi max-likelihood dynamic programming and pads/truncates to
-  // max_length (default 256 or 512 for FLUX / SD3.5).
+  // max_length (default 256 or 512 for FLUX / SD3.5 / Wan 2.1 UMT5-XXL).
   std::vector<int32_t> encode(const std::string& text, size_t max_length = 256,
-                              bool pad_to_max = true) const;
+                              bool pad_to_max = true,
+                              size_t* valid_len_out = nullptr) const;
 
  private:
   struct Piece {

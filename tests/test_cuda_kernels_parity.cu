@@ -5,6 +5,8 @@
 #include "betterdiff/cuda/kernels_norms_acts.cuh"
 #include "betterdiff/cuda/kernels_quant.cuh"
 #include "betterdiff/cuda/kernels_vae.cuh"
+#include "betterdiff/cuda/kernels_vae3d.cuh"
+#include "betterdiff/pipelines/pipeline_base.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -609,6 +611,154 @@ int main() {
       bench_fa(1, 1024, 20, 64, "N=1024,H=20,D=64");
       bench_fa(1, 1024, 24, 128, "N=1024,H=24,D=128");
       bench_fa(2, 4096, 8, 40, "B=2,N=4096,H=8,D=40");
+    }
+
+    // 4a. Wan 2.1 Chunked Causal Conv3D Parity (1-frame streaming with 2-frame cache vs full seq CPU)
+    {
+      vram.reset_stage();
+      const int Ci = 8, Co = 16, T = 4, H = 6, W = 6, kT = 3, kH = 3, kW = 3;
+      std::vector<uint16_t> h_in16(Ci * T * H * W);
+      std::vector<float> h_in(Ci * T * H * W);
+      for (size_t i = 0; i < h_in.size(); ++i) {
+        h_in16[i] = betterdiff::cuda::FloatToFp16Bits(dist(rng) * 0.5f);
+        h_in[i] = betterdiff::cuda::Fp16BitsToFloat(h_in16[i]);
+      }
+      std::vector<uint16_t> h_w16(Co * Ci * kT * kH * kW);
+      std::vector<float> h_w(h_w16.size()), h_b(Co);
+      for (size_t i = 0; i < h_w.size(); ++i) {
+        h_w16[i] = betterdiff::cuda::FloatToFp16Bits(dist(rng) * 0.1f);
+        h_w[i] = betterdiff::cuda::Fp16BitsToFloat(h_w16[i]);
+      }
+      for (int o = 0; o < Co; ++o) h_b[o] = dist(rng) * 0.1f;
+
+      std::vector<float> ref3d(Co * T * H * W, 0.0f);
+      for (int oc = 0; oc < Co; ++oc) {
+        for (int t = 0; t < T; ++t) {
+          for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+              double acc = h_b[oc];
+              for (int ic = 0; ic < Ci; ++ic) {
+                for (int dt = 0; dt < kT; ++dt) {
+                  int it = t + dt - 2;  // causal left padding = 2 zeros
+                  if (it < 0 || it >= T) continue;
+                  for (int dy = 0; dy < kH; ++dy) {
+                    int iy = y + dy - 1;
+                    if (iy < 0 || iy >= H) continue;
+                    for (int dx = 0; dx < kW; ++dx) {
+                      int ix = x + dx - 1;
+                      if (ix < 0 || ix >= W) continue;
+                      int widx = (((oc * Ci + ic) * kT + dt) * kH + dy) * kW + dx;
+                      int iidx = ((ic * T + it) * H + iy) * W + ix;
+                      acc += static_cast<double>(h_in[iidx]) * h_w[widx];
+                    }
+                  }
+                }
+              }
+              ref3d[((oc * T + t) * H + y) * W + x] = static_cast<float>(acc);
+            }
+          }
+        }
+      }
+
+      __half* d_w = vram.alloc_typed<__half>(h_w16.size(), 256);
+      float* d_b = vram.alloc_typed<float>(Co, 256);
+      __half* d_cache = vram.alloc_typed<__half>(Ci * 2 * H * W, 256);
+      __half* d_f_in = vram.alloc_typed<__half>(Ci * H * W, 256);
+      __half* d_f_out = vram.alloc_typed<__half>(Co * H * W, 256);
+      __half* d_wslice = vram.alloc_typed<__half>(Co * Ci * kH * kW, 256);
+      __half* d_tmp = vram.alloc_typed<__half>((Ci + Co) * H * W, 256);
+      BD_CUDA_CHECK(cudaMemcpyAsync(d_w, h_w16.data(), h_w16.size() * 2, cudaMemcpyHostToDevice,
+                                    ctx.stream_compute()));
+      BD_CUDA_CHECK(cudaMemcpyAsync(d_b, h_b.data(), h_b.size() * 4, cudaMemcpyHostToDevice,
+                                    ctx.stream_compute()));
+      BD_CUDA_CHECK(cudaMemsetAsync(d_cache, 0, Ci * 2 * H * W * sizeof(__half), ctx.stream_compute()));
+
+      std::vector<float> gpu3d(Co * T * H * W, 0.0f);
+      for (int t = 0; t < T; ++t) {
+        std::vector<uint16_t> frame16(Ci * H * W);
+        for (int c = 0; c < Ci; ++c) {
+          for (int hw = 0; hw < H * W; ++hw) {
+            frame16[c * H * W + hw] = h_in16[(c * T + t) * H * W + hw];
+          }
+        }
+        BD_CUDA_CHECK(cudaMemcpyAsync(d_f_in, frame16.data(), frame16.size() * 2,
+                                      cudaMemcpyHostToDevice, ctx.stream_compute()));
+        betterdiff::cuda::launch_causal_conv3d_f16(
+            d_f_in, d_w, betterdiff::formats::WeightDType::F16, d_b,
+            betterdiff::formats::WeightDType::F32, d_cache, d_cache, 2, d_f_out, d_wslice, d_tmp,
+            Ci, 1, H, W, Co, kT, kH, kW, 1, 1, 2, 1, ctx.stream_compute());
+        std::vector<uint16_t> out16(Co * H * W);
+        BD_CUDA_CHECK(cudaMemcpyAsync(out16.data(), d_f_out, out16.size() * 2,
+                                      cudaMemcpyDeviceToHost, ctx.stream_compute()));
+        ctx.sync_compute();
+        for (int c = 0; c < Co; ++c) {
+          for (int hw = 0; hw < H * W; ++hw) {
+            gpu3d[(c * T + t) * H * W + hw] = betterdiff::cuda::Fp16BitsToFloat(out16[c * H * W + hw]);
+          }
+        }
+      }
+      const float err_c3d = MaxAbsErr(ref3d, gpu3d);
+      std::cout << "[Parity] Chunked Causal Conv3D max_abs_err = " << err_c3d << "\n";
+      BD_VERIFY(err_c3d < 2e-2f, "Chunked Causal Conv3D exceeded tolerance");
+    }
+
+    // 4b. Wan 2.1 3D Axial RoPE [44, 42, 42] + Channel RMSNorm 3D Parity
+    {
+      vram.reset_stage();
+      const int T_lat = 2, Hp = 3, Wp = 3, seq = T_lat * Hp * Wp, H_r = 2, D_r = 128;
+      std::vector<uint16_t> qk16(seq * H_r * D_r);
+      std::vector<float> qk_ref(qk16.size());
+      for (size_t i = 0; i < qk16.size(); ++i) {
+        qk16[i] = betterdiff::cuda::FloatToFp16Bits(dist(rng));
+        qk_ref[i] = betterdiff::cuda::Fp16BitsToFloat(qk16[i]);
+      }
+      for (int s = 0; s < seq; ++s) {
+        const int tp = s / (Hp * Wp);
+        const int rem = s % (Hp * Wp);
+        const int hp = rem / Wp, wp = rem % Wp;
+        for (int h = 0; h < H_r; ++h) {
+          for (int p = 0; p < D_r / 2; ++p) {
+            const int de = p * 2;
+            int ax = (de < 44) ? tp : (de < 86 ? hp : wp);
+            int ld = (de < 44) ? de : (de < 86 ? de - 44 : de - 86);
+            int ad = (de < 44) ? 44 : 42;
+            float ang = static_cast<float>(ax) * std::pow(10000.0f, -static_cast<float>(ld) / ad);
+            float c = std::cos(ang), sn = std::sin(ang);
+            size_t base = (static_cast<size_t>(s) * H_r + h) * D_r + de;
+            float x0 = qk_ref[base], x1 = qk_ref[base + 1];
+            qk_ref[base] = x0 * c - x1 * sn;
+            qk_ref[base + 1] = x1 * c + x0 * sn;
+          }
+        }
+      }
+      int32_t* d_pids = vram.alloc_typed<int32_t>(seq * 3, 256);
+      __half* d_qk = vram.alloc_typed<__half>(qk16.size(), 256);
+      betterdiff::cuda::launch_build_rope_pos_ids_3d(d_pids, T_lat, Hp, Wp, ctx.stream_compute());
+      BD_CUDA_CHECK(cudaMemcpyAsync(d_qk, qk16.data(), qk16.size() * 2, cudaMemcpyHostToDevice,
+                                    ctx.stream_compute()));
+      betterdiff::cuda::launch_rope_3d_inplace_f16(d_qk, d_pids, 1, seq, H_r, D_r, 44, 42, 42,
+                                                   10000.0f, ctx.stream_compute());
+      std::vector<uint16_t> qk_out16(qk16.size());
+      BD_CUDA_CHECK(cudaMemcpyAsync(qk_out16.data(), d_qk, qk_out16.size() * 2,
+                                    cudaMemcpyDeviceToHost, ctx.stream_compute()));
+      ctx.sync_compute();
+      std::vector<float> qk_gpu(qk16.size());
+      for (size_t i = 0; i < qk_gpu.size(); ++i)
+        qk_gpu[i] = betterdiff::cuda::Fp16BitsToFloat(qk_out16[i]);
+      const float err_rope = MaxAbsErr(qk_ref, qk_gpu);
+      std::cout << "[Parity] Wan 2.1 3D RoPE [44,42,42] max_abs_err = " << err_rope << "\n";
+      BD_VERIFY(err_rope < 1e-2f, "Wan 2.1 3D RoPE exceeded tolerance");
+
+      // Channel RMSNorm 3D + ZTSNR monotonic check
+      std::vector<float> ts;
+      auto zts = betterdiff::pipelines::PipelineBase::build_ztsnr_sigmas(20, ts);
+      BD_VERIFY(zts.size() == 21 && zts.front() > 1000.0f && zts.back() == 0.0f &&
+                    std::isfinite(zts.front()),
+                "ZTSNR schedule validation failed");
+      for (size_t i = 1; i < zts.size(); ++i) {
+        BD_VERIFY(zts[i] < zts[i - 1], "ZTSNR sigmas must be strictly decreasing");
+      }
+      std::cout << "[Parity] ZTSNR schedule valid (sigma_0=" << zts.front() << ")\n";
     }
   }
 

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -71,7 +72,12 @@ bool SpmTokenizer::load_spiece_model(const std::string& spiece_model_path) {
 
   pieces_.clear();
   piece_to_id_.clear();
+  pieces_.reserve(260000);
+  piece_to_id_.reserve(260000);
   max_piece_bytes_ = 1;
+  pad_id_ = 0;
+  eos_id_ = 1;
+  unk_id_ = 2;
 
   size_t pos = 0;
   int32_t id = 0;
@@ -201,6 +207,9 @@ bool SpmTokenizer::load_from_gguf(const formats::GgufParser& gguf) {
   pieces_.clear();
   piece_to_id_.clear();
   max_piece_bytes_ = 1;
+  pad_id_ = 0;
+  eos_id_ = 1;
+  unk_id_ = 2;
   pieces_.reserve(tok_vec->size());
 
   for (size_t i = 0; i < tok_vec->size(); ++i) {
@@ -212,6 +221,9 @@ bool SpmTokenizer::load_from_gguf(const formats::GgufParser& gguf) {
     piece_to_id_[p.text] = p.id;
     pieces_.push_back(std::move(p));
   }
+  if (auto it = piece_to_id_.find("<pad>"); it != piece_to_id_.end()) pad_id_ = it->second;
+  if (auto it = piece_to_id_.find("</s>"); it != piece_to_id_.end()) eos_id_ = it->second;
+  if (auto it = piece_to_id_.find("<unk>"); it != piece_to_id_.end()) unk_id_ = it->second;
   return true;
 }
 
@@ -235,7 +247,7 @@ void SpmTokenizer::init_synthetic_fallback() {
 }
 
 std::vector<int32_t> SpmTokenizer::encode(const std::string& text, size_t max_length,
-                                          bool pad_to_max) const {
+                                          bool pad_to_max, size_t* valid_len_out) const {
   std::vector<int32_t> out;
   out.reserve(max_length);
 
@@ -266,28 +278,43 @@ std::vector<int32_t> SpmTokenizer::encode(const std::string& text, size_t max_le
           }
         }
         if (!matched_any) {
-          // UTF-8 character fallback to <unk>
           unsigned char lead = static_cast<unsigned char>(norm[i]);
-          size_t step = 1;
-          if ((lead & 0xE0u) == 0xC0u) step = 2;
-          else if ((lead & 0xF0u) == 0xE0u) step = 3;
-          else if ((lead & 0xF8u) == 0xF0u) step = 4;
-          step = std::min(step, n - i);
-          const float cand = best_score[i] - 25.0f;
-          if (cand > best_score[i + step]) {
-            best_score[i + step] = cand;
-            best_prev[i + step] = i;
-            best_id[i + step] = unk_id_;
+          char hex_tok[8];
+          std::snprintf(hex_tok, sizeof(hex_tok), "<0x%02X>", static_cast<unsigned>(lead));
+          auto bit = piece_to_id_.find(hex_tok);
+          if (bit != piece_to_id_.end()) {
+            const float cand = best_score[i] - 15.0f;
+            if (cand > best_score[i + 1]) {
+              best_score[i + 1] = cand;
+              best_prev[i + 1] = i;
+              best_id[i + 1] = bit->second;
+            }
+          } else {
+            size_t step = 1;
+            if ((lead & 0xE0u) == 0xC0u) step = 2;
+            else if ((lead & 0xF0u) == 0xE0u) step = 3;
+            else if ((lead & 0xF8u) == 0xF0u) step = 4;
+            step = std::min(step, n - i);
+            const float cand = best_score[i] - 25.0f;
+            if (cand > best_score[i + step]) {
+              best_score[i + step] = cand;
+              best_prev[i + step] = i;
+              best_id[i + step] = unk_id_;
+            }
           }
         }
       }
-      // Advance i to next UTF-8 codepoint boundary.
       unsigned char c = static_cast<unsigned char>(norm[i]);
       size_t char_len = 1;
       if ((c & 0xE0u) == 0xC0u) char_len = 2;
       else if ((c & 0xF0u) == 0xE0u) char_len = 3;
       else if ((c & 0xF8u) == 0xF0u) char_len = 4;
-      i += std::min(char_len, n - i);
+      size_t step = std::min(char_len, n - i);
+      if (best_score[i + 1] > kNegInf * 0.5f && step > 1) {
+        i += 1;
+      } else {
+        i += step;
+      }
     }
 
     // Backtrack optimal Viterbi path.
@@ -304,6 +331,9 @@ std::vector<int32_t> SpmTokenizer::encode(const std::string& text, size_t max_le
   }
 
   out.push_back(eos_id_);
+  if (valid_len_out != nullptr) {
+    *valid_len_out = out.size();
+  }
   if (pad_to_max) {
     while (out.size() < max_length) {
       out.push_back(pad_id_);
