@@ -23,8 +23,13 @@ class BpeTokenizer {
  public:
   explicit BpeTokenizer(BpeFlavor flavor = BpeFlavor::CLIP);
 
-  // Loads vocabulary & merge rules from vocab.json + merges.txt.
+  // Loads vocabulary & merge rules from vocab.json + merges.txt (files or in-memory strings).
   bool load_vocab_and_merges(const std::string& vocab_json_path, const std::string& merges_path);
+  bool load_vocab_and_merges_from_memory(const std::string& vocab_json,
+                                         const std::string& merges_txt);
+
+  // Decompresses & loads the OpenAI CLIP BPE vocab/merges embedded in the binary.
+  bool load_embedded_clip();
 
   // Loads vocabulary & merge rules from a HuggingFace unified tokenizer.json file.
   bool load_hf_tokenizer_json(const std::string& tokenizer_json_path);

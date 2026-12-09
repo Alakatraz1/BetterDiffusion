@@ -293,6 +293,20 @@
       flex-shrink: 0;
     }
     .gallery-thumb.active { border-color: var(--accent); }
+    .mode-tabs { display: flex; gap: 6px; }
+    .tab-btn { flex: 1; text-align: center; }
+    .tab-btn.active { border-color: var(--accent); color: var(--accent); background: rgba(255,123,41,0.12); }
+    .img2img-box {
+      display: none; flex-direction: column; gap: 8px;
+      background: var(--bg-card); border: 1px dashed var(--border); border-radius: 8px; padding: 10px;
+    }
+    .img2img-box.visible { display: flex; }
+    .inpaint-wrap { position: relative; max-width: 100%; align-self: center; display: none; }
+    .inpaint-wrap canvas { max-width: 100%; max-height: 220px; border-radius: 6px; display: block; }
+    #maskCanvas { position: absolute; inset: 0; width: 100%; height: 100%; cursor: crosshair; }
+    .lora-row { display: flex; gap: 8px; align-items: center; margin-top: 4px; }
+    .lora-row select { flex: 1; font-size: 12px; }
+    .lora-row input[type="number"] { width: 64px; font-family: var(--mono); }
   </style>
 </head>
 <body>
@@ -319,6 +333,39 @@
   <main class="workspace">
     <!-- LEFT PANEL: Prompt & Sampling Controls -->
     <section class="panel">
+      <div class="mode-tabs">
+        <button class="btn tab-btn active" data-mode="txt2img">Txt2Img</button>
+        <button class="btn tab-btn" data-mode="img2img">Img2Img</button>
+        <button class="btn tab-btn" data-mode="inpaint">Inpaint</button>
+      </div>
+
+      <div class="img2img-box" id="img2imgBox">
+        <div class="toolbar-row">
+          <input type="file" id="initFileInput" accept="image/png" style="font-size:11px;" />
+          <button class="btn" id="clearMaskBtn" style="display:none;">Clear Mask</button>
+        </div>
+        <div class="inpaint-wrap" id="inpaintWrap">
+          <canvas id="initCanvas"></canvas>
+          <canvas id="maskCanvas"></canvas>
+        </div>
+        <div class="grid-2">
+          <div class="field-group">
+            <div class="field-label"><span>Denoise Strength</span></div>
+            <div class="slider-row">
+              <input type="range" id="denoiseRange" min="0.05" max="1" step="0.05" value="0.75" />
+              <input type="number" id="denoiseNum" min="0.05" max="1" step="0.05" value="0.75" />
+            </div>
+          </div>
+          <div class="field-group" id="brushGroup" style="display:none;">
+            <div class="field-label"><span>Brush Radius (px)</span></div>
+            <div class="slider-row">
+              <input type="range" id="brushRange" min="4" max="80" step="2" value="24" />
+              <input type="number" id="brushNum" min="4" max="80" step="2" value="24" />
+            </div>
+          </div>
+        </div>
+      </div>
+
       <div class="field-group">
         <div class="field-label">
           <span>Positive Prompt</span>
@@ -337,11 +384,26 @@
           <div class="field-label"><span>Sampler</span></div>
           <select id="samplerSelect">
             <option value="Euler">Euler</option>
+            <option value="Euler a">Euler a</option>
             <option value="DPM++ 2M Karras">DPM++ 2M Karras</option>
+            <option value="DPM++ 2M SDE">DPM++ 2M SDE</option>
+            <option value="UniPC">UniPC</option>
             <option value="FlowMatch Euler">FlowMatch Euler</option>
             <option value="LCM">LCM</option>
           </select>
         </div>
+        <div class="field-group">
+          <div class="field-label"><span>Quantization / Precision</span></div>
+          <select id="quantSelect" title="Auto-FP8 fits full SDXL 6.94GB inside 4GB VRAM with 0 PCIe streaming">
+            <option value="auto">Auto (VRAM-Resident FP8)</option>
+            <option value="fp16">FP16 Exact</option>
+            <option value="fp8">Force FP8_E4M3</option>
+            <option value="q4_k">Force Q4_K (Ultra Low-VRAM)</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="grid-2">
         <div class="field-group">
           <div class="field-label"><span>Sampling Steps</span></div>
           <div class="slider-row">
@@ -349,9 +411,6 @@
             <input type="number" id="stepsNum" min="1" max="150" value="20" />
           </div>
         </div>
-      </div>
-
-      <div class="grid-2">
         <div class="field-group">
           <div class="field-label"><span>CFG Scale</span></div>
           <div class="slider-row">
@@ -359,12 +418,22 @@
             <input type="number" id="cfgNum" min="1" max="30" step="0.5" value="7.0" />
           </div>
         </div>
+      </div>
+
+      <div class="grid-2">
         <div class="field-group">
           <div class="field-label"><span>Seed (-1 = Random)</span></div>
           <div class="slider-row">
             <input type="number" id="seedInput" value="-1" style="flex:1; text-align:left;" />
             <button class="btn" id="randSeedBtn" title="Random Seed (-1)">🎲</button>
             <button class="btn" id="reuseSeedBtn" title="Reuse Last Resolved Seed">♻</button>
+          </div>
+        </div>
+        <div class="field-group">
+          <div class="field-label"><span>Presets</span></div>
+          <div class="preset-row" style="margin-top:0;">
+            <button class="btn preset-btn" id="turboPresetBtn" title="4-Step Distilled Lightning/Turbo Speed Preset">⚡ 4-Step Turbo</button>
+            <button class="btn preset-btn" id="sdxlPresetBtn" title="SDXL Quality Preset">✨ SDXL 1024</button>
           </div>
         </div>
       </div>
@@ -387,10 +456,10 @@
       </div>
 
       <div class="preset-row">
-        <button class="btn preset-btn" data-w="512" data-h="512">1:1 (512×512)</button>
-        <button class="btn preset-btn" data-w="1024" data-h="1024">1:1 (1024×1024)</button>
-        <button class="btn preset-btn" data-w="1024" data-h="576">16:9 (1024×576)</button>
-        <button class="btn preset-btn" data-w="576" data-h="1024">9:16 (576×1024)</button>
+        <button class="btn preset-btn res-btn" data-w="512" data-h="512">1:1 (512×512)</button>
+        <button class="btn preset-btn res-btn" data-w="1024" data-h="1024">1:1 (1024×1024)</button>
+        <button class="btn preset-btn res-btn" data-w="1024" data-h="576">16:9 (1024×576)</button>
+        <button class="btn preset-btn res-btn" data-w="576" data-h="1024">9:16 (576×1024)</button>
       </div>
 
       <div class="toggles-card">
@@ -398,24 +467,29 @@
           <input type="checkbox" id="teaCacheToggle" />
           <span>Turbo Cache (TeaCache)</span>
         </label>
+        <label class="toggle" title="Drop uncond batch on final 25% steps (~1.3x faster)">
+          <input type="checkbox" id="cfgZeroToggle" />
+          <span>CFG-Zero Late</span>
+        </label>
+        <label class="toggle" title="2-Pass Crisp Pixel+Latent Upscaling">
+          <input type="checkbox" id="hiresToggle" />
+          <span>Hires.Fix (1.5×)</span>
+        </label>
         <label class="toggle" title="Stream asynchronous D2H latent previews over WebSocket">
           <input type="checkbox" id="livePreviewToggle" checked />
-          <span>Live Latent Preview</span>
+          <span>Live Preview</span>
         </label>
       </div>
 
-      <div class="grid-2">
-        <div class="field-group">
-          <div class="field-label"><span>LoRA Adapter (Zero-VRAM Host Fusion)</span></div>
-          <select id="loraSelect">
-            <option value="">None</option>
-          </select>
+      <div class="field-group">
+        <div class="field-label">
+          <span>LoRA Stack (Zero-VRAM Host Fusion)</span>
+          <button class="btn" id="addLoraBtn" style="padding:2px 8px; font-size:11px;">+ Add LoRA</button>
         </div>
-        <div class="field-group">
-          <div class="field-label"><span>LoRA Strength</span></div>
-          <div class="slider-row">
-            <input type="range" id="loraRange" min="0" max="2" step="0.05" value="1.0" />
-            <input type="number" id="loraNum" min="0" max="2" step="0.05" value="1.0" />
+        <div id="loraStack">
+          <div class="lora-row">
+            <select class="lora-sel"><option value="">None</option></select>
+            <input type="number" class="lora-str" min="0" max="2" step="0.05" value="1.0" />
           </div>
         </div>
       </div>
@@ -474,13 +548,96 @@
       bindSliderPair("cfgRange", "cfgNum");
       bindSliderPair("widthRange", "widthNum");
       bindSliderPair("heightRange", "heightNum");
-      bindSliderPair("loraRange", "loraNum");
+      bindSliderPair("denoiseRange", "denoiseNum");
+      bindSliderPair("brushRange", "brushNum");
 
-      document.querySelectorAll(".preset-btn").forEach((btn) => {
+      let activeMode = "txt2img";
+      let cachedLoras = [];
+      let hasInitImg = false;
+
+      document.querySelectorAll(".tab-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
+          btn.classList.add("active");
+          activeMode = btn.dataset.mode;
+          $("img2imgBox").classList.toggle("visible", activeMode !== "txt2img");
+          $("brushGroup").style.display = (activeMode === "inpaint") ? "flex" : "none";
+          $("clearMaskBtn").style.display = (activeMode === "inpaint") ? "inline-block" : "none";
+          $("maskCanvas").style.pointerEvents = (activeMode === "inpaint") ? "auto" : "none";
+        });
+      });
+
+      document.querySelectorAll(".res-btn").forEach((btn) => {
         btn.addEventListener("click", () => {
           $("widthRange").value = $("widthNum").value = btn.dataset.w;
           $("heightRange").value = $("heightNum").value = btn.dataset.h;
         });
+      });
+
+      $("turboPresetBtn").addEventListener("click", () => {
+        $("stepsRange").value = $("stepsNum").value = "4";
+        $("cfgRange").value = $("cfgNum").value = "1.8";
+        $("samplerSelect").value = "Euler a";
+      });
+      $("sdxlPresetBtn").addEventListener("click", () => {
+        $("widthRange").value = $("widthNum").value = "1024";
+        $("heightRange").value = $("heightNum").value = "1024";
+        $("stepsRange").value = $("stepsNum").value = "20";
+        $("cfgRange").value = $("cfgNum").value = "7.0";
+        $("samplerSelect").value = "DPM++ 2M Karras";
+        $("quantSelect").value = "auto";
+      });
+
+      // Init PNG loader + interactive inpainting mask brush
+      $("initFileInput").addEventListener("change", (ev) => {
+        const file = ev.target.files[0];
+        if (!file) return;
+        const img = new Image();
+        img.onload = () => {
+          const ic = $("initCanvas"), mc = $("maskCanvas");
+          ic.width = mc.width = img.width;
+          ic.height = mc.height = img.height;
+          ic.getContext("2d").drawImage(img, 0, 0);
+          mc.getContext("2d").clearRect(0, 0, mc.width, mc.height);
+          $("inpaintWrap").style.display = "block";
+          hasInitImg = true;
+        };
+        img.src = URL.createObjectURL(file);
+      });
+      $("clearMaskBtn").addEventListener("click", () => {
+        const mc = $("maskCanvas");
+        mc.getContext("2d").clearRect(0, 0, mc.width, mc.height);
+      });
+      let painting = false;
+      $("maskCanvas").addEventListener("mousedown", () => { painting = true; });
+      window.addEventListener("mouseup", () => { painting = false; });
+      $("maskCanvas").addEventListener("mousemove", (e) => {
+        if (!painting || activeMode !== "inpaint") return;
+        const mc = $("maskCanvas"), rect = mc.getBoundingClientRect();
+        const x = (e.clientX - rect.left) * (mc.width / rect.width);
+        const y = (e.clientY - rect.top) * (mc.height / rect.height);
+        const r = (parseFloat($("brushNum").value) || 24) * (mc.width / rect.width);
+        const ctx = mc.getContext("2d");
+        ctx.fillStyle = "rgba(255,255,255,0.9)";
+        ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
+      });
+
+      function populateLoraSelect(sel) {
+        const prev = sel.value;
+        sel.innerHTML = '<option value="">None</option>';
+        cachedLoras.forEach((l) => {
+          const opt = document.createElement("option");
+          opt.value = l.path; opt.textContent = l.filename;
+          if (l.path === prev) opt.selected = true;
+          sel.appendChild(opt);
+        });
+      }
+      $("addLoraBtn").addEventListener("click", () => {
+        const row = document.createElement("div");
+        row.className = "lora-row";
+        row.innerHTML = '<select class="lora-sel"></select><input type="number" class="lora-str" min="0" max="2" step="0.05" value="0.8" /><button class="btn" onclick="this.parentElement.remove()" style="padding:4px 8px;">×</button>';
+        populateLoraSelect(row.querySelector(".lora-sel"));
+        $("loraStack").appendChild(row);
       });
 
       $("randSeedBtn").addEventListener("click", () => { $("seedInput").value = "-1"; });
@@ -509,14 +666,8 @@
             });
           }
 
-          const lsel = $("loraSelect");
-          lsel.innerHTML = '<option value="">None</option>';
-          (data.loras || []).forEach((l) => {
-            const opt = document.createElement("option");
-            opt.value = l.path;
-            opt.textContent = l.filename;
-            lsel.appendChild(opt);
-          });
+          cachedLoras = data.loras || [];
+          document.querySelectorAll(".lora-sel").forEach(populateLoraSelect);
         } catch (err) {
           console.error("Failed to fetch models:", err);
         }
@@ -578,21 +729,36 @@
         $("progressBar").style.width = "2%";
         $("progressLabel").textContent = "Stage 1: Encoding Prompt...";
 
+        const loraRows = Array.from(document.querySelectorAll(".lora-row"))
+          .map(r => ({ path: r.querySelector(".lora-sel").value, strength: parseFloat(r.querySelector(".lora-str").value) || 1.0 }))
+          .filter(x => x.path !== "");
+
         const payload = {
           model: $("modelSelect").value,
           prompt: $("posPrompt").value,
           negative_prompt: $("negPrompt").value,
           sampler_name: $("samplerSelect").value,
+          quant_mode: $("quantSelect").value,
           steps: parseInt($("stepsNum").value, 10) || 20,
           cfg_scale: parseFloat($("cfgNum").value) || 7.0,
           width: parseInt($("widthNum").value, 10) || 512,
           height: parseInt($("heightNum").value, 10) || 512,
           seed: parseInt($("seedInput").value, 10),
           teacache: $("teaCacheToggle").checked,
+          cfg_zero: $("cfgZeroToggle").checked,
+          hires_fix: $("hiresToggle").checked,
           live_preview: $("livePreviewToggle").checked,
-          lora: $("loraSelect").value,
-          lora_strength: parseFloat($("loraNum").value) || 1.0
+          loras: loraRows,
+          lora: loraRows.length > 0 ? loraRows[0].path : "",
+          lora_strength: loraRows.length > 0 ? loraRows[0].strength : 1.0
         };
+        if (activeMode !== "txt2img" && hasInitImg) {
+          payload.init_image_b64 = $("initCanvas").toDataURL("image/png");
+          payload.denoise_strength = parseFloat($("denoiseNum").value) || 0.75;
+          if (activeMode === "inpaint") {
+            payload.mask_image_b64 = $("maskCanvas").toDataURL("image/png");
+          }
+        }
 
         try {
           const res = await fetch("/api/generate", {

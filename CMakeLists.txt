@@ -72,9 +72,12 @@ find_package(Threads REQUIRED)
 # Embed include/betterdiff/web/index.html directly into C++ header at build time
 # ============================================================================
 set(BD_WEB_HTML "${CMAKE_CURRENT_SOURCE_DIR}/include/betterdiff/web/index.html")
+set(BD_CLIP_ZLIB "${CMAKE_CURRENT_SOURCE_DIR}/assets/clip_bpe_embedded.zlib")
 set(BD_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
 set(BD_EMBED_HDR "${BD_GEN_DIR}/embedded_web_ui.hpp")
+set(BD_CLIP_HDR "${BD_GEN_DIR}/embedded_clip_bpe.hpp")
 set(BD_EMBED_SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/embed_web_ui.cmake")
+set(BD_EMBED_CLIP_SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/embed_clip_bpe.cmake")
 
 file(MAKE_DIRECTORY "${BD_GEN_DIR}")
 file(
@@ -92,6 +95,21 @@ file(WRITE "${OUTPUT_FILE}"
 "}  // namespace betterdiff::server::embedded\n")
 ]=])
 
+file(
+  WRITE "${BD_EMBED_CLIP_SCRIPT}"
+  [=[
+file(READ "${INPUT_FILE}" HEX_CONTENT HEX)
+string(LENGTH "${HEX_CONTENT}" HEX_LEN)
+math(EXPR BYTE_LEN "${HEX_LEN} / 2")
+string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," BYTE_LIST "${HEX_CONTENT}")
+file(WRITE "${OUTPUT_FILE}"
+"#pragma once\n#include <cstddef>\n#include <cstdint>\n"
+"namespace betterdiff::tokenizers::embedded {\n"
+"inline constexpr uint8_t kClipBpeZlibData[] = { ${BYTE_LIST} 0x00 };\n"
+"inline constexpr size_t kClipBpeZlibSize = ${BYTE_LEN};\n"
+"}  // namespace betterdiff::tokenizers::embedded\n")
+]=])
+
 add_custom_command(
   OUTPUT "${BD_EMBED_HDR}"
   COMMAND
@@ -101,7 +119,16 @@ add_custom_command(
   COMMENT "Embedding Studio Web UI (index.html) into binary"
   VERBATIM)
 
-add_custom_target(betterdiff_embed_webui DEPENDS "${BD_EMBED_HDR}")
+add_custom_command(
+  OUTPUT "${BD_CLIP_HDR}"
+  COMMAND
+    "${CMAKE_COMMAND}" "-DINPUT_FILE=${BD_CLIP_ZLIB}" "-DOUTPUT_FILE=${BD_CLIP_HDR}" -P
+    "${BD_EMBED_CLIP_SCRIPT}"
+  DEPENDS "${BD_CLIP_ZLIB}" "${BD_EMBED_CLIP_SCRIPT}"
+  COMMENT "Embedding OpenAI CLIP BPE vocab/merges into binary"
+  VERBATIM)
+
+add_custom_target(betterdiff_embed_webui DEPENDS "${BD_EMBED_HDR}" "${BD_CLIP_HDR}")
 
 # ============================================================================
 # Core Static Engine Library (100% Scratch C++20 + CUDA)

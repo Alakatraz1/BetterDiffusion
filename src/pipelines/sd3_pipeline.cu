@@ -55,7 +55,7 @@ CachedConditioning Sd3Pipeline::run_stage1_encode(formats::ModelTensorStore& sto
     if (!dir.empty() && fs::exists(dir / "vocab.json") && fs::exists(dir / "merges.txt")) {
       clip_tokenizer_.load_vocab_and_merges((dir / "vocab.json").string(),
                                             (dir / "merges.txt").string());
-    } else {
+    } else if (!clip_tokenizer_.load_embedded_clip()) {
       clip_tokenizer_.init_synthetic_fallback();
     }
   }

@@ -12,6 +12,8 @@
 
 namespace betterdiff::cuda {
 
+enum class QuantMode : int { AUTO = 0, FP16 = 1, FP8_E4M3 = 2, Q4_K = 3 };
+
 // Optional Low-Rank Adapter (LoRA) descriptor fused on host during weight staging (0 VRAM cost).
 struct HostLoraPair {
   const formats::TensorInfo* lora_down = nullptr;  // [rank, in_features]
@@ -23,12 +25,17 @@ struct HostLoraPair {
 struct StreamTensorDesc {
   std::string key;
   formats::WeightDType dtype = formats::WeightDType::F16;
+  formats::WeightDType src_dtype = formats::WeightDType::F16;
   std::vector<int64_t> shape;
   const void* mmap_src = nullptr;
   size_t byte_size = 0;
+  size_t src_byte_size = 0;
   size_t offset_in_block = 0;  // 256-byte aligned offset inside packed block slab
-  HostLoraPair lora{};
-  bool has_lora = false;
+  float weight_scale = 1.0f;   // Per-tensor dequant multiplier (used for Scaled FP8_E4M3)
+  std::vector<HostLoraPair> loras;
+  bool has_lora() const noexcept { return !loras.empty(); }
+  bool auto_quantized = false;
+  size_t bdq_file_offset = 0;
 };
 
 struct StreamBlockPack {
@@ -76,9 +83,10 @@ class PingPongStreamer {
   // Registers a block of tensors to be managed by the streamer.
   size_t add_block(const std::string& name, const std::vector<StreamTensorDesc>& tensors);
 
-  // Plans VRAM residency vs double-buffered ping-pong slots and stages weights.
-  // Returns bytes remaining in VramArena for activation scratchpads.
-  size_t prepare(size_t workspace_reserve_bytes, bool force_ping_pong = false);
+  // Plans VRAM residency (with optional on-the-fly Auto-FP8 / Q4_K quantization & .bdq cache)
+  // vs double-buffered ping-pong slots and stages weights. Returns bytes remaining in VramArena.
+  size_t prepare(size_t workspace_reserve_bytes, bool force_ping_pong = false,
+                 QuantMode quant_mode = QuantMode::FP16, const std::string& cache_key = "");
 
   // Kicks off async prefetch for the first streamed block before block 0 compute starts.
   void prime_first_prefetch();
@@ -98,7 +106,8 @@ class PingPongStreamer {
 
  private:
   void issue_prefetch_async(size_t block_idx);
-  static void stage_block_to_host(StreamBlockPack& block, uint8_t* dst_host);
+  static void stage_block_to_host(StreamBlockPack& block, uint8_t* dst_host,
+                                  const uint8_t* bdq_mmap = nullptr);
 
   CudaContext& ctx_;
   core::VramArena& vram_;

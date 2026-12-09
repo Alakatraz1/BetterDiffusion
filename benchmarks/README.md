@@ -1,4 +1,4 @@
-# BetterDiffusion Benchmarks & Raw Data
+# BetterDiffusion v2.0 Benchmarks & Raw Data
 
 Machine-readable raw benchmark data is stored in [`results_rtx3050_4gb.json`](results_rtx3050_4gb.json) for both human inspection and automated agent analysis.
 
@@ -9,24 +9,35 @@ Machine-readable raw benchmark data is stored in [`results_rtx3050_4gb.json`](re
    cmake -B build -DCMAKE_BUILD_TYPE=Release
    cmake --build build -j $(nproc)
    ctest --test-dir build --output-on-failure
+   ./build/test_cuda_kernels_parity
    ```
 
-2. **Run end-to-end SD 1.5 & SDXL timings (exact + TeaCache):**
+2. **Run end-to-end SD 1.5 & SDXL v2.0 timings:**
    ```bash
-   PROMPT="cinematic alpine valley at golden hour, volumetric sunlight, crisp details, 8k"
-   NEG="blurry, watermark, low quality, deformed"
+   PROMPT="cinematic portrait of a young astronaut inside a sunlit orbital dome, sharp focus, 85mm lens, photorealistic"
+   NEG="blurry, low quality, deformed, watermark"
 
-   # SD 1.5 512x512 (Exact & TeaCache)
+   # SD 1.5 512x512 (Exact & TeaCache + CFG-Zero)
    ./build/betterdiff -m models/checkpoints/v1-5-pruned-emaonly-fp16.safetensors \
-     -p "$PROMPT" -n "$NEG" -W 512 -H 512 --steps 20 --cfg 7.0 --sampler euler -s 42 -o out_512.png
+     -p "$PROMPT" -n "$NEG" -W 512 -H 512 --steps 20 --cfg 7.0 --sampler Euler -s 42 -o out_512.png
    ./build/betterdiff -m models/checkpoints/v1-5-pruned-emaonly-fp16.safetensors \
-     -p "$PROMPT" -n "$NEG" -W 512 -H 512 --steps 20 --cfg 7.0 --sampler euler -s 42 --teacache -o out_512_tc.png
+     -p "$PROMPT" -n "$NEG" -W 512 -H 512 --steps 20 --cfg 7.0 --sampler Euler -s 42 --teacache --cfg-zero -o out_512_fast.png
 
-   # SDXL 1.0 Base 1024x1024 (Exact & TeaCache)
-   ./build/betterdiff -m models/checkpoints/sd_xl_base_1.0.safetensors \
-     -p "$PROMPT" -n "$NEG" -W 1024 -H 1024 --steps 20 --cfg 7.0 --sampler euler -s 42 -o out_sdxl.png
-   ./build/betterdiff -m models/checkpoints/sd_xl_base_1.0.safetensors \
-     -p "$PROMPT" -n "$NEG" -W 1024 -H 1024 --steps 20 --cfg 7.0 --sampler euler -s 42 --teacache -o out_sdxl_tc.png
+   # SDXL 1.0 Base 1024x1024 (Auto-Quant FP8, TeaCache + CFG-Zero, Q4_K, and 4-Step Preset)
+   ./build/betterdiff -m models/checkpoints/sd_xl_base_1.0.safetensors --quant fp8 \
+     -p "$PROMPT" -n "$NEG" -W 1024 -H 1024 --steps 20 --cfg 7.0 --sampler Euler -s 42 -o out_sdxl_fp8.png
+   ./build/betterdiff -m models/checkpoints/sd_xl_base_1.0.safetensors --quant fp8 \
+     -p "$PROMPT" -n "$NEG" -W 1024 -H 1024 --steps 20 --cfg 7.0 --sampler Euler -s 42 --teacache --cfg-zero -o out_sdxl_fast.png
+   ./build/betterdiff -m models/checkpoints/sd_xl_base_1.0.safetensors --quant q4_k \
+     -p "$PROMPT" -n "$NEG" -W 1024 -H 1024 --steps 20 --cfg 7.0 --sampler Euler -s 42 --teacache --cfg-zero -o out_sdxl_q4k.png
+   ./build/betterdiff -m models/checkpoints/sd_xl_base_1.0.safetensors --quant fp8 \
+     -p "$PROMPT" -n "$NEG" -W 1024 -H 1024 --steps 4 --cfg 1.8 --sampler "Euler a" -s 42 -o out_sdxl_4step.png
+
+   # img2img & 1-Click Hires.Fix (512 -> 768)
+   ./build/betterdiff -m models/checkpoints/v1-5-pruned-emaonly-fp16.safetensors \
+     --init-image out_512.png --denoise 0.65 -p "cyberpunk neon astronaut" -s 77 -o out_img2img.png
+   ./build/betterdiff -m models/checkpoints/v1-5-pruned-emaonly-fp16.safetensors \
+     -p "$PROMPT" -n "$NEG" -W 512 -H 512 --steps 16 --hires-fix --hires-scale 1.5 --hires-steps 10 --hires-denoise 0.5 -s 42 -o out_hires.png
    ```
 
-Each CLI run prints exact per-stage wall-clock latency (`Stage1`, `Stage2`, `Stage3`, `it/s`) and `PeakArena` directly to stdout.
+Each CLI run prints exact per-stage wall-clock latency (`Stage1`, `Stage2`, `Stage3`, `it/s`) and `PeakArena` directly to stdout. Note that `--quant auto` / `fp8` / `q4_k` builds a deterministic quantized mmap cache under `~/.cache/betterdiff/*.bdq` on first load for zero-overhead warm launches.

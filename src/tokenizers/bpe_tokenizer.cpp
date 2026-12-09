@@ -1,5 +1,8 @@
 #include "betterdiff/tokenizers/bpe_tokenizer.hpp"
 
+#include "betterdiff/server/png_encoder.hpp"
+#include "embedded_clip_bpe.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
@@ -253,12 +256,8 @@ std::string BpeTokenizer::bytes_to_bpe_unicode(const std::string& raw) const {
   return out;
 }
 
-bool BpeTokenizer::load_vocab_and_merges(const std::string& vocab_json_path,
-                                         const std::string& merges_path) {
-  std::ifstream vf(vocab_json_path);
-  if (!vf.is_open()) return false;
-  std::string vcontent((std::istreambuf_iterator<char>(vf)), std::istreambuf_iterator<char>());
-
+bool BpeTokenizer::load_vocab_and_merges_from_memory(const std::string& vcontent,
+                                                     const std::string& merges_txt) {
   token_to_id_.clear();
   size_t pos = 0;
   while (pos < vcontent.size()) {
@@ -276,12 +275,12 @@ bool BpeTokenizer::load_vocab_and_merges(const std::string& vocab_json_path,
     }
   }
 
-  std::ifstream mf(merges_path);
-  if (mf.is_open()) {
+  if (!merges_txt.empty()) {
     merge_ranks_.clear();
+    std::istringstream ms(merges_txt);
     std::string line;
     int32_t rank = 0;
-    while (std::getline(mf, line)) {
+    while (std::getline(ms, line)) {
       if (line.empty() || line[0] == '#') continue;
       size_t sp = line.find(' ');
       if (sp == std::string::npos) continue;
@@ -300,6 +299,33 @@ bool BpeTokenizer::load_vocab_and_merges(const std::string& vocab_json_path,
     if (flavor_ == BpeFlavor::CLIP) pad_id_ = it->second;
   }
   return !token_to_id_.empty();
+}
+
+bool BpeTokenizer::load_vocab_and_merges(const std::string& vocab_json_path,
+                                         const std::string& merges_path) {
+  std::ifstream vf(vocab_json_path);
+  if (!vf.is_open()) return false;
+  std::string vcontent((std::istreambuf_iterator<char>(vf)), std::istreambuf_iterator<char>());
+  std::string mcontent;
+  std::ifstream mf(merges_path);
+  if (mf.is_open()) {
+    mcontent.assign((std::istreambuf_iterator<char>(mf)), std::istreambuf_iterator<char>());
+  }
+  return load_vocab_and_merges_from_memory(vcontent, mcontent);
+}
+
+bool BpeTokenizer::load_embedded_clip() {
+  if (flavor_ != BpeFlavor::CLIP) return false;
+  auto raw = server::PngEncoder::zlib_decompress(embedded::kClipBpeZlibData,
+                                                 embedded::kClipBpeZlibSize);
+  if (raw.empty()) return false;
+  auto it = std::find(raw.begin(), raw.end(), 0);
+  if (it == raw.end()) return false;
+  std::string vocab_json(reinterpret_cast<const char*>(raw.data()),
+                         static_cast<size_t>(it - raw.begin()));
+  std::string merges_txt(reinterpret_cast<const char*>(&(*it) + 1),
+                         static_cast<size_t>(raw.end() - it - 1));
+  return load_vocab_and_merges_from_memory(vocab_json, merges_txt);
 }
 
 bool BpeTokenizer::load_hf_tokenizer_json(const std::string& tokenizer_json_path) {

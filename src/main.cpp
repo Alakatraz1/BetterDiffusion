@@ -32,8 +32,17 @@ void PrintUsage(const char* argv0) {
             << "  --clip-g <path>            Optional companion OpenCLIP-G text encoder\n"
             << "  --t5xxl <path>             Optional companion T5-XXL text encoder\n"
             << "  --qwen-vl <path>           Optional companion Qwen2.5-VL encoder\n"
-            << "  --lora <path>              Optional LoRA adapter (zero-VRAM host fusion)\n"
-            << "  --lora-strength <float>    LoRA multiplier (default: 1.0)\n"
+            << "  --lora <path[:strength]>   Optional LoRA adapter (repeatable, 0 MB VRAM)\n"
+            << "  --lora-strength <float>    Default LoRA multiplier (default: 1.0)\n"
+            << "  --quant <mode>             auto | fp16 | fp8 | q4_k (default: auto)\n"
+            << "  --cfg-zero                 Drop uncond on final 25% steps (~1.3x speedup)\n"
+            << "  --init-image <file.png>    Input PNG for img2img or inpainting\n"
+            << "  --mask-image <file.png>    Mask PNG for inpainting (white = inpaint)\n"
+            << "  --denoise <float>          img2img denoising strength 0..1 (default: 0.75)\n"
+            << "  --hires-fix                Enable 2-pass latent/pixel Hires.Fix upscaling\n"
+            << "  --hires-scale <float>      Hires.Fix upscale factor (default: 1.5)\n"
+            << "  --hires-steps <int>        Hires.Fix pass-2 steps (default: 12)\n"
+            << "  --hires-denoise <float>    Hires.Fix pass-2 denoise strength (default: 0.5)\n"
             << "  --models-dir <dir>         Directory scanned for Studio UI checkpoints\n"
             << "  --output-dir <dir>         Directory to auto-save Studio PNG outputs\n"
             << "  --output, -o <file.png>    Run headless CLI generation & save PNG to path\n"
@@ -43,7 +52,7 @@ void PrintUsage(const char* argv0) {
             << "  --height, -H <int>         Image height in pixels (default: 512)\n"
             << "  --steps <int>              Sampling steps (default: 20)\n"
             << "  --cfg <float>              Classifier-Free Guidance scale (default: 7.0)\n"
-            << "  --sampler <name>           Euler | DPM++ 2M Karras | FlowMatch Euler | LCM\n"
+            << "  --sampler <name>           Euler | Euler a | DPM++ 2M Karras | DPM++ 2M SDE | UniPC | FlowMatch Euler | LCM\n"
             << "  --seed, -s <int64>         RNG seed (-1 for random, default: 42)\n"
             << "  --clip-skip <int>          CLIP layer skip (default: 1)\n"
             << "  --teacache                 Enable TeaCache adaptive residual step skipping\n"
@@ -93,9 +102,42 @@ int main(int argc, char** argv) {
     } else if (arg == "--qwen-vl") {
       cli_req.qwen_vl_path = srv_cfg.default_qwen_vl_path = next_val();
     } else if (arg == "--lora") {
-      cli_req.lora_path = next_val();
+      std::string lv = next_val();
+      size_t col = lv.rfind(':');
+      if (col != std::string::npos && col > 1) {
+        try {
+          float str = std::stof(lv.substr(col + 1));
+          lv = lv.substr(0, col);
+          cli_req.extra_loras.push_back({lv, str});
+          continue;
+        } catch (...) {
+        }
+      }
+      if (cli_req.lora_path.empty()) {
+        cli_req.lora_path = lv;
+      } else {
+        cli_req.extra_loras.push_back({lv, cli_req.lora_strength});
+      }
     } else if (arg == "--lora-strength") {
       cli_req.lora_strength = std::stof(next_val());
+    } else if (arg == "--quant") {
+      cli_req.quant_mode = betterdiff::pipelines::ParseQuantMode(next_val());
+    } else if (arg == "--cfg-zero") {
+      cli_req.cfg_zero_last_steps = true;
+    } else if (arg == "--init-image") {
+      cli_req.init_image_path = next_val();
+    } else if (arg == "--mask-image") {
+      cli_req.mask_image_path = next_val();
+    } else if (arg == "--denoise") {
+      cli_req.denoise_strength = std::stof(next_val());
+    } else if (arg == "--hires-fix") {
+      cli_req.hires_fix = true;
+    } else if (arg == "--hires-scale") {
+      cli_req.hires_scale = std::stof(next_val());
+    } else if (arg == "--hires-steps") {
+      cli_req.hires_steps = std::stoi(next_val());
+    } else if (arg == "--hires-denoise") {
+      cli_req.hires_denoise = std::stof(next_val());
     } else if (arg == "--models-dir") {
       srv_cfg.models_dir = next_val();
       serve_explicit = true;

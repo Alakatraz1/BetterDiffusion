@@ -5,16 +5,107 @@
 #include "betterdiff/cuda/kernels_quant.cuh"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
+
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+namespace fs = std::filesystem;
 
 namespace betterdiff::cuda {
 
 namespace {
 
 inline size_t Align256(size_t n) noexcept { return (n + 255ULL) & ~255ULL; }
+
+uint64_t Fnv1a64(const std::string& s) noexcept {
+  uint64_t h = 14695981039346656037ULL;
+  for (unsigned char c : s) {
+    h ^= c;
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+#pragma pack(push, 1)
+struct BdqHeader {
+  char magic[4];       // "BDQ1"
+  uint32_t mode;       // 2=FP8_E4M3, 3=Q4_K
+  uint64_t n_tensors;  // Total StreamTensorDesc count across all blocks
+};
+struct BdqTensorRec {
+  uint32_t dtype;
+  float weight_scale;
+  uint64_t byte_size;
+  uint64_t file_offset;
+};
+#pragma pack(pop)
+
+// Computes per-tensor max_abs across [out_features, in_features] F16/BF16 weights in parallel.
+float ComputeMaxAbsCpu(const void* src, formats::WeightDType dtype, int64_t numel) {
+  const auto n_thr = std::max<size_t>(1, std::thread::hardware_concurrency());
+  std::vector<float> partial(n_thr, 0.0f);
+  const size_t chunk = (static_cast<size_t>(numel) + n_thr - 1) / n_thr;
+  core::ThreadPool::global().parallel_for(0, n_thr, [&](size_t t0, size_t t1) {
+    for (size_t t = t0; t < t1; ++t) {
+      const size_t beg = t * chunk;
+      const size_t end = std::min(static_cast<size_t>(numel), beg + chunk);
+      float mx = 0.0f;
+      if (dtype == formats::WeightDType::F16) {
+        const auto* p = static_cast<const uint16_t*>(src);
+        for (size_t i = beg; i < end; ++i) mx = std::max(mx, std::fabs(Fp16BitsToFloat(p[i])));
+      } else if (dtype == formats::WeightDType::BF16) {
+        const auto* p = static_cast<const uint16_t*>(src);
+        for (size_t i = beg; i < end; ++i) {
+          uint32_t bits = static_cast<uint32_t>(p[i]) << 16;
+          float f = 0.0f;
+          std::memcpy(&f, &bits, 4);
+          mx = std::max(mx, std::fabs(f));
+        }
+      }
+      partial[t] = mx;
+    }
+  });
+  float mx = 0.0f;
+  for (float v : partial) mx = std::max(mx, v);
+  return mx;
+}
+
+void QuantizeSrcTensorToHost(const StreamTensorDesc& td, uint8_t* dst) {
+  const int64_t out_features = td.shape.empty() ? 1 : td.shape[0];
+  int64_t in_features = 1;
+  for (size_t i = 1; i < td.shape.size(); ++i) in_features *= td.shape[i];
+  const size_t src_row_bytes = td.src_byte_size / static_cast<size_t>(out_features);
+  const size_t dst_row_bytes = td.byte_size / static_cast<size_t>(out_features);
+
+  core::ThreadPool::global().parallel_for(
+      0, static_cast<size_t>(out_features), [&](size_t r0, size_t r1) {
+        std::vector<float> row_f32(static_cast<size_t>(in_features));
+        for (size_t o = r0; o < r1; ++o) {
+          const uint8_t* row_src = static_cast<const uint8_t*>(td.mmap_src) + o * src_row_bytes;
+          uint8_t* row_dst = dst + o * dst_row_bytes;
+          DequantizeRowCpu(row_src, td.src_dtype, row_f32.data(), in_features);
+          if (td.dtype == formats::WeightDType::FP8_E4M3) {
+            const float inv_sc = (td.weight_scale != 0.0f) ? (1.0f / td.weight_scale) : 1.0f;
+            for (int64_t k = 0; k < in_features; ++k) row_dst[k] = FloatToFp8E4M3(row_f32[k] * inv_sc);
+          } else if (td.dtype == formats::WeightDType::Q4_K) {
+            QuantizeRowQ4_K(row_f32.data(), reinterpret_cast<BlockQ4_K*>(row_dst), in_features);
+          }
+        }
+      });
+}
 
 size_t QueryAvailableSystemRamBytes() {
 #if defined(__linux__)
@@ -32,11 +123,14 @@ size_t QueryAvailableSystemRamBytes() {
   return 4ULL * 1024ULL * 1024ULL * 1024ULL;
 }
 
-// Fuses LoRA delta W' = W + scale * (lora_up @ lora_down) on host CPU threads into dst buffer.
+// Fuses 1+ LoRAs: W' = W + sum_i scale_i * (lora_up_i @ lora_down_i) on CPU threads (0 VRAM cost).
 void ApplyHostLoraFusion(const StreamTensorDesc& td, uint8_t* dst) {
-  if (!td.has_lora || td.lora.lora_down == nullptr || td.lora.lora_up == nullptr ||
-      td.shape.size() < 2) {
-    std::memcpy(dst, td.mmap_src, td.byte_size);
+  if (!td.has_lora() || td.shape.size() < 2) {
+    if (td.auto_quantized) {
+      QuantizeSrcTensorToHost(td, dst);
+    } else {
+      std::memcpy(dst, td.mmap_src, td.byte_size);
+    }
     return;
   }
 
@@ -45,48 +139,72 @@ void ApplyHostLoraFusion(const StreamTensorDesc& td, uint8_t* dst) {
   for (size_t i = 1; i < td.shape.size(); ++i) {
     in_features *= td.shape[i];
   }
-  const auto& down = *td.lora.lora_down;
-  const auto& up = *td.lora.lora_up;
-  if (down.shape.size() < 2 || up.shape.size() < 2) {
-    std::memcpy(dst, td.mmap_src, td.byte_size);
-    return;
+
+  struct PreloadedLora {
+    std::vector<float> down_f32;
+    std::vector<float> up_f32;
+    int64_t rank = 0;
+    float scale = 1.0f;
+  };
+  std::vector<PreloadedLora> valid_loras;
+  for (const auto& lp : td.loras) {
+    if (lp.lora_down == nullptr || lp.lora_up == nullptr) continue;
+    const auto& down = *lp.lora_down;
+    const auto& up = *lp.lora_up;
+    if (down.shape.size() < 2 || up.shape.size() < 2) continue;
+    const int64_t rank = down.shape[0];
+    if (up.shape[0] != out_features || up.shape[1] != rank || down.shape[1] != in_features) continue;
+
+    PreloadedLora pl;
+    pl.rank = rank;
+    pl.scale = lp.scale;
+    pl.down_f32.resize(static_cast<size_t>(rank * in_features));
+    pl.up_f32.resize(static_cast<size_t>(out_features * rank));
+    const size_t down_row_bytes = down.byte_size / static_cast<size_t>(rank);
+    const size_t up_row_bytes = up.byte_size / static_cast<size_t>(out_features);
+    for (int64_t r = 0; r < rank; ++r) {
+      DequantizeRowCpu(static_cast<const uint8_t*>(down.data) + r * down_row_bytes, down.dtype,
+                       pl.down_f32.data() + r * in_features, in_features);
+    }
+    for (int64_t o = 0; o < out_features; ++o) {
+      DequantizeRowCpu(static_cast<const uint8_t*>(up.data) + o * up_row_bytes, up.dtype,
+                       pl.up_f32.data() + o * rank, rank);
+    }
+    valid_loras.push_back(std::move(pl));
   }
-  const int64_t rank = down.shape[0];
-  if (up.shape[0] != out_features || up.shape[1] != rank || down.shape[1] != in_features) {
-    std::memcpy(dst, td.mmap_src, td.byte_size);
+
+  if (valid_loras.empty()) {
+    if (td.auto_quantized) {
+      QuantizeSrcTensorToHost(td, dst);
+    } else {
+      std::memcpy(dst, td.mmap_src, td.byte_size);
+    }
     return;
   }
 
-  std::vector<float> down_f32(static_cast<size_t>(rank * in_features));
-  std::vector<float> up_f32(static_cast<size_t>(out_features * rank));
-  const size_t down_row_bytes = down.byte_size / static_cast<size_t>(rank);
-  const size_t up_row_bytes = up.byte_size / static_cast<size_t>(out_features);
-  for (int64_t r = 0; r < rank; ++r) {
-    DequantizeRowCpu(static_cast<const uint8_t*>(down.data) + r * down_row_bytes, down.dtype,
-                     down_f32.data() + r * in_features, in_features);
-  }
-  for (int64_t o = 0; o < out_features; ++o) {
-    DequantizeRowCpu(static_cast<const uint8_t*>(up.data) + o * up_row_bytes, up.dtype,
-                     up_f32.data() + o * rank, rank);
-  }
-
-  const size_t row_bytes = td.byte_size / static_cast<size_t>(out_features);
-  const float scale = td.lora.scale;
+  const size_t src_row_bytes = td.src_byte_size / static_cast<size_t>(out_features);
+  const size_t dst_row_bytes = td.byte_size / static_cast<size_t>(out_features);
+  const float base_scale = (td.src_dtype == formats::WeightDType::FP8_E4M3) ? td.weight_scale : 1.0f;
 
   core::ThreadPool::global().parallel_for(
       0, static_cast<size_t>(out_features), [&](size_t r0, size_t r1) {
         std::vector<float> row_f32(static_cast<size_t>(in_features));
         for (size_t o = r0; o < r1; ++o) {
-          const uint8_t* row_src = static_cast<const uint8_t*>(td.mmap_src) + o * row_bytes;
-          uint8_t* row_dst = dst + o * row_bytes;
-          DequantizeRowCpu(row_src, td.dtype, row_f32.data(), in_features);
+          const uint8_t* row_src = static_cast<const uint8_t*>(td.mmap_src) + o * src_row_bytes;
+          uint8_t* row_dst = dst + o * dst_row_bytes;
+          DequantizeRowCpu(row_src, td.src_dtype, row_f32.data(), in_features);
+          if (base_scale != 1.0f) {
+            for (int64_t k = 0; k < in_features; ++k) row_f32[k] *= base_scale;
+          }
 
-          const float* up_row = up_f32.data() + o * static_cast<size_t>(rank);
-          for (int64_t r = 0; r < rank; ++r) {
-            const float u = up_row[r] * scale;
-            const float* d_row = down_f32.data() + r * in_features;
-            for (int64_t k = 0; k < in_features; ++k) {
-              row_f32[static_cast<size_t>(k)] += u * d_row[k];
+          for (const auto& pl : valid_loras) {
+            const float* up_row = pl.up_f32.data() + o * static_cast<size_t>(pl.rank);
+            for (int64_t r = 0; r < pl.rank; ++r) {
+              const float u = up_row[r] * pl.scale;
+              const float* d_row = pl.down_f32.data() + r * in_features;
+              for (int64_t k = 0; k < in_features; ++k) {
+                row_f32[static_cast<size_t>(k)] += u * d_row[k];
+              }
             }
           }
 
@@ -113,11 +231,15 @@ void ApplyHostLoraFusion(const StreamTensorDesc& td, uint8_t* dst) {
             case formats::WeightDType::Q6_K:
               QuantizeRowQ6_K(row_f32.data(), reinterpret_cast<BlockQ6_K*>(row_dst), in_features);
               break;
-            case formats::WeightDType::FP8_E4M3:
-              QuantizeRowFp8E4M3(row_f32.data(), row_dst, in_features);
+            case formats::WeightDType::FP8_E4M3: {
+              const float inv_sc = (td.weight_scale != 0.0f) ? (1.0f / td.weight_scale) : 1.0f;
+              for (int64_t k = 0; k < in_features; ++k) {
+                row_dst[k] = FloatToFp8E4M3(row_f32[k] * inv_sc);
+              }
               break;
+            }
             default:
-              std::memcpy(row_dst, row_src, row_bytes);
+              std::memcpy(row_dst, row_src, dst_row_bytes);
               break;
           }
         }
@@ -196,6 +318,8 @@ size_t PingPongStreamer::add_block(const std::string& name,
 
   size_t running_off = 0;
   for (size_t i = 0; i < pack.tensors.size(); ++i) {
+    pack.tensors[i].src_dtype = pack.tensors[i].dtype;
+    pack.tensors[i].src_byte_size = pack.tensors[i].byte_size;
     running_off = Align256(running_off);
     pack.tensors[i].offset_in_block = running_off;
     pack.tensor_lookup[pack.tensors[i].key] = i;
@@ -206,33 +330,207 @@ size_t PingPongStreamer::add_block(const std::string& name,
   return blocks_.size() - 1;
 }
 
-void PingPongStreamer::stage_block_to_host(StreamBlockPack& block, uint8_t* dst_host) {
+void PingPongStreamer::stage_block_to_host(StreamBlockPack& block, uint8_t* dst_host,
+                                           const uint8_t* bdq_mmap) {
   for (const auto& td : block.tensors) {
-    if (td.mmap_src == nullptr || td.byte_size == 0) {
+    if (td.byte_size == 0) {
       continue;
     }
-    if (td.has_lora) {
+    if (td.has_lora()) {
+      if (td.mmap_src == nullptr) continue;
       ApplyHostLoraFusion(td, dst_host + td.offset_in_block);
-    } else {
+    } else if (bdq_mmap != nullptr && td.bdq_file_offset > 0) {
+      std::memcpy(dst_host + td.offset_in_block, bdq_mmap + td.bdq_file_offset, td.byte_size);
+    } else if (td.auto_quantized) {
+      if (td.mmap_src == nullptr) continue;
+      QuantizeSrcTensorToHost(td, dst_host + td.offset_in_block);
+    } else if (td.mmap_src != nullptr) {
       std::memcpy(dst_host + td.offset_in_block, td.mmap_src, td.byte_size);
     }
   }
 }
 
-size_t PingPongStreamer::prepare(size_t workspace_reserve_bytes, bool force_ping_pong) {
+size_t PingPongStreamer::prepare(size_t workspace_reserve_bytes, bool force_ping_pong,
+                                 QuantMode quant_mode, const std::string& cache_key) {
   vram_.ensure_initialized();
   if (blocks_.empty()) {
     return vram_.available_bytes();
   }
 
   size_t total_all_blocks = 0;
-  size_t max_any_block = 0;
   for (const auto& b : blocks_) {
     total_all_blocks += Align256(b.total_aligned_bytes);
+  }
+  const size_t avail_vram = vram_.available_bytes();
+
+  // Decide target auto-quantization mode (AUTO keeps FP16 when it already fits cleanly,
+  // upgrades to near-lossless FP8_E4M3 when FP16 spills VRAM, or Q4_K if FP8 still spills).
+  QuantMode eff_q = QuantMode::FP16;
+  auto estimate_blocks_bytes = [&](QuantMode qm) -> size_t {
+    size_t tot = 0;
+    for (const auto& b : blocks_) {
+      size_t run = 0;
+      for (const auto& td : b.tensors) {
+        run = Align256(run);
+        size_t sz = td.src_byte_size;
+        const bool is_f16_bf16 = (td.src_dtype == formats::WeightDType::F16 ||
+                                  td.src_dtype == formats::WeightDType::BF16);
+        int64_t out_f = td.shape.empty() ? 0 : td.shape[0];
+        int64_t in_f = 1;
+        for (size_t i = 1; i < td.shape.size(); ++i) in_f *= td.shape[i];
+        int64_t numel = out_f * in_f;
+        if (is_f16_bf16 && td.shape.size() >= 2 && out_f >= 128 && numel >= 65536) {
+          if (qm == QuantMode::Q4_K && td.shape.size() == 2 && (in_f % 256) == 0) {
+            sz = static_cast<size_t>(out_f * (in_f / 256)) * sizeof(BlockQ4_K);
+          } else if (qm == QuantMode::FP8_E4M3 || qm == QuantMode::Q4_K) {
+            sz = static_cast<size_t>(numel);
+          }
+        }
+        run += sz;
+      }
+      tot += std::max<size_t>(256, Align256(run));
+    }
+    return tot;
+  };
+
+  if (quant_mode == QuantMode::FP8_E4M3 || quant_mode == QuantMode::Q4_K) {
+    eff_q = quant_mode;
+  } else if (quant_mode == QuantMode::AUTO && !force_ping_pong &&
+             total_all_blocks + workspace_reserve_bytes > avail_vram) {
+    const size_t est_fp8 = estimate_blocks_bytes(QuantMode::FP8_E4M3);
+    eff_q = (est_fp8 + workspace_reserve_bytes <= avail_vram) ? QuantMode::FP8_E4M3
+                                                              : QuantMode::Q4_K;
+  }
+
+  // Optional .bdq disk cache lookup (only when quantizing and no LoRA fusion alters weights).
+  bool any_lora = false;
+  size_t total_tensors = 0;
+  for (const auto& b : blocks_) {
+    total_tensors += b.tensors.size();
+    for (const auto& td : b.tensors) {
+      if (td.has_lora()) any_lora = true;
+    }
+  }
+
+  std::string bdq_path;
+  if (eff_q != QuantMode::FP16 && !cache_key.empty() && !any_lora &&
+      total_all_blocks > 100ULL * 1024ULL * 1024ULL) {
+    const char* home = std::getenv("HOME");
+    std::string cache_dir = home ? (std::string(home) + "/.cache/betterdiff") : "/tmp/betterdiff";
+    std::error_code ec;
+    fs::create_directories(cache_dir, ec);
+    std::ostringstream ss;
+    ss << cache_dir << "/" << std::hex << std::setw(16) << std::setfill('0') << Fnv1a64(cache_key)
+       << "_m" << static_cast<int>(eff_q) << ".bdq";
+    bdq_path = ss.str();
+  }
+
+  // RAII mmap helper for .bdq cache hits
+  struct MappedBdq {
+    int fd = -1;
+    const uint8_t* base = nullptr;
+    size_t len = 0;
+    ~MappedBdq() {
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
+      if (base != nullptr && len > 0) munmap(const_cast<uint8_t*>(base), len);
+      if (fd >= 0) close(fd);
+#endif
+    }
+  } bdq_map;
+
+  bool bdq_hit = false;
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
+  if (!bdq_path.empty() && fs::exists(bdq_path)) {
+    int fd = open(bdq_path.c_str(), O_RDONLY);
+    if (fd >= 0) {
+      struct stat st {};
+      BdqHeader hdr{};
+      if (fstat(fd, &st) == 0 && static_cast<size_t>(st.st_size) > sizeof(BdqHeader) &&
+          pread(fd, &hdr, sizeof(hdr), 0) == sizeof(hdr) &&
+          std::memcmp(hdr.magic, "BDQ1", 4) == 0 &&
+          hdr.mode == static_cast<uint32_t>(eff_q) && hdr.n_tensors == total_tensors) {
+        size_t need_hdr = sizeof(BdqHeader) + total_tensors * sizeof(BdqTensorRec);
+        if (static_cast<size_t>(st.st_size) >= need_hdr) {
+          void* m = mmap(nullptr, static_cast<size_t>(st.st_size), PROT_READ, MAP_PRIVATE, fd, 0);
+          if (m != MAP_FAILED) {
+            bdq_map.fd = fd;
+            bdq_map.base = static_cast<const uint8_t*>(m);
+            bdq_map.len = static_cast<size_t>(st.st_size);
+            const auto* recs = reinterpret_cast<const BdqTensorRec*>(bdq_map.base + sizeof(BdqHeader));
+            size_t tidx = 0;
+            bool ok = true;
+            for (auto& b : blocks_) {
+              for (auto& td : b.tensors) {
+                const auto& r = recs[tidx++];
+                if (r.file_offset + r.byte_size > bdq_map.len) {
+                  ok = false;
+                  break;
+                }
+                td.dtype = static_cast<formats::WeightDType>(r.dtype);
+                td.weight_scale = r.weight_scale;
+                td.byte_size = r.byte_size;
+                td.bdq_file_offset = r.file_offset;
+                td.auto_quantized = (td.dtype != td.src_dtype);
+              }
+              if (!ok) break;
+            }
+            bdq_hit = ok;
+          }
+        }
+      }
+      if (!bdq_hit) {
+        close(fd);
+        bdq_map.fd = -1;
+        bdq_map.base = nullptr;
+        bdq_map.len = 0;
+      }
+    }
+  }
+#endif
+
+  if (eff_q != QuantMode::FP16 && !bdq_hit) {
+    for (auto& b : blocks_) {
+      for (auto& td : b.tensors) {
+        const bool is_f16_bf16 = (td.src_dtype == formats::WeightDType::F16 ||
+                                  td.src_dtype == formats::WeightDType::BF16);
+        int64_t out_f = td.shape.empty() ? 0 : td.shape[0];
+        int64_t in_f = 1;
+        for (size_t i = 1; i < td.shape.size(); ++i) in_f *= td.shape[i];
+        int64_t numel = out_f * in_f;
+        if (is_f16_bf16 && td.shape.size() >= 2 && out_f >= 128 && numel >= 65536 &&
+            td.mmap_src != nullptr) {
+          if (eff_q == QuantMode::Q4_K && td.shape.size() == 2 && (in_f % 256) == 0) {
+            td.dtype = formats::WeightDType::Q4_K;
+            td.weight_scale = 1.0f;
+            td.byte_size = static_cast<size_t>(out_f * (in_f / 256)) * sizeof(BlockQ4_K);
+            td.auto_quantized = true;
+          } else {
+            const float mx = ComputeMaxAbsCpu(td.mmap_src, td.src_dtype, numel);
+            td.dtype = formats::WeightDType::FP8_E4M3;
+            td.weight_scale = (mx > 1e-6f) ? (mx / 400.0f) : 1.0f;
+            td.byte_size = static_cast<size_t>(numel);
+            td.auto_quantized = true;
+          }
+        }
+      }
+    }
+  }
+
+  // Recompute block offsets & sizes cleanly after optional quantization.
+  total_all_blocks = 0;
+  size_t max_any_block = 0;
+  for (auto& b : blocks_) {
+    size_t running_off = 0;
+    for (auto& td : b.tensors) {
+      running_off = Align256(running_off);
+      td.offset_in_block = running_off;
+      running_off += td.byte_size;
+    }
+    b.total_aligned_bytes = std::max<size_t>(256, Align256(running_off));
+    total_all_blocks += b.total_aligned_bytes;
     max_any_block = std::max(max_any_block, b.total_aligned_bytes);
   }
 
-  const size_t avail_vram = vram_.available_bytes();
   if (avail_vram < workspace_reserve_bytes + 2 * max_any_block &&
       avail_vram < workspace_reserve_bytes + total_all_blocks) {
     throw std::runtime_error(
@@ -267,6 +565,21 @@ size_t PingPongStreamer::prepare(size_t workspace_reserve_bytes, bool force_ping
     }
   }
 
+  // Only populate .bdq cache if 100% resident on cache miss (zero bounce complication!)
+  const bool write_bdq = (!bdq_path.empty() && !bdq_hit && resident_count_ == blocks_.size());
+  std::string bdq_tmp = bdq_path + ".tmp";
+  std::ofstream bdq_out;
+  std::vector<BdqTensorRec> bdq_recs;
+  size_t bdq_data_cursor = sizeof(BdqHeader) + total_tensors * sizeof(BdqTensorRec);
+  if (write_bdq) {
+    bdq_recs.reserve(total_tensors);
+    bdq_out.open(bdq_tmp, std::ios::binary | std::ios::trunc);
+    if (bdq_out.is_open()) {
+      std::vector<char> zeros(bdq_data_cursor, 0);
+      bdq_out.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+    }
+  }
+
   // Upload permanently resident blocks once using reusable pinned staging buffer.
   if (resident_count_ > 0) {
     size_t max_res_bytes = 0;
@@ -278,12 +591,42 @@ size_t PingPongStreamer::prepare(size_t workspace_reserve_bytes, bool force_ping
       auto& blk = blocks_[i];
       blk.is_resident_vram = true;
       blk.resident_vram_ptr = static_cast<uint8_t*>(vram_.alloc(blk.total_aligned_bytes, 256));
-      stage_block_to_host(blk, staging);
+      stage_block_to_host(blk, staging, bdq_map.base);
       BD_CUDA_CHECK(cudaMemcpyAsync(blk.resident_vram_ptr, staging, blk.total_aligned_bytes,
                                     cudaMemcpyHostToDevice, ctx_.stream_h2d()));
       BD_CUDA_CHECK(cudaStreamSynchronize(ctx_.stream_h2d()));
       core::TelemetryMonitor::instance().record_pcie_transfer(blk.total_aligned_bytes);
+
+      if (write_bdq && bdq_out.is_open()) {
+        for (const auto& td : blk.tensors) {
+          BdqTensorRec r{};
+          r.dtype = static_cast<uint32_t>(td.dtype);
+          r.weight_scale = td.weight_scale;
+          r.byte_size = td.byte_size;
+          r.file_offset = bdq_data_cursor;
+          bdq_recs.push_back(r);
+          if (td.byte_size > 0) {
+            bdq_out.write(reinterpret_cast<const char*>(staging + td.offset_in_block),
+                          static_cast<std::streamsize>(td.byte_size));
+            bdq_data_cursor += td.byte_size;
+          }
+        }
+      }
     }
+  }
+
+  if (write_bdq && bdq_out.is_open()) {
+    BdqHeader hdr{};
+    std::memcpy(hdr.magic, "BDQ1", 4);
+    hdr.mode = static_cast<uint32_t>(eff_q);
+    hdr.n_tensors = bdq_recs.size();
+    bdq_out.seekp(0);
+    bdq_out.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+    bdq_out.write(reinterpret_cast<const char*>(bdq_recs.data()),
+                  static_cast<std::streamsize>(bdq_recs.size() * sizeof(BdqTensorRec)));
+    bdq_out.close();
+    std::error_code ec;
+    fs::rename(bdq_tmp, bdq_path, ec);
   }
 
   // Configure double-buffered Ping-Pong slots for remaining streamed blocks.
@@ -308,7 +651,7 @@ size_t PingPongStreamer::prepare(size_t workspace_reserve_bytes, bool force_ping
       if (pinned_accum + blk.total_aligned_bytes <= host_pin_limit) {
         blk.pinned_host_ptr =
             static_cast<uint8_t*>(pinned_.alloc(blk.total_aligned_bytes, 256, true));
-        stage_block_to_host(blk, blk.pinned_host_ptr);
+        stage_block_to_host(blk, blk.pinned_host_ptr, bdq_map.base);
         pinned_accum += blk.total_aligned_bytes;
       } else {
         blk.pinned_host_ptr = nullptr;

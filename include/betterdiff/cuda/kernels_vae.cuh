@@ -18,13 +18,15 @@ void launch_conv2d_nchw_f16(const __half* d_in, const void* d_weight,
                             formats::WeightDType weight_dtype, const void* d_bias,
                             formats::WeightDType bias_dtype, __half* d_out, int N, int C_in, int H,
                             int W, int C_out, int kH, int kW, int stride, int pad,
-                            cudaStream_t stream);
+                            cudaStream_t stream, float weight_scale = 1.0f,
+                            float input_scale = 1.0f);
 
 void launch_conv2d_nchw_f32(const float* d_in, const void* d_weight,
                             formats::WeightDType weight_dtype, const void* d_bias,
                             formats::WeightDType bias_dtype, float* d_out, int N, int C_in, int H,
                             int W, int C_out, int kH, int kW, int stride, int pad,
-                            cudaStream_t stream);
+                            cudaStream_t stream, float weight_scale = 1.0f,
+                            float input_scale = 1.0f);
 
 // 2x Nearest-Neighbor Spatial Upsample (NCHW) for UNet & VAE Decoder blocks.
 void launch_upsample_nearest2x_nchw_f16(const __half* d_in, __half* d_out, int N, int C, int H,

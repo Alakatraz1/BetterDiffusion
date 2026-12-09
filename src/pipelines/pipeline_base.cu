@@ -10,6 +10,7 @@
 #include "betterdiff/pipelines/qwen_image_pipeline.hpp"
 #include "betterdiff/pipelines/sd3_pipeline.hpp"
 #include "betterdiff/pipelines/sdxl_sd15_pipeline.hpp"
+#include "betterdiff/server/png_encoder.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -26,6 +27,12 @@ SamplerType ParseSamplerName(const std::string& name) {
   std::string low;
   for (unsigned char c : name) low.push_back(static_cast<char>(std::tolower(c)));
   if (low.find("flow") != std::string::npos) return SamplerType::FLOWMATCH_EULER;
+  if (low.find("sde") != std::string::npos) return SamplerType::DPMPP_2M_SDE;
+  if (low.find("unipc") != std::string::npos) return SamplerType::UNIPC;
+  if (low.find("euler_a") != std::string::npos || low.find("euler a") != std::string::npos ||
+      low.find("ancestral") != std::string::npos) {
+    return SamplerType::EULER_A;
+  }
   if (low.find("dpm") != std::string::npos || low.find("karras") != std::string::npos) {
     return SamplerType::DPMPP_2M_KARRAS;
   }
@@ -39,7 +46,33 @@ std::string SamplerToString(SamplerType s) {
     case SamplerType::EULER: return "Euler";
     case SamplerType::DPMPP_2M_KARRAS: return "DPM++ 2M Karras";
     case SamplerType::LCM: return "LCM";
+    case SamplerType::DPMPP_2M_SDE: return "DPM++ 2M SDE";
+    case SamplerType::UNIPC: return "UniPC";
+    case SamplerType::EULER_A: return "Euler a";
     default: return "Euler";
+  }
+}
+
+cuda::QuantMode ParseQuantMode(const std::string& name) {
+  std::string low;
+  for (unsigned char c : name) low.push_back(static_cast<char>(std::tolower(c)));
+  if (low.find("fp16") != std::string::npos || low.find("exact") != std::string::npos) {
+    return cuda::QuantMode::FP16;
+  }
+  if (low.find("fp8") != std::string::npos || low.find("f8") != std::string::npos) {
+    return cuda::QuantMode::FP8_E4M3;
+  }
+  if (low.find("q4") != std::string::npos) return cuda::QuantMode::Q4_K;
+  return cuda::QuantMode::AUTO;
+}
+
+std::string QuantModeToString(cuda::QuantMode q) {
+  switch (q) {
+    case cuda::QuantMode::AUTO: return "Auto (VRAM-Resident FP8)";
+    case cuda::QuantMode::FP16: return "FP16 Exact";
+    case cuda::QuantMode::FP8_E4M3: return "FP8_E4M3";
+    case cuda::QuantMode::Q4_K: return "Q4_K";
+    default: return "Auto";
   }
 }
 
@@ -207,12 +240,86 @@ __global__ void VaeMidSelfAttentionF16Kernel(const __half* __restrict__ Q,
   }
 }
 
+float ScaleFactorForArch(formats::ModelArch a) noexcept {
+  switch (a) {
+    case formats::ModelArch::SDXL: return 0.13025f;
+    case formats::ModelArch::FLUX_1:
+    case formats::ModelArch::FLUX_2: return 0.3611f;
+    case formats::ModelArch::SD3_5: return 1.5305f;
+    case formats::ModelArch::SD1_5:
+    default: return 0.18215f;
+  }
+}
+
+float ShiftFactorForArch(formats::ModelArch a) noexcept {
+  switch (a) {
+    case formats::ModelArch::FLUX_1:
+    case formats::ModelArch::FLUX_2: return 0.1159f;
+    case formats::ModelArch::SD3_5: return 0.0609f;
+    default: return 0.0f;
+  }
+}
+
+__global__ void PadBottomRight1NchwF32Kernel(const float* __restrict__ in, float* __restrict__ out,
+                                             int C, int H, int W) {
+  const int H1 = H + 1;
+  const int W1 = W + 1;
+  const int64_t total = static_cast<int64_t>(C) * H1 * W1;
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) return;
+  const int x = static_cast<int>(idx % W1);
+  int64_t rem = idx / W1;
+  const int y = static_cast<int>(rem % H1);
+  const int c = static_cast<int>(rem / H1);
+  out[idx] = (y < H && x < W) ? in[(static_cast<int64_t>(c) * H + y) * W + x] : 0.0f;
+}
+
+__global__ void Rgb8ToNchwNormF32Kernel(const uint8_t* __restrict__ rgb8, float* __restrict__ out,
+                                        int H, int W) {
+  const int HxW = H * W;
+  const int total = 3 * HxW;
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= total) return;
+  const int c = idx / HxW;
+  const int p = idx % HxW;
+  out[idx] = (static_cast<float>(rgb8[p * 3 + c]) / 255.0f) * 2.0f - 1.0f;
+}
+
 }  // namespace
 
 GenerationResult PipelineBase::execute(formats::ModelTensorStore& store,
                                        const formats::ModelTensorStore* lora_store,
                                        const GenerationRequest& req,
                                        ProgressCallback progress_cb) {
+  if (req.hires_fix) {
+    GenerationRequest p1_req = req;
+    p1_req.hires_fix = false;
+    GenerationResult p1 = execute(store, lora_store, p1_req, progress_cb);
+    if (!p1.success || p1.aborted) return p1;
+
+    GenerationRequest p2_req = req;
+    p2_req.hires_fix = false;
+    p2_req.init_image_path.clear();
+    p2_req.mask_image_path.clear();
+    p2_req.mask_luma8.clear();
+    p2_req.width =
+        std::max(64, (static_cast<int>(std::round(p1.width * req.hires_scale)) / 16) * 16);
+    p2_req.height =
+        std::max(64, (static_cast<int>(std::round(p1.height * req.hires_scale)) / 16) * 16);
+    p2_req.init_w = p2_req.width;
+    p2_req.init_h = p2_req.height;
+    p2_req.init_image_rgb8 =
+        server::ResizeRgb8Bilinear(p1.rgb8.data(), p1.width, p1.height, p2_req.width, p2_req.height);
+    p2_req.steps = std::max(2, req.hires_steps);
+    p2_req.denoise_strength = std::clamp(req.hires_denoise, 0.05f, 1.0f);
+    GenerationResult p2 = execute(store, lora_store, p2_req, progress_cb);
+    p2.stage1_encode_ms += p1.stage1_encode_ms;
+    p2.stage2_denoise_ms += p1.stage2_denoise_ms;
+    p2.stage3_vae_ms += p1.stage3_vae_ms;
+    p2.total_ms += p1.total_ms;
+    return p2;
+  }
+
   GenerationResult res;
   res.width = (req.width / 16) * 16;
   res.height = (req.height / 16) * 16;
@@ -231,6 +338,47 @@ GenerationResult PipelineBase::execute(formats::ModelTensorStore& store,
   eff_req.height = res.height;
   eff_req.seed = seed;
 
+  // Load init image / mask from disk if paths were specified
+  if (eff_req.init_image_rgb8.empty() && !eff_req.init_image_path.empty()) {
+    std::vector<uint8_t> alpha;
+    int iw = 0, ih = 0;
+    if (!server::PngEncoder::decode_png_from_file(eff_req.init_image_path, eff_req.init_image_rgb8,
+                                                  alpha, iw, ih)) {
+      res.error_message = "Failed to decode PNG init image: " + eff_req.init_image_path;
+      return res;
+    }
+    eff_req.init_w = iw;
+    eff_req.init_h = ih;
+    if (eff_req.mask_luma8.empty() && eff_req.mask_image_path.empty() && !alpha.empty()) {
+      eff_req.mask_luma8 = std::move(alpha);
+      eff_req.mask_w = iw;
+      eff_req.mask_h = ih;
+    }
+  }
+  if (eff_req.mask_luma8.empty() && !eff_req.mask_image_path.empty()) {
+    std::vector<uint8_t> mrgb, malpha;
+    int mw = 0, mh = 0;
+    if (!server::PngEncoder::decode_png_from_file(eff_req.mask_image_path, mrgb, malpha, mw, mh)) {
+      res.error_message = "Failed to decode PNG mask image: " + eff_req.mask_image_path;
+      return res;
+    }
+    eff_req.mask_w = mw;
+    eff_req.mask_h = mh;
+    eff_req.mask_luma8.resize(static_cast<size_t>(mw * mh));
+    for (int i = 0; i < mw * mh; ++i) {
+      eff_req.mask_luma8[i] = static_cast<uint8_t>(
+          (static_cast<int>(mrgb[i * 3 + 0]) + mrgb[i * 3 + 1] + mrgb[i * 3 + 2]) / 3);
+    }
+  }
+  if (!eff_req.init_image_rgb8.empty() &&
+      (eff_req.init_w != res.width || eff_req.init_h != res.height)) {
+    eff_req.init_image_rgb8 =
+        server::ResizeRgb8Bilinear(eff_req.init_image_rgb8.data(), eff_req.init_w, eff_req.init_h,
+                                   res.width, res.height);
+    eff_req.init_w = res.width;
+    eff_req.init_h = res.height;
+  }
+
   auto& lm = core::LifecycleManager::instance();
   lm.clear_abort();
   lm.set_busy(true);
@@ -243,7 +391,7 @@ GenerationResult PipelineBase::execute(formats::ModelTensorStore& store,
     vram_.reset_stage();
 
     // ========================================================================
-    // STAGE 1: TEXT ENCODING (with Host RAM Prompt Embedding Cache)
+    // STAGE 1: TEXT ENCODING (+ Optional KL-VAE Encode for img2img/Inpaint)
     // ========================================================================
     const auto t_s1_start = std::chrono::steady_clock::now();
     std::ostringstream key_ss;
@@ -258,6 +406,24 @@ GenerationResult PipelineBase::execute(formats::ModelTensorStore& store,
     } else {
       cond = run_stage1_encode(store, eff_req);
       prompt_cache_.insert(cache_key, cond);
+    }
+
+    if (!eff_req.init_image_rgb8.empty()) {
+      vram_.reset_stage();
+      pinned_.reset();
+      int enc_c = 4, enc_h = res.height / 8, enc_w = res.width / 8;
+      const float sc = ScaleFactorForArch(arch());
+      const float sh = ShiftFactorForArch(arch());
+      if (!eff_req.vae_path.empty()) {
+        formats::ModelTensorStore ext_vae;
+        ext_vae.add_file(eff_req.vae_path);
+        execute_kl_vae_encoder_gpu(ext_vae, eff_req.init_image_rgb8.data(), res.width, res.height,
+                                   sc, sh, cond.init_latents_fp32, enc_c, enc_h, enc_w);
+        ext_vae.close_all();
+      } else {
+        execute_kl_vae_encoder_gpu(store, eff_req.init_image_rgb8.data(), res.width, res.height,
+                                   sc, sh, cond.init_latents_fp32, enc_c, enc_h, enc_w);
+      }
     }
     ctx_.sync_all();
     size_t peak_after_s1 = vram_.peak_used_bytes();
@@ -1036,73 +1202,31 @@ VaeResBlockGpu UploadVaeResBlock(formats::ModelTensorStore& store, core::VramAre
   return rb;
 }
 
-// Dynamic power-of-two (1/32 -> *32) exponent scaling around Tensor Core WMMA Conv2d prevents
-// IEEE FP16 overflow (> 65504) on unfixed SDXL 1.0 Base VAEs with zero mantissa rounding error.
-__global__ void ScaleCopyF32Kernel(const float* __restrict__ src, float* __restrict__ dst,
-                                   float scale, int64_t n) {
-  int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx < n) dst[idx] = src[idx] * scale;
-}
-
-__global__ void ScaleAddConvBiasNchwF32Kernel(float* __restrict__ x, float scale,
-                                              const void* __restrict__ bias,
-                                              formats::WeightDType dt, int C, int HxW) {
-  int64_t total = static_cast<int64_t>(C) * HxW;
-  int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= total) return;
-  float v = x[idx] * scale;
-  if (bias != nullptr) {
-    const int c = static_cast<int>(idx / HxW);
-    float bv = 0.0f;
-    if (dt == formats::WeightDType::F16) {
-      bv = __half2float(static_cast<const __half*>(bias)[c]);
-    } else if (dt == formats::WeightDType::BF16) {
-      uint32_t bits = static_cast<uint32_t>(static_cast<const uint16_t*>(bias)[c]) << 16;
-      memcpy(&bv, &bits, 4);
-    } else {
-      bv = static_cast<const float*>(bias)[c];
-    }
-    v += bv;
-  }
-  x[idx] = v;
-}
-
+// Single-pass fused power-of-two (1/32 -> *32) exponent scaling inside WMMA Conv2d prevents
+// IEEE FP16 overflow (> 65504) on unfixed SDXL 1.0 Base VAEs with zero extra global passes.
 void RunVaeConvF32(const float* d_in, const void* d_w, formats::WeightDType w_dt, const void* d_b,
-                   formats::WeightDType b_dt, float* d_out, float* d_scale_buf, int C_in, int H,
-                   int W, int C_out, int kH, int kW, int stride, int pad, cudaStream_t stream) {
-  if (C_out <= 8) {
-    cuda::launch_conv2d_nchw_f32(d_in, d_w, w_dt, d_b, b_dt, d_out, 1, C_in, H, W, C_out, kH, kW,
-                                 stride, pad, stream);
-    return;
-  }
-  const int64_t in_n = static_cast<int64_t>(C_in) * H * W;
-  const int H_out = (H + 2 * pad - kH) / stride + 1;
-  const int W_out = (W + 2 * pad - kW) / stride + 1;
-  const int64_t out_n = static_cast<int64_t>(C_out) * H_out * W_out;
-
-  ScaleCopyF32Kernel<<<static_cast<int>((in_n + 255) / 256), 256, 0, stream>>>(
-      d_in, d_scale_buf, 0.03125f, in_n);
-  cuda::launch_conv2d_nchw_f32(d_scale_buf, d_w, w_dt, nullptr, formats::WeightDType::F32, d_out,
-                               1, C_in, H, W, C_out, kH, kW, stride, pad, stream);
-  ScaleAddConvBiasNchwF32Kernel<<<static_cast<int>((out_n + 255) / 256), 256, 0, stream>>>(
-      d_out, 32.0f, d_b, b_dt, C_out, H_out * W_out);
+                   formats::WeightDType b_dt, float* d_out, int C_in, int H, int W, int C_out,
+                   int kH, int kW, int stride, int pad, cudaStream_t stream) {
+  const float in_scale = (C_out <= 8) ? 1.0f : 0.03125f;
+  cuda::launch_conv2d_nchw_f32(d_in, d_w, w_dt, d_b, b_dt, d_out, 1, C_in, H, W, C_out, kH, kW,
+                               stride, pad, stream, /*weight_scale=*/1.0f, in_scale);
 }
 
 void RunVaeResBlockF32(const VaeResBlockGpu& rb, const float* d_x, float* d_out, float* d_h1,
-                       float* d_h2, float* d_scale_buf, int H, int W, cudaStream_t stream) {
+                       float* d_h2, int H, int W, cudaStream_t stream) {
   const int HxW = H * W;
   cuda::launch_fused_groupnorm_silu_f32(d_x, rb.n1_w, rb.n1_b, d_h1, 1, rb.c_in, HxW, 32, 1e-6f,
                                         true, stream);
-  RunVaeConvF32(d_h1, rb.c1_w, rb.c1_dt, rb.c1_b, rb.c1_b_dt, d_h2, d_scale_buf, rb.c_in, H, W,
-                rb.c_out, 3, 3, 1, 1, stream);
+  RunVaeConvF32(d_h1, rb.c1_w, rb.c1_dt, rb.c1_b, rb.c1_b_dt, d_h2, rb.c_in, H, W, rb.c_out, 3,
+                3, 1, 1, stream);
   cuda::launch_fused_groupnorm_silu_f32(d_h2, rb.n2_w, rb.n2_b, d_h1, 1, rb.c_out, HxW, 32, 1e-6f,
                                         true, stream);
-  RunVaeConvF32(d_h1, rb.c2_w, rb.c2_dt, rb.c2_b, rb.c2_b_dt, d_h2, d_scale_buf, rb.c_out, H, W,
-                rb.c_out, 3, 3, 1, 1, stream);
+  RunVaeConvF32(d_h1, rb.c2_w, rb.c2_dt, rb.c2_b, rb.c2_b_dt, d_h2, rb.c_out, H, W, rb.c_out, 3,
+                3, 1, 1, stream);
 
   if (rb.skip_w != nullptr) {
-    RunVaeConvF32(d_x, rb.skip_w, rb.skip_dt, rb.skip_b, rb.skip_b_dt, d_h1, d_scale_buf, rb.c_in,
-                  H, W, rb.c_out, 1, 1, 1, 0, stream);
+    RunVaeConvF32(d_x, rb.skip_w, rb.skip_dt, rb.skip_b, rb.skip_b_dt, d_h1, rb.c_in, H, W,
+                  rb.c_out, 1, 1, 1, 0, stream);
     cuda::launch_residual_add_f32(d_h1, d_h2, d_out, static_cast<int64_t>(rb.c_out) * HxW, stream);
   } else {
     cuda::launch_residual_add_f32(d_x, d_h2, d_out, static_cast<int64_t>(rb.c_out) * HxW, stream);
@@ -1291,14 +1415,13 @@ void PipelineBase::execute_kl_vae_decoder_gpu(formats::ModelTensorStore& store,
     }
 
     RunVaeConvF32(cur, cin_w, cin_w_ti->dtype, cin_b,
-                  cin_b_ti ? cin_b_ti->dtype : formats::WeightDType::F32, nxt, buf_sc, lat_c, lh,
-                  lw, mid_ch, 3, 3, 1, 1, ctx_.stream_compute());
+                  cin_b_ti ? cin_b_ti->dtype : formats::WeightDType::F32, nxt, lat_c, lh, lw,
+                  mid_ch, 3, 3, 1, 1, ctx_.stream_compute());
     std::swap(cur, nxt);
 
     int cur_h = lh;
     int cur_w = lw;
-    RunVaeResBlockF32(mid_rb1, cur, nxt, buf_h1, buf_h2, buf_sc, cur_h, cur_w,
-                      ctx_.stream_compute());
+    RunVaeResBlockF32(mid_rb1, cur, nxt, buf_h1, buf_h2, cur_h, cur_w, ctx_.stream_compute());
     std::swap(cur, nxt);
 
     // Mid self-attention on [1, mid_ch, cur_h, cur_w]
@@ -1345,14 +1468,13 @@ void PipelineBase::execute_kl_vae_decoder_gpu(formats::ModelTensorStore& store,
       std::swap(cur, nxt);
     }
 
-    RunVaeResBlockF32(mid_rb2, cur, nxt, buf_h1, buf_h2, buf_sc, cur_h, cur_w,
-                      ctx_.stream_compute());
+    RunVaeResBlockF32(mid_rb2, cur, nxt, buf_h1, buf_h2, cur_h, cur_w, ctx_.stream_compute());
     std::swap(cur, nxt);
 
     // 4 Upsampling Stages
     for (int s = 0; s < 4; ++s) {
       for (int b = 0; b < 3; ++b) {
-        RunVaeResBlockF32(up_stages[s].rb[b], cur, nxt, buf_h1, buf_h2, buf_sc, cur_h, cur_w,
+        RunVaeResBlockF32(up_stages[s].rb[b], cur, nxt, buf_h1, buf_h2, cur_h, cur_w,
                           ctx_.stream_compute());
         std::swap(cur, nxt);
       }
@@ -1362,7 +1484,7 @@ void PipelineBase::execute_kl_vae_decoder_gpu(formats::ModelTensorStore& store,
         cur_h *= 2;
         cur_w *= 2;
         RunVaeConvF32(buf_h1, up_stages[s].up_w, up_stages[s].up_dt, up_stages[s].up_b,
-                      up_stages[s].up_b_dt, nxt, buf_sc, up_stages[s].out_ch, cur_h, cur_w,
+                      up_stages[s].up_b_dt, nxt, up_stages[s].out_ch, cur_h, cur_w,
                       up_stages[s].out_ch, 3, 3, 1, 1, ctx_.stream_compute());
         std::swap(cur, nxt);
       }
@@ -1402,6 +1524,307 @@ void PipelineBase::execute_kl_vae_decoder_gpu(formats::ModelTensorStore& store,
   }
 
   cuda::FinalizeBlendedCanvasToRgb8(accum_rgb, accum_weight, full_h, full_w, rgb8_out);
+}
+
+// ============================================================================
+// Shared Spatial KL-VAE Encoder (img2img & Inpainting, < 600 MB VRAM)
+// ============================================================================
+
+void PipelineBase::execute_kl_vae_encoder_gpu(formats::ModelTensorStore& store, const uint8_t* rgb8,
+                                              int img_w, int img_h, float scale_factor,
+                                              float shift_factor,
+                                              std::vector<float>& host_latents_out, int& lat_c,
+                                              int& lat_h, int& lat_w) {
+  vram_.reset_stage();
+  pinned_.reset();
+
+  std::string vp = "";
+  if (store.find("first_stage_model.encoder.conv_in.weight") != nullptr) {
+    vp = "first_stage_model.";
+  } else if (store.find("vae.encoder.conv_in.weight") != nullptr) {
+    vp = "vae.";
+  }
+
+  const auto* cin_w_ti = store.find(vp + "encoder.conv_in.weight");
+  const auto* cin_b_ti = store.find(vp + "encoder.conv_in.bias");
+  if (cin_w_ti == nullptr) {
+    throw std::runtime_error("VAE encoder.conv_in.weight not found in model store");
+  }
+  const auto* cout_w_ti = store.find(vp + "encoder.conv_out.weight");
+  const auto* cout_b_ti = store.find(vp + "encoder.conv_out.bias");
+  const auto* nout_w_ti =
+      store.find_any({vp + "encoder.norm_out.weight", vp + "encoder.conv_norm_out.weight"});
+  const auto* nout_b_ti =
+      store.find_any({vp + "encoder.norm_out.bias", vp + "encoder.conv_norm_out.bias"});
+  const auto* qc_w_ti = store.find(vp + "quant_conv.weight");
+  const auto* qc_b_ti = store.find(vp + "quant_conv.bias");
+
+  void* cin_w = UploadTensorRaw(vram_, pinned_, ctx_, cin_w_ti);
+  void* cin_b = UploadTensorRaw(vram_, pinned_, ctx_, cin_b_ti);
+  const int base_ch = static_cast<int>(cin_w_ti->shape[0]);
+
+  struct VaeDownStage {
+    VaeResBlockGpu rb[2];
+    bool has_downsample = false;
+    void* ds_w = nullptr;
+    formats::WeightDType ds_dt = formats::WeightDType::F16;
+    void* ds_b = nullptr;
+    formats::WeightDType ds_b_dt = formats::WeightDType::F32;
+    int ch = 128;
+  };
+  VaeDownStage down_stages[4];
+  for (int s = 0; s < 4; ++s) {
+    const std::string cv_s = vp + "encoder.down." + std::to_string(s);
+    const std::string df_s = vp + "encoder.down_blocks." + std::to_string(s);
+    for (int b = 0; b < 2; ++b) {
+      down_stages[s].rb[b] = UploadVaeResBlock(
+          store, vram_, pinned_, ctx_, cv_s + ".block." + std::to_string(b),
+          df_s + ".resnets." + std::to_string(b));
+    }
+    down_stages[s].ch = down_stages[s].rb[1].c_out;
+    const auto* dw = store.find_any({cv_s + ".downsample.conv.weight", df_s + ".downsamplers.0.conv.weight"});
+    const auto* db = store.find_any({cv_s + ".downsample.conv.bias", df_s + ".downsamplers.0.conv.bias"});
+    if (dw != nullptr) {
+      down_stages[s].has_downsample = true;
+      down_stages[s].ds_w = UploadTensorRaw(vram_, pinned_, ctx_, dw);
+      down_stages[s].ds_dt = dw->dtype;
+      if (db) {
+        down_stages[s].ds_b = UploadTensorRaw(vram_, pinned_, ctx_, db);
+        down_stages[s].ds_b_dt = db->dtype;
+      }
+    }
+  }
+
+  const int mid_ch = down_stages[3].ch;
+  VaeResBlockGpu mid_rb1 = UploadVaeResBlock(
+      store, vram_, pinned_, ctx_, vp + "encoder.mid.block_1", vp + "encoder.mid_block.resnets.0");
+  VaeResBlockGpu mid_rb2 = UploadVaeResBlock(
+      store, vram_, pinned_, ctx_, vp + "encoder.mid.block_2", vp + "encoder.mid_block.resnets.1");
+
+  const auto* ma_nw = store.find_any({vp + "encoder.mid.attn_1.norm.weight",
+                                      vp + "encoder.mid_block.attentions.0.group_norm.weight"});
+  const auto* ma_nb = store.find_any({vp + "encoder.mid.attn_1.norm.bias",
+                                      vp + "encoder.mid_block.attentions.0.group_norm.bias"});
+  const auto* ma_qw = store.find_any(
+      {vp + "encoder.mid.attn_1.q.weight", vp + "encoder.mid_block.attentions.0.to_q.weight"});
+  const auto* ma_qb = store.find_any(
+      {vp + "encoder.mid.attn_1.q.bias", vp + "encoder.mid_block.attentions.0.to_q.bias"});
+  const auto* ma_kw = store.find_any(
+      {vp + "encoder.mid.attn_1.k.weight", vp + "encoder.mid_block.attentions.0.to_k.weight"});
+  const auto* ma_kb = store.find_any(
+      {vp + "encoder.mid.attn_1.k.bias", vp + "encoder.mid_block.attentions.0.to_k.bias"});
+  const auto* ma_vw = store.find_any(
+      {vp + "encoder.mid.attn_1.v.weight", vp + "encoder.mid_block.attentions.0.to_v.weight"});
+  const auto* ma_vb = store.find_any(
+      {vp + "encoder.mid.attn_1.v.bias", vp + "encoder.mid_block.attentions.0.to_v.bias"});
+  const auto* ma_ow = store.find_any({vp + "encoder.mid.attn_1.proj_out.weight",
+                                      vp + "encoder.mid_block.attentions.0.to_out.0.weight"});
+  const auto* ma_ob = store.find_any({vp + "encoder.mid.attn_1.proj_out.bias",
+                                      vp + "encoder.mid_block.attentions.0.to_out.0.bias"});
+
+  float* d_ma_nw = UploadVecAsFp32(vram_, pinned_, ctx_, ma_nw);
+  float* d_ma_nb = UploadVecAsFp32(vram_, pinned_, ctx_, ma_nb);
+  void* d_ma_qw = UploadTensorRaw(vram_, pinned_, ctx_, ma_qw);
+  void* d_ma_qb = UploadTensorRaw(vram_, pinned_, ctx_, ma_qb);
+  void* d_ma_kw = UploadTensorRaw(vram_, pinned_, ctx_, ma_kw);
+  void* d_ma_kb = UploadTensorRaw(vram_, pinned_, ctx_, ma_kb);
+  void* d_ma_vw = UploadTensorRaw(vram_, pinned_, ctx_, ma_vw);
+  void* d_ma_vb = UploadTensorRaw(vram_, pinned_, ctx_, ma_vb);
+  void* d_ma_ow = UploadTensorRaw(vram_, pinned_, ctx_, ma_ow);
+  void* d_ma_ob = UploadTensorRaw(vram_, pinned_, ctx_, ma_ob);
+
+  float* d_nout_w = UploadVecAsFp32(vram_, pinned_, ctx_, nout_w_ti);
+  float* d_nout_b = UploadVecAsFp32(vram_, pinned_, ctx_, nout_b_ti);
+  void* d_cout_w = UploadTensorRaw(vram_, pinned_, ctx_, cout_w_ti);
+  void* d_cout_b = UploadTensorRaw(vram_, pinned_, ctx_, cout_b_ti);
+  void* d_qc_w = UploadTensorRaw(vram_, pinned_, ctx_, qc_w_ti);
+  void* d_qc_b = UploadTensorRaw(vram_, pinned_, ctx_, qc_b_ti);
+
+  const int z_twice_ch = static_cast<int>(cout_w_ti->shape[0]);
+  lat_c = z_twice_ch / 2;
+  lat_h = img_h / 8;
+  lat_w = img_w / 8;
+
+  // For clean low-VRAM operation, tile images > 512px into 512x512 overlapping regions (+32px overlap)
+  const int core_px = 512;
+  const int halo_px = 32;
+  const bool use_tiling = (img_h > 512 || img_w > 512);
+  std::vector<float> accum_lat(static_cast<size_t>(lat_c) * lat_h * lat_w, 0.0f);
+  std::vector<float> accum_w(static_cast<size_t>(lat_h) * lat_w, 0.0f);
+
+  const size_t weights_mark = vram_.mark();
+  auto encode_tile = [&](int py0, int px0, int th, int tw) {
+    vram_.rollback(weights_mark);
+    std::vector<uint8_t> tile_rgb(static_cast<size_t>(th * tw * 3));
+    for (int y = 0; y < th; ++y) {
+      std::memcpy(&tile_rgb[static_cast<size_t>(y) * tw * 3],
+                  &rgb8[(static_cast<size_t>(py0 + y) * img_w + px0) * 3],
+                  static_cast<size_t>(tw) * 3);
+    }
+
+    const size_t buf_elems = static_cast<size_t>(std::max(base_ch * 2, 256)) * th * tw;
+    uint8_t* d_rgb = vram_.alloc_typed<uint8_t>(tile_rgb.size(), 256);
+    float* buf_a = vram_.alloc_typed<float>(buf_elems, 256);
+    float* buf_b = vram_.alloc_typed<float>(buf_elems, 256);
+    float* buf_h1 = vram_.alloc_typed<float>(buf_elems, 256);
+    float* buf_h2 = vram_.alloc_typed<float>(buf_elems, 256);
+    float* buf_sc = vram_.alloc_typed<float>(buf_elems, 256);
+
+    BD_CUDA_CHECK(cudaMemcpyAsync(d_rgb, tile_rgb.data(), tile_rgb.size(), cudaMemcpyHostToDevice,
+                                  ctx_.stream_compute()));
+    Rgb8ToNchwNormF32Kernel<<<(3 * th * tw + 255) / 256, 256, 0, ctx_.stream_compute()>>>(
+        d_rgb, buf_a, th, tw);
+
+    float* cur = buf_a;
+    float* nxt = buf_b;
+    RunVaeConvF32(cur, cin_w, cin_w_ti->dtype, cin_b,
+                  cin_b_ti ? cin_b_ti->dtype : formats::WeightDType::F32, nxt, 3, th, tw, base_ch,
+                  3, 3, 1, 1, ctx_.stream_compute());
+    std::swap(cur, nxt);
+
+    int cur_h = th, cur_w = tw;
+    for (int s = 0; s < 4; ++s) {
+      for (int b = 0; b < 2; ++b) {
+        RunVaeResBlockF32(down_stages[s].rb[b], cur, nxt, buf_h1, buf_h2, cur_h, cur_w,
+                          ctx_.stream_compute());
+        std::swap(cur, nxt);
+      }
+      if (down_stages[s].has_downsample) {
+        const int64_t pad_elems =
+            static_cast<int64_t>(down_stages[s].ch) * (cur_h + 1) * (cur_w + 1);
+        PadBottomRight1NchwF32Kernel<<<static_cast<int>((pad_elems + 255) / 256), 256, 0,
+                                       ctx_.stream_compute()>>>(
+            cur, buf_h1, down_stages[s].ch, cur_h, cur_w);
+        RunVaeConvF32(buf_h1, down_stages[s].ds_w, down_stages[s].ds_dt, down_stages[s].ds_b,
+                      down_stages[s].ds_b_dt, nxt, down_stages[s].ch, cur_h + 1, cur_w + 1,
+                      down_stages[s].ch, 3, 3, 2, 0, ctx_.stream_compute());
+        cur_h /= 2;
+        cur_w /= 2;
+        std::swap(cur, nxt);
+      }
+    }
+
+    RunVaeResBlockF32(mid_rb1, cur, nxt, buf_h1, buf_h2, cur_h, cur_w, ctx_.stream_compute());
+    std::swap(cur, nxt);
+
+    if (d_ma_qw != nullptr) {
+      const int S = cur_h * cur_w;
+      cuda::launch_fused_groupnorm_silu_f32(cur, d_ma_nw, d_ma_nb, buf_h1, 1, mid_ch, S, 32, 1e-6f,
+                                            false, ctx_.stream_compute());
+      __half* h_nchw = reinterpret_cast<__half*>(buf_sc);
+      __half* h_blc = h_nchw + S * mid_ch;
+      __half* h_q = reinterpret_cast<__half*>(buf_h2);
+      __half* h_k = h_q + S * mid_ch;
+      __half* h_v = h_k + S * mid_ch;
+      __half* h_attn = reinterpret_cast<__half*>(nxt);
+      __half* h_proj = h_attn + S * mid_ch;
+      cuda::launch_fp32_to_fp16(buf_h1, h_nchw, S * mid_ch, ctx_.stream_compute());
+      cuda::launch_nchw_to_blc_f16(h_nchw, h_blc, 1, mid_ch, S, ctx_.stream_compute());
+      cuda::launch_fused_quant_gemm_f16(
+          h_blc, d_ma_qw, ma_qw->dtype, d_ma_qb,
+          ma_qb ? ma_qb->dtype : formats::WeightDType::F32, h_q, S, mid_ch, mid_ch,
+          ctx_.stream_compute());
+      cuda::launch_fused_quant_gemm_f16(
+          h_blc, d_ma_kw, ma_kw->dtype, d_ma_kb,
+          ma_kb ? ma_kb->dtype : formats::WeightDType::F32, h_k, S, mid_ch, mid_ch,
+          ctx_.stream_compute());
+      cuda::launch_fused_quant_gemm_f16(
+          h_blc, d_ma_vw, ma_vw->dtype, d_ma_vb,
+          ma_vb ? ma_vb->dtype : formats::WeightDType::F32, h_v, S, mid_ch, mid_ch,
+          ctx_.stream_compute());
+      VaeMidSelfAttentionF16Kernel<<<S, 32, 0, ctx_.stream_compute()>>>(
+          h_q, h_k, h_v, h_attn, S, mid_ch, 1.0f / std::sqrt(static_cast<float>(mid_ch)));
+      cuda::launch_fused_quant_gemm_f16(
+          h_attn, d_ma_ow, ma_ow->dtype, d_ma_ob,
+          ma_ob ? ma_ob->dtype : formats::WeightDType::F32, h_proj, S, mid_ch, mid_ch,
+          ctx_.stream_compute());
+      cuda::launch_blc_to_nchw_f16(h_proj, h_nchw, 1, mid_ch, S, ctx_.stream_compute());
+      cuda::launch_fp16_to_fp32(h_nchw, buf_h1, S * mid_ch, ctx_.stream_compute());
+      cuda::launch_residual_add_f32(cur, buf_h1, nxt, static_cast<int64_t>(S) * mid_ch,
+                                    ctx_.stream_compute());
+      std::swap(cur, nxt);
+    }
+
+    RunVaeResBlockF32(mid_rb2, cur, nxt, buf_h1, buf_h2, cur_h, cur_w, ctx_.stream_compute());
+    std::swap(cur, nxt);
+
+    cuda::launch_fused_groupnorm_silu_f32(cur, d_nout_w, d_nout_b, buf_h1, 1, mid_ch, cur_h * cur_w,
+                                          32, 1e-6f, true, ctx_.stream_compute());
+    cuda::launch_conv2d_nchw_f32(
+        buf_h1, d_cout_w, cout_w_ti->dtype, d_cout_b,
+        cout_b_ti ? cout_b_ti->dtype : formats::WeightDType::F32, nxt, 1, mid_ch, cur_h, cur_w,
+        z_twice_ch, 3, 3, 1, 1, ctx_.stream_compute());
+    std::swap(cur, nxt);
+
+    if (d_qc_w != nullptr) {
+      cuda::launch_conv2d_nchw_f32(
+          cur, d_qc_w, qc_w_ti->dtype, d_qc_b,
+          qc_b_ti ? qc_b_ti->dtype : formats::WeightDType::F32, nxt, 1, z_twice_ch, cur_h, cur_w,
+          z_twice_ch, 1, 1, 1, 0, ctx_.stream_compute());
+      std::swap(cur, nxt);
+    }
+
+    // Copy only first `lat_c` channels (mean mu)
+    std::vector<float> tile_mu(static_cast<size_t>(lat_c) * cur_h * cur_w);
+    BD_CUDA_CHECK(cudaMemcpyAsync(tile_mu.data(), cur, tile_mu.size() * sizeof(float),
+                                  cudaMemcpyDeviceToHost, ctx_.stream_compute()));
+    BD_CUDA_CHECK(cudaStreamSynchronize(ctx_.stream_compute()));
+
+    const int dy0 = py0 / 8, dx0 = px0 / 8;
+    const int ol_lat = use_tiling ? ((halo_px * 2) / 8) : 0;
+    const bool f_top = (dy0 > 0) && (ol_lat > 0);
+    const bool f_left = (dx0 > 0) && (ol_lat > 0);
+    const bool f_bot = (dy0 + cur_h < lat_h) && (ol_lat > 0);
+    const bool f_right = (dx0 + cur_w < lat_w) && (ol_lat > 0);
+    const int tplane = cur_h * cur_w;
+    const int gplane = lat_h * lat_w;
+
+    for (int ty = 0; ty < cur_h; ++ty) {
+      int gy = dy0 + ty;
+      if (gy >= lat_h) continue;
+      float wy = 1.0f;
+      if (f_top && ty < ol_lat) wy = std::min(wy, static_cast<float>(ty + 1) / (ol_lat + 1));
+      if (f_bot && (cur_h - 1 - ty) < ol_lat)
+        wy = std::min(wy, static_cast<float>(cur_h - ty) / (ol_lat + 1));
+      for (int tx = 0; tx < cur_w; ++tx) {
+        int gx = dx0 + tx;
+        if (gx >= lat_w) continue;
+        float wx = 1.0f;
+        if (f_left && tx < ol_lat) wx = std::min(wx, static_cast<float>(tx + 1) / (ol_lat + 1));
+        if (f_right && (cur_w - 1 - tx) < ol_lat)
+          wx = std::min(wx, static_cast<float>(cur_w - tx) / (ol_lat + 1));
+        float w = wy * wx;
+        for (int c = 0; c < lat_c; ++c) {
+          accum_lat[c * gplane + gy * lat_w + gx] += tile_mu[c * tplane + ty * cur_w + tx] * w;
+        }
+        accum_w[gy * lat_w + gx] += w;
+      }
+    }
+  };
+
+  if (!use_tiling) {
+    encode_tile(0, 0, img_h, img_w);
+  } else {
+    for (int cy = 0; cy < img_h; cy += core_px) {
+      for (int cx = 0; cx < img_w; cx += core_px) {
+        int y0 = std::max(0, cy - halo_px);
+        int x0 = std::max(0, cx - halo_px);
+        int y1 = std::min(img_h, cy + core_px + halo_px);
+        int x1 = std::min(img_w, cx + core_px + halo_px);
+        encode_tile(y0, x0, ((y1 - y0) / 16) * 16, ((x1 - x0) / 16) * 16);
+      }
+    }
+  }
+
+  host_latents_out.resize(static_cast<size_t>(lat_c) * lat_h * lat_w);
+  const int gplane = lat_h * lat_w;
+  for (int p = 0; p < gplane; ++p) {
+    float inv_w = (accum_w[p] > 1e-8f) ? (1.0f / accum_w[p]) : 0.0f;
+    for (int c = 0; c < lat_c; ++c) {
+      float mu = accum_lat[c * gplane + p] * inv_w;
+      host_latents_out[c * gplane + p] = (mu - shift_factor) * scale_factor;
+    }
+  }
 }
 
 // ============================================================================

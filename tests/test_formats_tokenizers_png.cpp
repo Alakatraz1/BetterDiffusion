@@ -137,6 +137,24 @@ int main() {
         betterdiff::server::ComputeWebSocketAcceptKey("dGhlIHNhbXBsZSBub25jZQ==");
     BD_ASSERT(ws_accept == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=",
               "RFC-6455 WebSocket SHA-1 Accept key mismatch");
+
+    // Round-trip decode PNG + Base64 + Embedded CLIP tokenizer (Inflate dynamic Huffman)
+    auto b64 = betterdiff::server::PngEncoder::base64_encode(png.data(), png.size());
+    auto raw_from_b64 = betterdiff::server::PngEncoder::base64_decode(b64);
+    BD_ASSERT(raw_from_b64 == png, "Base64 encode/decode round-trip failed");
+    std::vector<uint8_t> dec_rgb, dec_alpha;
+    int dw = 0, dh = 0;
+    BD_ASSERT(betterdiff::server::PngEncoder::decode_png_from_memory(
+                  raw_from_b64.data(), raw_from_b64.size(), dec_rgb, dec_alpha, dw, dh),
+              "PNG decode failed");
+    BD_ASSERT(dw == 64 && dh == 64 && dec_rgb == rgb, "PNG pixel round-trip mismatch");
+
+    betterdiff::tokenizers::BpeTokenizer emb_clip(betterdiff::tokenizers::BpeFlavor::CLIP);
+    BD_ASSERT(emb_clip.load_embedded_clip(), "Embedded CLIP load_embedded_clip failed");
+    auto emb_enc = emb_clip.encode("a cat", 77, 49407);
+    BD_ASSERT(emb_enc.ids[0] == 49406 && emb_enc.ids[1] == 320 && emb_enc.ids[2] == 2368 &&
+                  emb_enc.ids[3] == 49407,
+              "Embedded CLIP exact BPE token IDs mismatch for 'a cat'");
   }
 
   // 5. Test Lock-Free ThreadPool parallel_for correctness

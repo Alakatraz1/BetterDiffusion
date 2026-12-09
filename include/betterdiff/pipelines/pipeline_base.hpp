@@ -18,10 +18,26 @@
 
 namespace betterdiff::pipelines {
 
-enum class SamplerType { FLOWMATCH_EULER = 0, EULER = 1, DPMPP_2M_KARRAS = 2, LCM = 3 };
+enum class SamplerType {
+  FLOWMATCH_EULER = 0,
+  EULER = 1,
+  DPMPP_2M_KARRAS = 2,
+  LCM = 3,
+  DPMPP_2M_SDE = 4,
+  UNIPC = 5,
+  EULER_A = 6
+};
 
 SamplerType ParseSamplerName(const std::string& name);
 std::string SamplerToString(SamplerType s);
+
+cuda::QuantMode ParseQuantMode(const std::string& name);
+std::string QuantModeToString(cuda::QuantMode q);
+
+struct LoraSpec {
+  std::string path;
+  float strength = 1.0f;
+};
 
 struct GenerationRequest {
   std::string model_path;
@@ -32,6 +48,7 @@ struct GenerationRequest {
   std::string qwen_vl_path;
   std::string lora_path;
   float lora_strength = 1.0f;
+  std::vector<LoraSpec> extra_loras;
 
   std::string prompt = "a cinematic landscape at golden hour, ultra detailed, 8k";
   std::string negative_prompt = "";
@@ -42,10 +59,27 @@ struct GenerationRequest {
   int64_t seed = 42;
   int clip_skip = 1;
   SamplerType sampler = SamplerType::EULER;
+  cuda::QuantMode quant_mode = cuda::QuantMode::AUTO;
+  bool cfg_zero_last_steps = false;
   bool enable_teacache = false;
   float teacache_thresh = 0.16f;
   bool live_preview = false;
   bool force_ping_pong = false;  // Used by tests to force double-buffered streaming on small models
+
+  // img2img / Inpainting / 1-Click Hires.Fix parameters
+  std::string init_image_path;
+  std::string mask_image_path;
+  std::vector<uint8_t> init_image_rgb8;
+  int init_w = 0;
+  int init_h = 0;
+  std::vector<uint8_t> mask_luma8;
+  int mask_w = 0;
+  int mask_h = 0;
+  float denoise_strength = 0.75f;
+  bool hires_fix = false;
+  float hires_scale = 1.5f;
+  int hires_steps = 12;
+  float hires_denoise = 0.5f;
 };
 
 struct StepProgress {
@@ -81,12 +115,13 @@ struct GenerationResult {
   uint64_t pcie_streamed_bytes = 0;
 };
 
-// Host-side cached prompt conditioning produced by Stage 1 (< 16 MB).
+// Host-side cached prompt conditioning (and optional VAE-encoded init latents) produced by Stage 1.
 struct CachedConditioning {
   std::vector<uint16_t> cond_context_fp16;    // [seq_len, context_dim]
   std::vector<uint16_t> uncond_context_fp16;  // [seq_len, context_dim]
   std::vector<float> cond_pooled_fp32;        // [pooled_dim] (SDXL / FLUX / SD3.5)
   std::vector<float> uncond_pooled_fp32;      // [pooled_dim]
+  std::vector<float> init_latents_fp32;       // Optional [lat_c * lat_h * lat_w] for img2img/inpaint
   int seq_len = 77;
   int context_dim = 768;
   int pooled_dim = 0;
@@ -165,6 +200,11 @@ class PipelineBase {
                                   const std::vector<float>& host_latents, int lat_c, int lat_h,
                                   int lat_w, float scale_factor, float shift_factor,
                                   bool has_post_quant_conv, std::vector<uint8_t>& rgb8_out);
+
+  void execute_kl_vae_encoder_gpu(formats::ModelTensorStore& store, const uint8_t* rgb8,
+                                  int img_w, int img_h, float scale_factor, float shift_factor,
+                                  std::vector<float>& host_latents_out, int& lat_c, int& lat_h,
+                                  int& lat_w);
 
   // Deterministic Gaussian noise & noise schedule builders:
   static void fill_deterministic_randn(std::vector<float>& buf, int64_t seed);

@@ -37,7 +37,23 @@ class PngEncoder {
   static uint32_t crc32(const uint8_t* data, size_t len) noexcept;
   static uint32_t adler32(const uint8_t* data, size_t len) noexcept;
   static std::vector<uint8_t> zlib_compress(const uint8_t* data, size_t len);
+  static std::vector<uint8_t> zlib_decompress(const uint8_t* data, size_t len);
   static std::string base64_encode(const uint8_t* data, size_t len);
+  static std::vector<uint8_t> base64_decode(const std::string& b64);
+
+  // Scratch PNG decoder supporting 8-bit Gray, RGB, Palette, Gray+Alpha, and RGBA images.
+  static bool decode_png_from_memory(const uint8_t* data, size_t len,
+                                     std::vector<uint8_t>& rgb8_out,
+                                     std::vector<uint8_t>& alpha_out, int& width_out,
+                                     int& height_out);
+  static bool decode_png_from_file(const std::string& path, std::vector<uint8_t>& rgb8_out,
+                                   std::vector<uint8_t>& alpha_out, int& width_out,
+                                   int& height_out);
 };
+
+std::vector<uint8_t> ResizeRgb8Bilinear(const uint8_t* src, int src_w, int src_h, int dst_w,
+                                        int dst_h);
+std::vector<uint8_t> ResizeMaskBilinear(const uint8_t* src, int src_w, int src_h, int dst_w,
+                                        int dst_h);
 
 }  // namespace betterdiff::server

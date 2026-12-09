@@ -600,9 +600,76 @@ std::string HttpWsServer::handle_post_generate_json(const std::string& body, boo
   std::string sampler_str = ExtractJsonString(body, "sampler_name", "");
   if (sampler_str.empty()) sampler_str = ExtractJsonString(body, "sampler", "Euler");
   req.sampler = pipelines::ParseSamplerName(sampler_str);
+  std::string quant_str = ExtractJsonString(body, "quant_mode", "auto");
+  req.quant_mode = pipelines::ParseQuantMode(quant_str);
+  req.cfg_zero_last_steps = ExtractJsonBool(body, "cfg_zero", false);
   req.enable_teacache = ExtractJsonBool(body, "teacache", false);
   req.teacache_thresh = static_cast<float>(ExtractJsonNumber(body, "teacache_thresh", 0.16));
   req.live_preview = ExtractJsonBool(body, "live_preview", true);
+
+  req.denoise_strength = static_cast<float>(ExtractJsonNumber(body, "denoise_strength", 0.75));
+  req.hires_fix = ExtractJsonBool(body, "hires_fix", false);
+  req.hires_scale = static_cast<float>(ExtractJsonNumber(body, "hires_scale", 1.5));
+  req.hires_steps = std::clamp(static_cast<int>(ExtractJsonNumber(body, "hires_steps", 12.0)), 2, 80);
+  req.hires_denoise = static_cast<float>(ExtractJsonNumber(body, "hires_denoise", 0.5));
+
+  // Decode optional base64 init image and mask PNGs for Studio img2img & Canvas Inpainting
+  std::string init_b64 = ExtractJsonString(body, "init_image_b64", "");
+  if (!init_b64.empty()) {
+    auto png_bytes = PngEncoder::base64_decode(init_b64);
+    std::vector<uint8_t> init_alpha;
+    if (!PngEncoder::decode_png_from_memory(png_bytes.data(), png_bytes.size(),
+                                            req.init_image_rgb8, init_alpha, req.init_w,
+                                            req.init_h)) {
+      http_status_out = 400;
+      return "{\"error\":\"Invalid PNG payload in init_image_b64\"}";
+    }
+  }
+  std::string mask_b64 = ExtractJsonString(body, "mask_image_b64", "");
+  if (!mask_b64.empty()) {
+    auto png_bytes = PngEncoder::base64_decode(mask_b64);
+    std::vector<uint8_t> mrgb, malpha;
+    if (PngEncoder::decode_png_from_memory(png_bytes.data(), png_bytes.size(), mrgb, malpha,
+                                           req.mask_w, req.mask_h)) {
+      const size_t npix = static_cast<size_t>(req.mask_w) * req.mask_h;
+      req.mask_luma8.resize(npix);
+      for (size_t i = 0; i < npix; ++i) {
+        // Canvas alpha-painted strokes or bright white RGB both map to mask = 255 (inpaint region)
+        uint8_t rgb_luma = static_cast<uint8_t>(
+            (static_cast<int>(mrgb[i * 3 + 0]) + mrgb[i * 3 + 1] + mrgb[i * 3 + 2]) / 3);
+        uint8_t a_val = (!malpha.empty()) ? malpha[i] : rgb_luma;
+        req.mask_luma8[i] = (!malpha.empty()) ? a_val : rgb_luma;
+      }
+    }
+  }
+
+  // Parse optional Multi-LoRA stack array: "loras":[{"path":"...","strength":0.8},...]
+  if (size_t lpos = body.find("\"loras\""); lpos != std::string::npos) {
+    size_t lb = body.find('[', lpos);
+    size_t rb = (lb != std::string::npos) ? body.find(']', lb) : std::string::npos;
+    if (lb != std::string::npos && rb != std::string::npos) {
+      std::string arr = body.substr(lb + 1, rb - lb - 1);
+      size_t cur = 0;
+      while (cur < arr.size()) {
+        size_t o0 = arr.find('{', cur);
+        if (o0 == std::string::npos) break;
+        size_t o1 = arr.find('}', o0);
+        if (o1 == std::string::npos) break;
+        std::string obj = arr.substr(o0, o1 - o0 + 1);
+        std::string lp = ExtractJsonString(obj, "path", "");
+        float ls = static_cast<float>(ExtractJsonNumber(obj, "strength", 1.0));
+        if (!lp.empty()) {
+          if (req.lora_path.empty()) {
+            req.lora_path = lp;
+            req.lora_strength = ls;
+          } else {
+            req.extra_loras.push_back({lp, ls});
+          }
+        }
+        cur = o1 + 1;
+      }
+    }
+  }
 
   try {
     ensure_model_loaded_locked(req.model_path, req.lora_path);
@@ -803,10 +870,11 @@ void HttpWsServer::handle_http_client(int client_fd, const std::string& raw_req)
     return;
   }
 
-  if (method == "POST" && (path == "/api/generate" || path == "/sdapi/v1/txt2img")) {
+  if (method == "POST" &&
+      (path == "/api/generate" || path == "/sdapi/v1/txt2img" || path == "/sdapi/v1/img2img")) {
     int status_code = 200;
-    std::string resp =
-        handle_post_generate_json(body, path == "/sdapi/v1/txt2img", status_code);
+    std::string resp = handle_post_generate_json(
+        body, path == "/sdapi/v1/txt2img" || path == "/sdapi/v1/img2img", status_code);
     SendHttpResponse(client_fd, status_code, "application/json", resp.data(), resp.size());
     ::close(client_fd);
     return;

@@ -100,11 +100,13 @@ void launch_fp16_to_fp32(const __half* d_src, float* d_dst, int64_t numel, cudaS
 void launch_fused_quant_gemm_f16(const __half* d_A, const void* d_B, formats::WeightDType b_dtype,
                                  const void* d_bias, formats::WeightDType bias_dtype, __half* d_C,
                                  int M, int N, int K, cudaStream_t stream,
-                                 GemmActivation act = GemmActivation::NONE, bool accumulate = false);
+                                 GemmActivation act = GemmActivation::NONE, bool accumulate = false,
+                                 float weight_scale = 1.0f);
 
 void launch_fused_quant_gemm_f32(const float* d_A, const void* d_B, formats::WeightDType b_dtype,
                                  const void* d_bias, formats::WeightDType bias_dtype, float* d_C,
                                  int M, int N, int K, cudaStream_t stream,
-                                 GemmActivation act = GemmActivation::NONE, bool accumulate = false);
+                                 GemmActivation act = GemmActivation::NONE, bool accumulate = false,
+                                 float weight_scale = 1.0f);
 
 }  // namespace betterdiff::cuda

@@ -214,7 +214,7 @@ int main() {
   // 2. Test Tiled FlashAttention-2 Forward Kernel Parity (< 1e-2)
   //    Covers D=40 (SD1.5), D=64 (SDXL/SD3.5), D=128 (FLUX/Qwen) + Causal & GQA
   // ==========================================================================
-  for (int D : {40, 64, 128}) {
+  for (int D : {40, 64, 80, 128, 160}) {
     for (bool causal : {false, true}) {
       vram.reset_stage();
       const int B = 2;
@@ -407,6 +407,97 @@ int main() {
       const float err_g16 = MaxAbsErr(ref_c, gpu_cf);
       std::cout << "[Parity] FP16 WMMA GEMM (M=140, N=128, K=256) max_abs_err = " << err_g16 << "\n";
       BD_VERIFY(err_g16 < 1e-2f, "FP16 WMMA GEMM exceeded 1e-2 tolerance");
+
+      // Test Scaled FP8_E4M3 GEMM
+      vram.reset_stage();
+      const float test_scale = 0.015f;
+      std::vector<uint8_t> h_Bfp8(N_g * K);
+      std::vector<float> h_Bfp8_f(N_g * K);
+      for (size_t i = 0; i < h_B.size(); ++i) {
+        h_Bfp8[i] = betterdiff::cuda::FloatToFp8E4M3(h_B[i] / test_scale);
+        h_Bfp8_f[i] = betterdiff::cuda::Fp8E4M3ToFloat(h_Bfp8[i]) * test_scale;
+      }
+      std::vector<float> ref_cfp8(M * N_g, 0.0f);
+      for (int m = 0; m < M; ++m)
+        for (int n = 0; n < N_g; ++n) {
+          double s = 0.0;
+          for (int k = 0; k < K; ++k) s += static_cast<double>(h_A[m * K + k]) * h_Bfp8_f[n * K + k];
+          ref_cfp8[m * N_g + n] = static_cast<float>(s);
+        }
+      d_A16 = vram.alloc_typed<__half>(h_A16.size(), 256);
+      void* d_Bfp8 = vram.alloc(h_Bfp8.size(), 256);
+      d_C16 = vram.alloc_typed<__half>(ref_cfp8.size(), 256);
+      BD_CUDA_CHECK(cudaMemcpyAsync(d_A16, h_A16.data(), h_A16.size() * 2, cudaMemcpyHostToDevice,
+                                    ctx.stream_compute()));
+      BD_CUDA_CHECK(cudaMemcpyAsync(d_Bfp8, h_Bfp8.data(), h_Bfp8.size(), cudaMemcpyHostToDevice,
+                                    ctx.stream_compute()));
+      betterdiff::cuda::launch_fused_quant_gemm_f16(
+          d_A16, d_Bfp8, betterdiff::formats::WeightDType::FP8_E4M3, nullptr,
+          betterdiff::formats::WeightDType::F32, d_C16, M, N_g, K, ctx.stream_compute(),
+          betterdiff::cuda::GemmActivation::NONE, false, test_scale);
+      BD_CUDA_CHECK(cudaMemcpyAsync(gpu_c16.data(), d_C16, gpu_c16.size() * 2,
+                                    cudaMemcpyDeviceToHost, ctx.stream_compute()));
+      ctx.sync_compute();
+      for (size_t i = 0; i < ref_cfp8.size(); ++i)
+        gpu_cf[i] = betterdiff::cuda::Fp16BitsToFloat(gpu_c16[i]);
+      const float err_fp8 = MaxAbsErr(ref_cfp8, gpu_cf);
+      std::cout << "[Parity] Scaled FP8_E4M3 GEMM max_abs_err = " << err_fp8 << "\n";
+      BD_VERIFY(err_fp8 < 1e-2f, "Scaled FP8_E4M3 GEMM exceeded 1e-2 tolerance");
+    }
+
+    // 3c2. Scaled FP8_E4M3 Conv2d 3x3 & Fused input_scale=0.03125f F32 Conv2d
+    {
+      vram.reset_stage();
+      const float conv_scale = 0.02f;
+      std::vector<uint8_t> h_wfp8(C_out * C_in * 9);
+      std::vector<float> ref_fp8_conv(C_out * H * W, 0.0f);
+      for (size_t i = 0; i < h_w.size(); ++i) {
+        h_wfp8[i] = betterdiff::cuda::FloatToFp8E4M3(h_w[i] / conv_scale);
+      }
+      for (int oc = 0; oc < C_out; ++oc) {
+        for (int y = 0; y < H; ++y) {
+          for (int x = 0; x < W; ++x) {
+            double acc = h_b[oc];
+            for (int ic = 0; ic < C_in; ++ic) {
+              for (int ky = 0; ky < 3; ++ky) {
+                for (int kx = 0; kx < 3; ++kx) {
+                  int iy = y + ky - 1, ix = x + kx - 1;
+                  if (iy >= 0 && iy < H && ix >= 0 && ix < W) {
+                    int gk = (ic * 3 + ky) * 3 + kx;
+                    float wv = betterdiff::cuda::Fp8E4M3ToFloat(h_wfp8[oc * (C_in * 9) + gk]) *
+                               conv_scale;
+                    acc += static_cast<double>(h_in[(ic * H + iy) * W + ix]) * wv;
+                  }
+                }
+              }
+            }
+            ref_fp8_conv[(oc * H + y) * W + x] = static_cast<float>(acc);
+          }
+        }
+      }
+      float* d_in_f = vram.alloc_typed<float>(h_in.size(), 256);
+      void* d_wfp8 = vram.alloc(h_wfp8.size(), 256);
+      float* d_b_f = vram.alloc_typed<float>(h_b.size(), 256);
+      float* d_out_f = vram.alloc_typed<float>(ref_fp8_conv.size(), 256);
+      BD_CUDA_CHECK(cudaMemcpyAsync(d_in_f, h_in.data(), h_in.size() * sizeof(float),
+                                    cudaMemcpyHostToDevice, ctx.stream_compute()));
+      BD_CUDA_CHECK(cudaMemcpyAsync(d_wfp8, h_wfp8.data(), h_wfp8.size(),
+                                    cudaMemcpyHostToDevice, ctx.stream_compute()));
+      BD_CUDA_CHECK(cudaMemcpyAsync(d_b_f, h_b.data(), h_b.size() * sizeof(float),
+                                    cudaMemcpyHostToDevice, ctx.stream_compute()));
+      betterdiff::cuda::launch_conv2d_nchw_f32(
+          d_in_f, d_wfp8, betterdiff::formats::WeightDType::FP8_E4M3, d_b_f,
+          betterdiff::formats::WeightDType::F32, d_out_f, N, C_in, H, W, C_out, 3, 3, 1, 1,
+          ctx.stream_compute(), conv_scale, 0.03125f);
+      std::vector<float> gpu_fp8_conv(ref_fp8_conv.size());
+      BD_CUDA_CHECK(cudaMemcpyAsync(gpu_fp8_conv.data(), d_out_f,
+                                    gpu_fp8_conv.size() * sizeof(float), cudaMemcpyDeviceToHost,
+                                    ctx.stream_compute()));
+      ctx.sync_compute();
+      const float err_c8 = MaxAbsErr(ref_fp8_conv, gpu_fp8_conv);
+      std::cout << "[Parity] Scaled FP8_E4M3 Conv2d + input_scale=0.03125 max_abs_err = "
+                << err_c8 << "\n";
+      BD_VERIFY(err_c8 < 1e-2f, "Scaled FP8_E4M3 Conv2d exceeded 1e-2 tolerance");
     }
 
     // 3d. FP16 Fast-Path FlashAttention-2 (B=2, sq=72, skv=77, H=8, D=40 — exact SD1.5 cross-attn!)
@@ -479,6 +570,45 @@ int main() {
       const float err_a16 = MaxAbsErr(o_ref, o_gpu);
       std::cout << "[Parity] FlashAttention-2 FP16 (B=2, D=40) max_abs_err = " << err_a16 << "\n";
       BD_VERIFY(err_a16 < 1e-2f, "FlashAttention-2 FP16 exceeded 1e-2 tolerance");
+    }
+
+    // 3e. FlashAttention-2 v2 Throughput Benchmark (N=1024, H=20, D=64 & SD1.5 1024px H=8,D=40,N=16384)
+    {
+      auto bench_fa = [&](int B, int S, int H, int D, const char* tag) {
+        vram.reset_stage();
+        size_t n = static_cast<size_t>(B) * S * H * D;
+        __half* d_Q = vram.alloc_typed<__half>(n, 256);
+        __half* d_K = vram.alloc_typed<__half>(n, 256);
+        __half* d_V = vram.alloc_typed<__half>(n, 256);
+        __half* d_O = vram.alloc_typed<__half>(n, 256);
+        const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+        betterdiff::cuda::launch_flash_attention_f16(d_Q, d_K, d_V, d_O, B, S, S, H, H, D, scale,
+                                                     false, false, ctx.stream_compute());
+        ctx.sync_compute();
+        cudaEvent_t ev0, ev1;
+        cudaEventCreate(&ev0);
+        cudaEventCreate(&ev1);
+        cudaEventRecord(ev0, ctx.stream_compute());
+        constexpr int kReps = 5;
+        for (int r = 0; r < kReps; ++r) {
+          betterdiff::cuda::launch_flash_attention_f16(d_Q, d_K, d_V, d_O, B, S, S, H, H, D, scale,
+                                                       false, false, ctx.stream_compute());
+        }
+        cudaEventRecord(ev1, ctx.stream_compute());
+        cudaEventSynchronize(ev1);
+        float ms = 0.0f;
+        cudaEventElapsedTime(&ms, ev0, ev1);
+        ms /= kReps;
+        double flops = 4.0 * B * H * static_cast<double>(S) * S * D;
+        double tflops = (flops / (ms * 1e-3)) / 1e12;
+        std::cout << "[Bench] FlashAttention-2 " << tag << ": " << ms << " ms (" << tflops
+                  << " TFLOPS)\n";
+        cudaEventDestroy(ev0);
+        cudaEventDestroy(ev1);
+      };
+      bench_fa(1, 1024, 20, 64, "N=1024,H=20,D=64");
+      bench_fa(1, 1024, 24, 128, "N=1024,H=24,D=128");
+      bench_fa(2, 4096, 8, 40, "B=2,N=4096,H=8,D=40");
     }
   }
 

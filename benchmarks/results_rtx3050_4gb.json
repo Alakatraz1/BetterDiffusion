@@ -1,7 +1,7 @@
 {
-  "schema_version": "1.0",
+  "schema_version": "2.0",
   "project": "BetterDiffusion (betterdiff)",
-  "git_commit_tested": "8057764",
+  "version": "2.0.0",
   "hardware": {
     "gpu": "NVIDIA GeForce RTX 3050 Laptop GPU",
     "compute_capability": "sm_86",
@@ -13,13 +13,14 @@
     "build_flags": "Release (-O3 --use_fast_math)"
   },
   "common_generation_params": {
-    "prompt": "cinematic alpine valley at golden hour, volumetric sunlight, crisp details, 8k",
-    "negative_prompt": "blurry, watermark, low quality, deformed",
+    "prompt": "cinematic portrait of a young astronaut inside a sunlit orbital dome, sharp focus, 85mm lens, photorealistic",
+    "negative_prompt": "blurry, low quality, deformed, watermark",
     "steps": 20,
     "cfg_scale": 7.0,
     "sampler": "Euler",
     "seed": 42,
-    "teacache_threshold": 0.16
+    "teacache_threshold": 0.16,
+    "cfg_zero_last_25_pct": true
   },
   "end_to_end_benchmarks": [
     {
@@ -28,26 +29,37 @@
       "checkpoint_size_gb": 2.13,
       "resolution": [512, 512],
       "engines": {
-        "betterdiff_exact": {
-          "cold_total_ms": 9252.1,
-          "warm_total_ms": 8970.0,
-          "stage1_encode_ms": 332.8,
-          "stage2_denoise_ms": 7842.3,
-          "stage3_vae_ms": 1076.4,
-          "avg_it_per_sec": 2.55,
-          "peak_arena_mb": 1785,
+        "betterdiff_v2_exact": {
+          "total_ms": 10495.2,
+          "stage1_encode_ms": 967.3,
+          "stage2_denoise_ms": 8390.8,
+          "stage3_vae_ms": 1136.8,
+          "avg_it_per_sec": 2.38,
+          "steady_step_it_per_sec": 3.35,
+          "peak_arena_mb": 1800,
           "idle_vram_mib": 4,
           "status": "ok"
         },
-        "betterdiff_teacache": {
-          "cold_total_ms": 5616.1,
-          "warm_total_ms": 5290.0,
-          "stage1_encode_ms": 324.9,
-          "stage2_denoise_ms": 4212.0,
-          "stage3_vae_ms": 1078.8,
-          "avg_it_per_sec": 4.75,
+        "betterdiff_v2_teacache": {
+          "total_ms": 4886.7,
+          "stage1_encode_ms": 323.0,
+          "stage2_denoise_ms": 3518.4,
+          "stage3_vae_ms": 1044.8,
+          "avg_it_per_sec": 5.68,
           "teacache_skipped_steps": 10,
-          "peak_arena_mb": 1785,
+          "peak_arena_mb": 1800,
+          "idle_vram_mib": 4,
+          "status": "ok"
+        },
+        "betterdiff_v2_teacache_cfgzero": {
+          "total_ms": 4833.1,
+          "stage1_encode_ms": 328.5,
+          "stage2_denoise_ms": 3457.2,
+          "stage3_vae_ms": 1046.9,
+          "avg_it_per_sec": 5.78,
+          "cfg_zero_tail_it_per_sec": 6.03,
+          "teacache_skipped_steps": 8,
+          "peak_arena_mb": 1800,
           "idle_vram_mib": 4,
           "status": "ok"
         },
@@ -73,26 +85,25 @@
       "checkpoint_size_gb": 2.13,
       "resolution": [768, 768],
       "engines": {
-        "betterdiff_exact": {
-          "cold_total_ms": 26056.3,
-          "warm_total_ms": 25920.0,
-          "stage1_encode_ms": 331.1,
-          "stage2_denoise_ms": 22970.8,
-          "stage3_vae_ms": 2754.0,
-          "avg_it_per_sec": 0.87,
-          "peak_arena_mb": 1967,
+        "betterdiff_v2_exact": {
+          "total_ms": 19015.8,
+          "stage1_encode_ms": 335.7,
+          "stage2_denoise_ms": 16032.9,
+          "stage3_vae_ms": 2646.7,
+          "avg_it_per_sec": 1.25,
+          "peak_arena_mb": 2001,
           "idle_vram_mib": 4,
           "status": "ok"
         },
-        "betterdiff_teacache": {
-          "cold_total_ms": 14941.4,
-          "warm_total_ms": 14610.0,
-          "stage1_encode_ms": 339.0,
-          "stage2_denoise_ms": 11841.6,
-          "stage3_vae_ms": 2760.4,
-          "avg_it_per_sec": 1.69,
-          "teacache_skipped_steps": 10,
-          "peak_arena_mb": 1967,
+        "betterdiff_v2_teacache_cfgzero": {
+          "total_ms": 11017.5,
+          "stage1_encode_ms": 332.0,
+          "stage2_denoise_ms": 8039.4,
+          "stage3_vae_ms": 2645.6,
+          "avg_it_per_sec": 2.49,
+          "cfg_zero_tail_it_per_sec": 2.43,
+          "teacache_skipped_steps": 8,
+          "peak_arena_mb": 2001,
           "idle_vram_mib": 4,
           "status": "ok"
         },
@@ -116,17 +127,25 @@
       "checkpoint_size_gb": 2.13,
       "resolution": [1024, 1024],
       "engines": {
-        "betterdiff_exact": {
-          "cold_total_ms": 61720.0,
-          "warm_total_ms": 61050.0,
-          "peak_vram_mib": 3432,
+        "betterdiff_v2_exact": {
+          "total_ms": 38566.2,
+          "stage1_encode_ms": 329.2,
+          "stage2_denoise_ms": 33456.2,
+          "stage3_vae_ms": 4780.2,
+          "avg_it_per_sec": 0.60,
+          "peak_arena_mb": 2283,
           "idle_vram_mib": 4,
           "status": "ok"
         },
-        "betterdiff_teacache": {
-          "cold_total_ms": 34630.0,
-          "warm_total_ms": 33090.0,
-          "peak_vram_mib": 3432,
+        "betterdiff_v2_teacache_cfgzero": {
+          "total_ms": 21355.2,
+          "stage1_encode_ms": 323.5,
+          "stage2_denoise_ms": 16247.6,
+          "stage3_vae_ms": 4783.7,
+          "avg_it_per_sec": 1.23,
+          "cfg_zero_tail_it_per_sec": 1.20,
+          "teacache_skipped_steps": 8,
+          "peak_arena_mb": 2283,
           "idle_vram_mib": 4,
           "status": "ok"
         },
@@ -143,32 +162,99 @@
       }
     },
     {
-      "workload": "sdxl_1_0_base_fp16_1024x1024",
+      "workload": "sd15_img2img_512x512_denoise_0_65",
+      "checkpoint": "v1-5-pruned-emaonly-fp16.safetensors",
+      "resolution": [512, 512],
+      "engines": {
+        "betterdiff_v2": {
+          "total_ms": 9099.9,
+          "stage1_encode_ms": 1587.8,
+          "stage2_denoise_ms": 6377.5,
+          "stage3_vae_ms": 1134.2,
+          "avg_it_per_sec": 3.14,
+          "peak_arena_mb": 1800,
+          "status": "ok"
+        }
+      }
+    },
+    {
+      "workload": "sd15_hires_fix_512_to_768",
+      "checkpoint": "v1-5-pruned-emaonly-fp16.safetensors",
+      "resolution": [768, 768],
+      "params": {"pass1_steps": 16, "pass2_steps": 10, "hires_scale": 1.5, "hires_denoise": 0.5},
+      "engines": {
+        "betterdiff_v2": {
+          "total_ms": 19922.0,
+          "stage1_encode_ms": 2402.0,
+          "stage2_denoise_ms": 13641.6,
+          "stage3_vae_ms": 3875.3,
+          "peak_arena_mb": 2001,
+          "status": "ok"
+        }
+      }
+    },
+    {
+      "workload": "sdxl_1_0_base_1024x1024",
       "checkpoint": "sd_xl_base_1.0.safetensors",
       "checkpoint_size_gb": 6.94,
       "resolution": [1024, 1024],
       "engines": {
-        "betterdiff_exact": {
-          "cold_total_ms": 63878.9,
-          "stage1_encode_ms": 2392.4,
-          "stage2_denoise_ms": 56415.0,
-          "stage3_vae_ms": 5071.2,
-          "avg_it_per_sec": 0.35,
-          "peak_arena_mb": 2835,
-          "peak_vram_mib": 3432,
+        "betterdiff_v2_fp8_exact_warm_bdq": {
+          "total_ms": 51900.5,
+          "stage1_encode_ms": 2377.5,
+          "stage2_denoise_ms": 44620.2,
+          "stage3_vae_ms": 4902.4,
+          "avg_it_per_sec": 0.45,
+          "steady_step_it_per_sec": 0.47,
+          "bdq_cache_gb": 2.4,
+          "peak_arena_mb": 2947,
           "idle_vram_mib": 4,
           "status": "ok"
         },
-        "betterdiff_teacache": {
-          "cold_total_ms": 44971.5,
-          "stage1_encode_ms": 2262.3,
-          "stage2_denoise_ms": 37743.7,
-          "stage3_vae_ms": 4965.0,
-          "avg_it_per_sec": 0.53,
-          "teacache_skipped_steps": 8,
-          "peak_arena_mb": 2836,
-          "peak_vram_mib": 3432,
+        "betterdiff_v2_fp8_teacache_cfgzero": {
+          "total_ms": 31343.9,
+          "stage1_encode_ms": 2843.6,
+          "stage2_denoise_ms": 23585.6,
+          "stage3_vae_ms": 4914.2,
+          "avg_it_per_sec": 0.85,
+          "cfg_zero_tail_it_per_sec": 0.92,
+          "teacache_skipped_steps": 7,
+          "bdq_cache_gb": 2.4,
+          "peak_arena_mb": 2947,
           "idle_vram_mib": 4,
+          "status": "ok"
+        },
+        "betterdiff_v2_fp8_4step_euler_a": {
+          "total_ms": 17155.5,
+          "stage1_encode_ms": 2733.3,
+          "stage2_denoise_ms": 9515.7,
+          "stage3_vae_ms": 4906.1,
+          "steps": 4,
+          "cfg_scale": 1.8,
+          "avg_it_per_sec": 0.42,
+          "peak_arena_mb": 2947,
+          "status": "ok"
+        },
+        "betterdiff_v2_q4k_teacache_cfgzero_cold_bdq": {
+          "total_ms": 36486.7,
+          "stage1_encode_ms": 2284.7,
+          "stage2_denoise_ms": 29307.3,
+          "stage3_vae_ms": 4894.2,
+          "avg_it_per_sec": 0.68,
+          "bdq_cache_gb": 1.6,
+          "peak_arena_mb": 2045,
+          "status": "ok"
+        },
+        "betterdiff_v2_q4k_teacache_cfgzero_warm_bdq": {
+          "total_ms": 31971.2,
+          "stage1_encode_ms": 2669.5,
+          "stage2_denoise_ms": 24417.5,
+          "stage3_vae_ms": 4882.4,
+          "avg_it_per_sec": 0.82,
+          "cfg_zero_tail_it_per_sec": 0.90,
+          "teacache_skipped_steps": 7,
+          "bdq_cache_gb": 1.6,
+          "peak_arena_mb": 2045,
           "status": "ok"
         },
         "comfyui_lowvram": {
@@ -185,18 +271,14 @@
     }
   ],
   "kernel_microbenchmarks_sm86": [
-    {"kernel": "WMMA GEMM FP16 (128x64x32)", "shape": "1024x3072x3072", "latency_ms": 1.72, "tflops": 11.25, "weight_mb": 18.00, "cpu_fp64_max_abs_err": 9.68e-4},
-    {"kernel": "Fused WMMA GEMM Q8_0", "shape": "1024x3072x3072", "latency_ms": 2.00, "tflops": 9.66, "weight_mb": 9.56, "cpu_fp64_max_abs_err": 2.93e-4},
-    {"kernel": "Fused WMMA GEMM FP8_E4M3", "shape": "1024x3072x3072", "latency_ms": 2.21, "tflops": 8.73, "weight_mb": 9.00, "cpu_fp64_max_abs_err": 2.11e-5},
-    {"kernel": "Fused WMMA GEMM Q4_K", "shape": "1024x3072x3072", "latency_ms": 2.74, "tflops": 7.06, "weight_mb": 5.06, "cpu_fp64_max_abs_err": 3.91e-4},
-    {"kernel": "Fused WMMA GEMM Q6_K", "shape": "1024x3072x3072", "latency_ms": 2.87, "tflops": 6.73, "weight_mb": 7.38, "cpu_fp64_max_abs_err": 2.22e-4},
-    {"kernel": "Fused WMMA GEMM Q5_K", "shape": "1024x3072x3072", "latency_ms": 3.12, "tflops": 6.20, "weight_mb": 6.19, "cpu_fp64_max_abs_err": 3.03e-4},
-    {"kernel": "Multi-Warp FlashAttention-2 FP16", "shape": "N=1024,H=20,D=64", "latency_ms": 1.71, "tflops": 3.15, "weight_mb": 0.0, "cpu_fp64_max_abs_err": 2.23e-5},
-    {"kernel": "Multi-Warp FlashAttention-2 FP16", "shape": "N=1024,H=24,D=128", "latency_ms": 5.13, "tflops": 2.51, "weight_mb": 0.0, "cpu_fp64_max_abs_err": 2.72e-5},
-    {"kernel": "Implicit-IM2COL WMMA Conv2d 3x3 FP16", "shape": "256->256,64x64", "latency_ms": 0.85, "tflops": 5.70, "weight_mb": 0.0, "cpu_fp64_max_abs_err": 2.48e-4}
+    {"kernel": "FlashAttention-2 v2 (Ampere mma.sync.m16n8k16 + cp.async)", "shape": "N=1024,H=20,D=64", "latency_ms": 0.65024, "tflops": 8.2565, "cpu_fp64_max_abs_err_causal0": 2.24933e-5, "cpu_fp64_max_abs_err_causal1": 1.252e-4},
+    {"kernel": "FlashAttention-2 v2 (Ampere mma.sync.m16n8k16 + cp.async)", "shape": "N=1024,H=24,D=128", "latency_ms": 3.17891, "tflops": 4.05325, "cpu_fp64_max_abs_err_causal0": 2.60845e-5, "cpu_fp64_max_abs_err_causal1": 1.37508e-4},
+    {"kernel": "FlashAttention-2 v2 (Ampere mma.sync.m16n8k16, FP16)", "shape": "B=2,N=4096,H=8,D=40", "latency_ms": 6.75041, "tflops": 6.36253, "cpu_fp64_max_abs_err_causal0": 2.406e-5},
+    {"kernel": "Scaled FP8_E4M3 WMMA GEMM (3-cycle bit-shift decode)", "shape": "parity check", "cpu_fp64_max_abs_err": 9.59873e-4},
+    {"kernel": "Scaled FP8_E4M3 Conv2d + input_scale=0.03125", "shape": "parity check", "cpu_fp64_max_abs_err": 7.7486e-7}
   ],
   "install_footprint_mb": {
-    "betterdiff": 33,
+    "betterdiff": 39,
     "comfyui_venv": 6500,
     "automatic1111_venv": 5300
   },
