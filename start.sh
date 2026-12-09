@@ -15,7 +15,7 @@ EXTRA_ARGS=()
 
 print_usage() {
   cat <<EOF
-BetterDiffusion v2.0 Studio Launcher
+BetterDiffusion v3.0 Studio Launcher
 
 Usage:
   ./start.sh [options]
@@ -75,7 +75,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-mkdir -p "$MODELS_DIR/checkpoints" "$MODELS_DIR/loras" "$MODELS_DIR/vae" "$MODELS_DIR/encoders" "$OUTPUT_DIR"
+mkdir -p "$MODELS_DIR/checkpoints" "$MODELS_DIR/video" "$MODELS_DIR/loras" "$MODELS_DIR/vae" "$MODELS_DIR/encoders" "$OUTPUT_DIR"
 
 if [[ "$REBUILD" -eq 1 || ! -x "$BIN_PATH" ]]; then
   echo "[start.sh] Building betterdiff in Release mode..."
@@ -98,7 +98,7 @@ fi
 MODEL_COUNT="$(find -L "$MODELS_DIR" -type f \( -name '*.safetensors' -o -name '*.gguf' \) 2>/dev/null | wc -l | tr -d ' ')"
 
 echo "============================================================"
-echo "  BetterDiffusion v2.0 Studio"
+echo "  BetterDiffusion v3.0 Studio"
 echo "  URL        : http://localhost:${PORT}"
 echo "  Models Dir : ${MODELS_DIR} (${MODEL_COUNT} model file(s) found)"
 echo "  Outputs    : ${OUTPUT_DIR}"

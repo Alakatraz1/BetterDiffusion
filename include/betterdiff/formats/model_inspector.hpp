@@ -16,6 +16,7 @@ enum class ModelArch {
   SDXL,
   SD1_5,
   WAN_2_1,
+  KREA_2,
   COMPONENT_VAE,
   COMPONENT_CLIP,
   COMPONENT_T5,
@@ -44,6 +45,7 @@ struct ModelInspection {
   int dit_hidden_dim = 0;
   int num_double_blocks = 0;
   int num_single_blocks = 0;
+  std::string unsupported_reason;
 };
 
 class ModelInspector {
@@ -62,6 +64,7 @@ class ModelInspector {
     std::vector<ModelInspection> loras;
     std::vector<ModelInspection> companion_vaes;
     std::vector<ModelInspection> companion_encoders;
+    std::vector<ModelInspection> unsupported;
   };
   static DirectoryCatalog scan_directory(const std::string& dir_path);
 };

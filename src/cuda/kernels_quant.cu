@@ -98,10 +98,18 @@ __device__ __forceinline__ __half DecodeFp8ToHalfFast(uint8_t v) noexcept {
   return __float2half((v & 0x80u) ? -sub : sub);
 }
 
-// Decodes a single element B[row, col] (with row length K) for any supported format.
+__host__ __device__ inline float DecodeFp4E2M1Nibble(uint8_t nib) noexcept {
+  constexpr float kLut[16] = {
+      0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+      -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+  };
+  return kLut[nib & 0x0Fu];
+}
+
+// Decodes a single element B[row, col] (with matrix shape [N, K]) for any supported format.
 __device__ __forceinline__ float DecodeWeightElem(const uint8_t* __restrict__ B_raw,
                                                   formats::WeightDType dtype, int row, int col,
-                                                  int K) {
+                                                  int N, int K) {
   switch (dtype) {
     case formats::WeightDType::F16: {
       const auto* p = reinterpret_cast<const __half*>(B_raw);
@@ -117,6 +125,14 @@ __device__ __forceinline__ float DecodeWeightElem(const uint8_t* __restrict__ B_
     }
     case formats::WeightDType::FP8_E4M3: {
       return DecodeFp8E4M3Byte(B_raw[static_cast<int64_t>(row) * K + col]);
+    }
+    case formats::WeightDType::NVFP4: {
+      const int64_t half_k = K >> 1;
+      const uint8_t qbyte = B_raw[static_cast<int64_t>(row) * half_k + (col >> 1)];
+      const uint8_t nib = (col & 1) == 0 ? (qbyte >> 4) : (qbyte & 0x0Fu);
+      const uint8_t* scale_plane = B_raw + static_cast<int64_t>(N) * half_k;
+      const uint8_t s8 = scale_plane[static_cast<int64_t>(row) * (K >> 4) + (col >> 4)];
+      return DecodeFp4E2M1Nibble(nib) * DecodeFp8E4M3Byte(s8);
     }
     case formats::WeightDType::Q8_0: {
       const int blocks_per_row = (K + 31) >> 5;
@@ -629,6 +645,51 @@ void DequantizeRowCpu(const void* src, formats::WeightDType dtype, float* dst, i
   }
 }
 
+void UnswizzleNvfp4BlockScalesCpu(const uint8_t* swizzled, uint8_t* dst_row_major, int64_t num_rows,
+                                  int64_t num_col_blocks) {
+  const int64_t n_row_blocks = (num_rows + 127) / 128;
+  const int64_t n_col_blocks = (num_col_blocks + 3) / 4;
+  for (int64_t rb = 0; rb < n_row_blocks; ++rb) {
+    for (int64_t cb = 0; cb < n_col_blocks; ++cb) {
+      const uint8_t* tile = swizzled + (rb * n_col_blocks + cb) * 512;
+      for (int64_t g = 0; g < 4; ++g) {
+        const int64_t row_base = rb * 128 + g * 32;
+        if (row_base >= num_rows) break;
+        const int64_t r_lim = std::min<int64_t>(32, num_rows - row_base);
+        for (int64_t r32 = 0; r32 < r_lim; ++r32) {
+          uint8_t* dst_row = dst_row_major + (row_base + r32) * num_col_blocks + cb * 4;
+          const uint8_t* src_row = tile + r32 * 16 + g * 4;
+          const int64_t c_lim = std::min<int64_t>(4, num_col_blocks - cb * 4);
+          for (int64_t c4 = 0; c4 < c_lim; ++c4) {
+            dst_row[c4] = src_row[c4];
+          }
+        }
+      }
+    }
+  }
+}
+
+void DequantizeNvfp4Cpu(const uint8_t* planar_nvfp4, float scale_2, float* dst, int64_t N,
+                        int64_t K) {
+  const int64_t half_k = K >> 1;
+  const int64_t blocks_k = K >> 4;
+  const uint8_t* scale_plane = planar_nvfp4 + N * half_k;
+  for (int64_t r = 0; r < N; ++r) {
+    const uint8_t* q_row = planar_nvfp4 + r * half_k;
+    const uint8_t* s_row = scale_plane + r * blocks_k;
+    float* out_row = dst + r * K;
+    for (int64_t kb = 0; kb < blocks_k; ++kb) {
+      const float sc = DecodeFp8E4M3Byte(s_row[kb]) * scale_2;
+      const uint8_t* qb = q_row + kb * 8;
+      for (int64_t j = 0; j < 8; ++j) {
+        const uint8_t byte = qb[j];
+        out_row[kb * 16 + j * 2] = DecodeFp4E2M1Nibble(byte >> 4) * sc;
+        out_row[kb * 16 + j * 2 + 1] = DecodeFp4E2M1Nibble(byte & 0x0Fu) * sc;
+      }
+    }
+  }
+}
+
 // ============================================================================
 // GPU Conversion & Vector Dequant Kernels
 // ============================================================================
@@ -643,7 +704,7 @@ __global__ void DequantLinearVecKernel(const uint8_t* __restrict__ src,
   if (idx >= numel) {
     return;
   }
-  float val = DecodeWeightElem(src, dtype, 0, static_cast<int>(idx), static_cast<int>(numel));
+  float val = DecodeWeightElem(src, dtype, 0, static_cast<int>(idx), 1, static_cast<int>(numel));
   if constexpr (std::is_same_v<OutT, __half>) {
     dst[idx] = __float2half(val);
   } else {
@@ -684,7 +745,7 @@ __global__ void FusedQuantGemvKernel(const InT* __restrict__ A, const uint8_t* _
 
   float sums[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
   for (int k = lane; k < K; k += 32) {
-    const float w = DecodeWeightElem(B, b_dtype, n, k, K);
+    const float w = DecodeWeightElem(B, b_dtype, n, k, N, K);
     #pragma unroll
     for (int m = 0; m < 8; ++m) {
       if (m < M) {
@@ -924,10 +985,37 @@ __device__ __forceinline__ uint4 LoadDequantB8Halfs(const uint8_t* __restrict__ 
       const int q = (ql_val | (qh_val << 4)) - 32;
       vals[j] = __float2half(scale * static_cast<float>(q));
     }
+  } else if constexpr (kDType == formats::WeightDType::NVFP4) {
+    const int64_t half_k = K >> 1;
+    const uint8_t* q_row = B + static_cast<int64_t>(gn) * half_k;
+    const uint8_t* scale_plane = B + static_cast<int64_t>(N) * half_k;
+    const float bs = DecodeFp8E4M3Byte(scale_plane[static_cast<int64_t>(gn) * (K >> 4) + (gk >> 4)]);
+    if (gk + 8 <= K && ((K & 15) == 0)) {
+      uint32_t packed = *reinterpret_cast<const uint32_t*>(q_row + (gk >> 1));
+      uint8_t b4[4];
+      memcpy(b4, &packed, 4);
+      #pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        vals[j * 2] = __float2half(DecodeFp4E2M1Nibble(b4[j] >> 4) * bs);
+        vals[j * 2 + 1] = __float2half(DecodeFp4E2M1Nibble(b4[j] & 0x0Fu) * bs);
+      }
+    } else {
+      #pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const int c = gk + j;
+        if (c < K) {
+          const uint8_t qb = q_row[c >> 1];
+          const uint8_t nib = (c & 1) == 0 ? (qb >> 4) : (qb & 0x0Fu);
+          vals[j] = __float2half(DecodeFp4E2M1Nibble(nib) * bs);
+        } else {
+          vals[j] = __float2half(0.0f);
+        }
+      }
+    }
   } else {
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
-      vals[j] = (gk + j < K) ? __float2half(DecodeWeightElem(B, runtime_dtype, gn, gk + j, K))
+      vals[j] = (gk + j < K) ? __float2half(DecodeWeightElem(B, runtime_dtype, gn, gk + j, N, K))
                              : __float2half(0.0f);
     }
   }
@@ -1118,6 +1206,11 @@ void DispatchWmmaGemm(const InT* d_A, const void* d_B, formats::WeightDType b_dt
         break;
       case formats::WeightDType::Q6_K:
         FusedQuantWmmaGemmKernel<InT, OutT, formats::WeightDType::Q6_K>
+            <<<grid, 256, 0, stream>>>(d_A, b_raw, b_dtype, d_bias, bias_dtype, d_C, M, N, K, act,
+                                       accumulate, weight_scale);
+        break;
+      case formats::WeightDType::NVFP4:
+        FusedQuantWmmaGemmKernel<InT, OutT, formats::WeightDType::NVFP4>
             <<<grid, 256, 0, stream>>>(d_A, b_raw, b_dtype, d_bias, bias_dtype, d_C, M, N, K, act,
                                        accumulate, weight_scale);
         break;

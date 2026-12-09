@@ -212,6 +212,16 @@ int main() {
     BD_ASSERT(spm_ids.size() == 64 && vlen > 1 && vlen < 64 && spm_ids[vlen - 1] == 1 &&
                   spm_ids[vlen] == 0,
               "SpmTokenizer valid_len/padding mismatch");
+
+    std::vector<betterdiff::formats::TensorInfo> krea2_t = {
+        {"blocks.0.attn.wq.weight", betterdiff::formats::WeightDType::U8, {6144, 3072}, 0, 0, nullptr},
+        {"blocks.0.attn.wq.weight_scale_2", betterdiff::formats::WeightDType::F32, {}, 0, 4, nullptr},
+        {"txtfusion.refiner_blocks.0.attn.wq.weight", betterdiff::formats::WeightDType::U8, {2560, 1280}, 0, 0, nullptr},
+    };
+    auto mi_krea2 = betterdiff::formats::ModelInspector::inspect_tensors(krea2_t, "krea2_turbo_nvfp4.safetensors");
+    BD_ASSERT(mi_krea2.arch == betterdiff::formats::ModelArch::KREA_2 &&
+                  mi_krea2.dominant_dtype == betterdiff::formats::WeightDType::NVFP4,
+              "Krea-2 NVFP4 inspection mismatch");
   }
 
   fs::remove_all(tmp_dir);

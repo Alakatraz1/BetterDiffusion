@@ -517,10 +517,18 @@ std::string HttpWsServer::handle_get_models_json(bool a1111_format) {
   for (size_t i = 0; i < cat.checkpoints.size(); ++i) {
     if (i > 0) ss << ",";
     const auto& m = cat.checkpoints[i];
+    const char* media_type = (m.arch == formats::ModelArch::WAN_2_1) ? "video" : "image";
     ss << "{\"path\":\"" << JsonEscape(m.path) << "\""
        << ",\"filename\":\"" << JsonEscape(m.filename) << "\""
        << ",\"tag\":\"" << JsonEscape(m.display_tag) << "\""
        << ",\"arch\":\"" << JsonEscape(formats::ModelInspector::arch_to_string(m.arch)) << "\""
+       << ",\"media_type\":\"" << media_type << "\""
+       << ",\"dtype\":\"" << JsonEscape(formats::ModelInspector::dtype_to_short_tag(m.dominant_dtype)) << "\""
+       << ",\"has_vae\":" << (m.has_bundled_vae ? "true" : "false")
+       << ",\"has_clip_l\":" << (m.has_bundled_clip_l ? "true" : "false")
+       << ",\"has_clip_g\":" << (m.has_bundled_clip_g ? "true" : "false")
+       << ",\"has_t5\":" << (m.has_bundled_t5 ? "true" : "false")
+       << ",\"is_flux_dev\":" << (m.is_flux_guidance_embed ? "true" : "false")
        << ",\"is_v_pred\":" << (m.is_v_pred ? "true" : "false")
        << ",\"is_ztsnr\":" << (m.is_ztsnr ? "true" : "false")
        << ",\"is_i2v\":" << (m.is_wan_i2v ? "true" : "false")
@@ -531,7 +539,9 @@ std::string HttpWsServer::handle_get_models_json(bool a1111_format) {
     if (i > 0) ss << ",";
     const auto& l = cat.loras[i];
     ss << "{\"path\":\"" << JsonEscape(l.path) << "\""
-       << ",\"filename\":\"" << JsonEscape(l.filename) << "\"}";
+       << ",\"filename\":\"" << JsonEscape(l.filename) << "\""
+       << ",\"tag\":\"" << JsonEscape(l.display_tag) << "\""
+       << ",\"size_mb\":" << (l.file_size_bytes / (1024 * 1024)) << "}";
   }
   ss << "],\"vaes\":[";
   for (size_t i = 0; i < cat.companion_vaes.size(); ++i) {
@@ -539,7 +549,8 @@ std::string HttpWsServer::handle_get_models_json(bool a1111_format) {
     const auto& v = cat.companion_vaes[i];
     ss << "{\"path\":\"" << JsonEscape(v.path) << "\""
        << ",\"filename\":\"" << JsonEscape(v.filename) << "\""
-       << ",\"tag\":\"" << JsonEscape(v.display_tag) << "\"}";
+       << ",\"tag\":\"" << JsonEscape(v.display_tag) << "\""
+       << ",\"size_mb\":" << (v.file_size_bytes / (1024 * 1024)) << "}";
   }
   ss << "],\"encoders\":[";
   for (size_t i = 0; i < cat.companion_encoders.size(); ++i) {
@@ -548,9 +559,26 @@ std::string HttpWsServer::handle_get_models_json(bool a1111_format) {
     ss << "{\"path\":\"" << JsonEscape(e.path) << "\""
        << ",\"filename\":\"" << JsonEscape(e.filename) << "\""
        << ",\"arch\":\"" << JsonEscape(formats::ModelInspector::arch_to_string(e.arch)) << "\""
-       << ",\"tag\":\"" << JsonEscape(e.display_tag) << "\"}";
+       << ",\"tag\":\"" << JsonEscape(e.display_tag) << "\""
+       << ",\"size_mb\":" << (e.file_size_bytes / (1024 * 1024)) << "}";
   }
-  ss << "],\"active_model\":\"" << JsonEscape(loaded_model_path_) << "\"}";
+  ss << "],\"unsupported\":[";
+  for (size_t i = 0; i < cat.unsupported.size(); ++i) {
+    if (i > 0) ss << ",";
+    const auto& u = cat.unsupported[i];
+    ss << "{\"path\":\"" << JsonEscape(u.path) << "\""
+       << ",\"filename\":\"" << JsonEscape(u.filename) << "\""
+       << ",\"tag\":\"" << JsonEscape(u.display_tag) << "\""
+       << ",\"reason\":\"" << JsonEscape(u.unsupported_reason) << "\""
+       << ",\"size_mb\":" << (u.file_size_bytes / (1024 * 1024)) << "}";
+  }
+  ss << "],\"defaults\":{"
+     << "\"vae\":\"" << JsonEscape(cfg_.default_vae_path) << "\""
+     << ",\"t5\":\"" << JsonEscape(cfg_.default_t5_path) << "\""
+     << ",\"clip_l\":\"" << JsonEscape(cfg_.default_clip_l_path) << "\""
+     << ",\"clip_g\":\"" << JsonEscape(cfg_.default_clip_g_path) << "\""
+     << ",\"qwen_vl\":\"" << JsonEscape(cfg_.default_qwen_vl_path) << "\"}"
+     << ",\"active_model\":\"" << JsonEscape(loaded_model_path_) << "\"}";
   return ss.str();
 }
 
@@ -601,11 +629,16 @@ std::string HttpWsServer::handle_post_generate_json(const std::string& body, boo
     return "{\"error\":\"No model checkpoint specified or discovered in --models-dir\"}";
   }
 
-  req.vae_path = ExtractJsonString(body, "vae_path", cfg_.default_vae_path);
-  req.clip_l_path = ExtractJsonString(body, "clip_l_path", cfg_.default_clip_l_path);
-  req.clip_g_path = ExtractJsonString(body, "clip_g_path", cfg_.default_clip_g_path);
-  req.t5_path = ExtractJsonString(body, "t5_path", cfg_.default_t5_path);
-  req.qwen_vl_path = ExtractJsonString(body, "qwen_vl_path", cfg_.default_qwen_vl_path);
+  req.vae_path = ExtractJsonString(body, "vae_path", "");
+  if (req.vae_path.empty()) req.vae_path = cfg_.default_vae_path;
+  req.clip_l_path = ExtractJsonString(body, "clip_l_path", "");
+  if (req.clip_l_path.empty()) req.clip_l_path = cfg_.default_clip_l_path;
+  req.clip_g_path = ExtractJsonString(body, "clip_g_path", "");
+  if (req.clip_g_path.empty()) req.clip_g_path = cfg_.default_clip_g_path;
+  req.t5_path = ExtractJsonString(body, "t5_path", "");
+  if (req.t5_path.empty()) req.t5_path = cfg_.default_t5_path;
+  req.qwen_vl_path = ExtractJsonString(body, "qwen_vl_path", "");
+  if (req.qwen_vl_path.empty()) req.qwen_vl_path = cfg_.default_qwen_vl_path;
   req.lora_path = ExtractJsonString(body, "lora", "");
   req.lora_strength = static_cast<float>(ExtractJsonNumber(body, "lora_strength", 1.0));
 
@@ -642,6 +675,7 @@ std::string HttpWsServer::handle_post_generate_json(const std::string& body, boo
   req.fps = std::clamp(static_cast<int>(ExtractJsonNumber(body, "fps", 16.0)), 1, 60);
   req.flow_shift = static_cast<float>(ExtractJsonNumber(body, "flow_shift", 5.0));
   if (!cfg_.output_dir.empty()) {
+    fs::create_directories(cfg_.output_dir);
     const auto vts = std::chrono::duration_cast<std::chrono::milliseconds>(
                          std::chrono::system_clock::now().time_since_epoch())
                          .count();
@@ -779,7 +813,8 @@ std::string HttpWsServer::handle_post_generate_json(const std::string& body, boo
   if (!result.video_mp4_path.empty()) {
     out << ",\"video_url\":\"/api/video/"
         << JsonEscape(fs::path(result.video_mp4_path).filename().string()) << "\""
-        << ",\"video_frames\":" << result.video_frame_count;
+        << ",\"video_frames\":" << result.video_frame_count
+        << ",\"video_fps\":" << req.fps;
   }
   out << ",\"metrics\":{"
       << "\"total_ms\":" << std::fixed << std::setprecision(1) << result.total_ms
@@ -955,14 +990,77 @@ void HttpWsServer::handle_http_client(int client_fd, const std::string& raw_req)
       return;
     }
     const fs::path vpath = fs::path(cfg_.output_dir.empty() ? "./outputs" : cfg_.output_dir) / fname;
-    std::ifstream vf(vpath, std::ios::binary);
+    std::ifstream vf(vpath, std::ios::binary | std::ios::ate);
     if (!vf.is_open()) {
       SendHttpResponse(client_fd, 404, "application/json", "{\"error\":\"Video not found\"}", 27);
       ::close(client_fd);
       return;
     }
-    std::vector<char> vbytes((std::istreambuf_iterator<char>(vf)), std::istreambuf_iterator<char>());
-    SendHttpResponse(client_fd, 200, "video/mp4", vbytes.data(), vbytes.size());
+    const size_t total_size = static_cast<size_t>(vf.tellg());
+    vf.seekg(0);
+
+    std::string hdr_low = headers;
+    std::transform(hdr_low.begin(), hdr_low.end(), hdr_low.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    size_t r_pos = hdr_low.find("range: bytes=");
+    bool send_partial = false;
+    size_t range_start = 0;
+    size_t range_end = (total_size > 0) ? (total_size - 1) : 0;
+    if (r_pos != std::string::npos && total_size > 0) {
+      size_t val_start = r_pos + 13;
+      size_t dash = hdr_low.find('-', val_start);
+      size_t eol = hdr_low.find('\r', val_start);
+      if (dash != std::string::npos && (eol == std::string::npos || dash < eol)) {
+        const std::string s_part = hdr_low.substr(val_start, dash - val_start);
+        const std::string e_part =
+            (eol != std::string::npos) ? hdr_low.substr(dash + 1, eol - dash - 1)
+                                       : hdr_low.substr(dash + 1);
+        if (!s_part.empty()) {
+          range_start = static_cast<size_t>(std::strtoull(s_part.c_str(), nullptr, 10));
+          if (!e_part.empty() && std::isdigit(static_cast<unsigned char>(e_part[0]))) {
+            range_end = static_cast<size_t>(std::strtoull(e_part.c_str(), nullptr, 10));
+          } else {
+            range_end = total_size - 1;
+          }
+          if (range_start < total_size) {
+            range_end = std::min(range_end, total_size - 1);
+            if (range_start <= range_end) {
+              send_partial = true;
+            }
+          }
+        }
+      }
+    }
+
+    const size_t send_len =
+        (total_size == 0) ? 0 : (send_partial ? (range_end - range_start + 1) : total_size);
+    std::vector<char> vbytes(send_len);
+    if (send_len > 0) {
+      if (send_partial) {
+        vf.seekg(static_cast<std::streamoff>(range_start));
+      }
+      vf.read(vbytes.data(), static_cast<std::streamsize>(send_len));
+    }
+
+    std::ostringstream hdr;
+    if (send_partial) {
+      hdr << "HTTP/1.1 206 Partial Content\r\n"
+          << "Content-Range: bytes " << range_start << "-" << range_end << "/" << total_size
+          << "\r\n";
+    } else {
+      hdr << "HTTP/1.1 200 OK\r\n";
+    }
+    hdr << "Content-Type: video/mp4\r\n"
+        << "Accept-Ranges: bytes\r\n"
+        << "Content-Length: " << send_len << "\r\n"
+        << "Access-Control-Allow-Origin: *\r\n"
+        << "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+        << "Access-Control-Allow-Headers: Content-Type, Range\r\n"
+        << "Connection: close\r\n\r\n";
+    const std::string hstr = hdr.str();
+    if (SendAll(client_fd, hstr.data(), hstr.size()) && send_len > 0) {
+      SendAll(client_fd, vbytes.data(), send_len);
+    }
     ::close(client_fd);
     return;
   }

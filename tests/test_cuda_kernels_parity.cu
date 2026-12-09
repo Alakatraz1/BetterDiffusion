@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <iostream>
 #include <random>
 #include <vector>
@@ -210,6 +211,95 @@ int main() {
     BD_VERIFY(test_quant_type(betterdiff::formats::WeightDType::FP8_E4M3, b_fp8.data(),
                               b_fp8.size(), "FP8_E4M3 GEMM"),
               "FP8_E4M3 GEMM exceeded 1e-2 error tolerance");
+  }
+
+  // 1b. Native NVFP4 Unswizzle + Tensor Core WMMA Fused Dequantization GEMM Parity
+  for (int M : {2, 130}) {
+    vram.reset_stage();
+    const int N = 256;
+    const int K = 512;
+    const int blocks_k = K / 16;  // 32
+    const float scale_2 = 0.0025f;
+
+    std::vector<__half> h_A16(static_cast<size_t>(M * K));
+    std::vector<float> h_A_ref(static_cast<size_t>(M * K));
+    for (int i = 0; i < M * K; ++i) {
+      float v = dist(rng);
+      h_A_ref[i] = betterdiff::cuda::Fp16BitsToFloat(betterdiff::cuda::FloatToFp16Bits(v));
+      h_A16[i] = __float2half(h_A_ref[i]);
+    }
+    std::vector<float> h_bias(N);
+    for (float& v : h_bias) v = dist(rng) * 0.2f;
+
+    // Build deterministic packed FP4 weights (hi=even, lo=odd) + unswizzled FP8-E4M3 scales,
+    // swizzle scales into cuBLAS SWIZZLE_32_4_4 layout, and verify UnswizzleNvfp4BlockScalesCpu!
+    std::vector<uint8_t> q_bytes(static_cast<size_t>(N * (K / 2)));
+    for (size_t i = 0; i < q_bytes.size(); ++i) {
+      q_bytes[i] = static_cast<uint8_t>(((i * 7 + 3) & 0x0F) << 4 | ((i * 11 + 1) & 0x0F));
+    }
+    std::vector<uint8_t> row_scales(static_cast<size_t>(N * blocks_k));
+    for (size_t i = 0; i < row_scales.size(); ++i) {
+      row_scales[i] = betterdiff::cuda::FloatToFp8E4M3(0.5f + 0.25f * static_cast<float>(i % 7));
+    }
+
+    const int n_rb = (N + 127) / 128;
+    const int n_cb = (blocks_k + 3) / 4;
+    std::vector<uint8_t> swizzled(static_cast<size_t>(n_rb * n_cb) * 512, 0);
+    for (int rb = 0; rb < n_rb; ++rb) {
+      for (int cb = 0; cb < n_cb; ++cb) {
+        uint8_t* tile = swizzled.data() + (rb * n_cb + cb) * 512;
+        for (int g = 0; g < 4; ++g) {
+          for (int r32 = 0; r32 < 32; ++r32) {
+            int row = rb * 128 + g * 32 + r32;
+            for (int c4 = 0; c4 < 4; ++c4) {
+              int col = cb * 4 + c4;
+              if (row < N && col < blocks_k) {
+                tile[r32 * 16 + g * 4 + c4] = row_scales[row * blocks_k + col];
+              }
+            }
+          }
+        }
+      }
+    }
+
+    std::vector<uint8_t> planar(q_bytes.size() + row_scales.size());
+    std::memcpy(planar.data(), q_bytes.data(), q_bytes.size());
+    betterdiff::cuda::UnswizzleNvfp4BlockScalesCpu(swizzled.data(), planar.data() + q_bytes.size(),
+                                                   N, blocks_k);
+    BD_VERIFY(std::memcmp(planar.data() + q_bytes.size(), row_scales.data(), row_scales.size()) ==
+                  0,
+              "NVFP4 UnswizzleNvfp4BlockScalesCpu round-trip failed");
+
+    std::vector<float> b_deq(static_cast<size_t>(N * K));
+    betterdiff::cuda::DequantizeNvfp4Cpu(planar.data(), scale_2, b_deq.data(), N, K);
+    std::vector<float> c_ref;
+    CpuReferenceGemm(h_A_ref, b_deq, h_bias, c_ref, M, N, K);
+
+    __half* d_A = vram.alloc_typed<__half>(h_A16.size(), 256);
+    void* d_B = vram.alloc(planar.size(), 256);
+    float* d_bias = vram.alloc_typed<float>(h_bias.size(), 256);
+    __half* d_C = vram.alloc_typed<__half>(c_ref.size(), 256);
+    BD_CUDA_CHECK(cudaMemcpyAsync(d_A, h_A16.data(), h_A16.size() * sizeof(__half),
+                                  cudaMemcpyHostToDevice, ctx.stream_compute()));
+    BD_CUDA_CHECK(
+        cudaMemcpyAsync(d_B, planar.data(), planar.size(), cudaMemcpyHostToDevice, ctx.stream_compute()));
+    BD_CUDA_CHECK(cudaMemcpyAsync(d_bias, h_bias.data(), h_bias.size() * sizeof(float),
+                                  cudaMemcpyHostToDevice, ctx.stream_compute()));
+
+    betterdiff::cuda::launch_fused_quant_gemm_f16(
+        d_A, d_B, betterdiff::formats::WeightDType::NVFP4, d_bias, betterdiff::formats::WeightDType::F32,
+        d_C, M, N, K, ctx.stream_compute(), betterdiff::cuda::GemmActivation::NONE, false, scale_2);
+    std::vector<__half> c_gpu16(c_ref.size());
+    BD_CUDA_CHECK(cudaMemcpyAsync(c_gpu16.data(), d_C, c_gpu16.size() * sizeof(__half),
+                                  cudaMemcpyDeviceToHost, ctx.stream_compute()));
+    ctx.sync_compute();
+    std::vector<float> c_gpu(c_ref.size());
+    for (size_t i = 0; i < c_gpu.size(); ++i) c_gpu[i] = __half2float(c_gpu16[i]);
+
+    const float err = MaxAbsErr(c_ref, c_gpu);
+    std::cout << "[Parity] NVFP4 GEMM (M=" << M << ", N=" << N << ", K=" << K
+              << ") max_abs_err = " << err << "\n";
+    BD_VERIFY(err < 1e-2f, "NVFP4 GEMM exceeded 1e-2 error tolerance");
   }
 
   // ==========================================================================

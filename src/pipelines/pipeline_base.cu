@@ -7,6 +7,7 @@
 #include "betterdiff/cuda/kernels_quant.cuh"
 #include "betterdiff/cuda/kernels_vae.cuh"
 #include "betterdiff/pipelines/flux_pipeline.hpp"
+#include "betterdiff/pipelines/krea2_pipeline.hpp"
 #include "betterdiff/pipelines/qwen_image_pipeline.hpp"
 #include "betterdiff/pipelines/sd3_pipeline.hpp"
 #include "betterdiff/pipelines/sdxl_sd15_pipeline.hpp"
@@ -433,7 +434,8 @@ GenerationResult PipelineBase::execute(formats::ModelTensorStore& store,
       prompt_cache_.insert(cache_key, cond);
     }
 
-    if (!eff_req.init_image_rgb8.empty() && arch() != formats::ModelArch::WAN_2_1) {
+    if (!eff_req.init_image_rgb8.empty() && arch() != formats::ModelArch::WAN_2_1 &&
+        arch() != formats::ModelArch::KREA_2) {
       vram_.reset_stage();
       pinned_.reset();
       int enc_c = 4, enc_h = res.height / 8, enc_w = res.width / 8;
@@ -2245,6 +2247,8 @@ std::unique_ptr<PipelineBase> CreatePipelineForArch(formats::ModelArch arch,
       return std::make_unique<Sd3Pipeline>(ctx, vram, pinned);
     case formats::ModelArch::WAN_2_1:
       return std::make_unique<WanPipeline>(ctx, vram, pinned);
+    case formats::ModelArch::KREA_2:
+      return std::make_unique<Krea2Pipeline>(ctx, vram, pinned);
     case formats::ModelArch::SDXL:
     case formats::ModelArch::SD1_5:
     default:

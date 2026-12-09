@@ -39,6 +39,7 @@ TypeTraits GetWeightTypeTraits(WeightDType dtype) noexcept {
     case WeightDType::Q8_K: return {256, 292, "Q8_K"};
     case WeightDType::I8: return {1, 1, "I8"};
     case WeightDType::U8: return {1, 1, "U8"};
+    case WeightDType::NVFP4: return {16, 9, "NVFP4"};
     case WeightDType::I16: return {1, 2, "I16"};
     case WeightDType::I32: return {1, 4, "I32"};
     case WeightDType::I64: return {1, 8, "I64"};

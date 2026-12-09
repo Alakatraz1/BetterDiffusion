@@ -38,4 +38,11 @@ class WanPipeline final : public PipelineBase {
   tokenizers::SpmTokenizer umt5_tokenizer_;
 };
 
+// Shared 16-ch Wan 2.1 Causal Conv3D VAE Decoder (chunked temporal cache + tiled spatial decode).
+// Decodes [lat_c=16, T_lat, lat_h, lat_w] latents into 1 or more RGB8 frames cleanly within <= 600 MB VRAM.
+void DecodeWan21VaeLatents(cuda::CudaContext& ctx, core::VramArena& vram,
+                           core::PinnedHostArena& pinned, const std::string& vae_file,
+                           const std::vector<float>& host_latents, int lat_c, int lat_h, int lat_w,
+                           int num_frames, std::vector<std::vector<uint8_t>>& frames_rgb8_out);
+
 }  // namespace betterdiff::pipelines

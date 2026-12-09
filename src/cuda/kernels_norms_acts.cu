@@ -331,6 +331,50 @@ __global__ void SwigluF16Kernel(const __half* __restrict__ gate, const __half* _
   }
 }
 
+__global__ void SigmoidMulF16Kernel(const __half* __restrict__ x, const __half* __restrict__ gate,
+                                    __half* __restrict__ out, int64_t n) {
+  int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < n) {
+    float xv = __half2float(x[idx]);
+    float gv = __half2float(gate[idx]);
+    out[idx] = __float2half(xv / (1.0f + __expf(-gv)));
+  }
+}
+
+__global__ void AdaLnRmsNormF16Kernel(const __half* __restrict__ x, const float* __restrict__ weight,
+                                      const float* __restrict__ scale,
+                                      const float* __restrict__ shift, __half* __restrict__ y,
+                                      int tokens, int channels, float eps) {
+  __shared__ float smem_warp[8];
+  __shared__ float s_rinv;
+
+  const int row = blockIdx.x;
+  const int b = row / tokens;
+  const __half* x_row = x + static_cast<int64_t>(row) * channels;
+  __half* y_row = y + static_cast<int64_t>(row) * channels;
+
+  float sq = 0.0f;
+  for (int c = threadIdx.x; c < channels; c += blockDim.x) {
+    float v = __half2float(x_row[c]);
+    sq += v * v;
+  }
+  float total_sq = BlockReduceSum(sq, smem_warp);
+  if (threadIdx.x == 0) {
+    s_rinv = rsqrtf(total_sq / static_cast<float>(channels) + eps);
+  }
+  __syncthreads();
+
+  const float rinv = s_rinv;
+  const int64_t mod_off = static_cast<int64_t>(b) * channels;
+  for (int c = threadIdx.x; c < channels; c += blockDim.x) {
+    float v = __half2float(x_row[c]) * rinv;
+    if (weight != nullptr) v *= weight[c];
+    if (scale != nullptr) v *= (1.0f + scale[mod_off + c]);
+    if (shift != nullptr) v += shift[mod_off + c];
+    y_row[c] = __float2half(v);
+  }
+}
+
 __global__ void AdaLnGatedAddF16Kernel(const __half* __restrict__ x,
                                        const __half* __restrict__ residual,
                                        const float* __restrict__ gate, __half* __restrict__ out,
@@ -582,6 +626,23 @@ void launch_swiglu_f16(const __half* d_gate, const __half* d_up, __half* d_out, 
                        cudaStream_t stream) {
   if (n <= 0) return;
   SwigluF16Kernel<<<static_cast<int>((n + 255) / 256), 256, 0, stream>>>(d_gate, d_up, d_out, n);
+  BD_CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_sigmoid_mul_f16(const __half* d_x, const __half* d_gate, __half* d_out, int64_t n,
+                            cudaStream_t stream) {
+  if (n <= 0) return;
+  SigmoidMulF16Kernel<<<static_cast<int>((n + 255) / 256), 256, 0, stream>>>(d_x, d_gate, d_out, n);
+  BD_CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_adaln_rmsnorm_f16(const __half* d_x, const float* d_norm_w, const float* d_scale,
+                              const float* d_shift, __half* d_y, int batch, int tokens,
+                              int channels, float eps, cudaStream_t stream) {
+  const int rows = batch * tokens;
+  if (rows <= 0 || channels <= 0) return;
+  AdaLnRmsNormF16Kernel<<<rows, 256, 0, stream>>>(d_x, d_norm_w, d_scale, d_shift, d_y, tokens,
+                                                  channels, eps);
   BD_CUDA_CHECK(cudaGetLastError());
 }
 

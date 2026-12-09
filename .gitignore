@@ -13,6 +13,8 @@ lib/
 /text_encoders/
 models/checkpoints/*
 !models/checkpoints/.gitkeep
+models/video/*
+!models/video/.gitkeep
 models/loras/*
 !models/loras/.gitkeep
 models/vae/*
@@ -27,6 +29,7 @@ models/encoders/*
 *.bin
 *.onnx
 *.bdq
+*.model
 
 # Generated outputs & caches
 outputs/

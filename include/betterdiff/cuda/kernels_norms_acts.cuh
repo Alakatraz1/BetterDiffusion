@@ -63,6 +63,11 @@ void launch_geglu_f16(const __half* d_proj_2x, __half* d_out, int rows, int hidd
                       cudaStream_t stream);
 void launch_swiglu_f16(const __half* d_gate, const __half* d_up, __half* d_out, int64_t n,
                        cudaStream_t stream);
+void launch_sigmoid_mul_f16(const __half* d_x, const __half* d_gate, __half* d_out, int64_t n,
+                            cudaStream_t stream);
+void launch_adaln_rmsnorm_f16(const __half* d_x, const float* d_norm_w, const float* d_scale,
+                              const float* d_shift, __half* d_y, int batch, int tokens,
+                              int channels, float eps, cudaStream_t stream);
 
 // Residual & AdaLN Gate: out[b, t, c] = x[b, t, c] + gate[b, c] * residual[b, t, c]
 void launch_adaln_gated_add_f16(const __half* d_x, const __half* d_residual, const float* d_gate,

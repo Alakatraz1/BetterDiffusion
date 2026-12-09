@@ -85,6 +85,12 @@ void QuantizeRowFp8E4M3(const float* src, uint8_t* dst, int64_t k);
 
 void DequantizeRowCpu(const void* src, formats::WeightDType dtype, float* dst, int64_t k);
 
+// NVFP4 (FP4 E2M1 packed hi=even, lo=odd + swizzled FP8-E4M3 block-16 scales + FP32 weight_scale_2):
+void UnswizzleNvfp4BlockScalesCpu(const uint8_t* swizzled, uint8_t* dst_row_major, int64_t num_rows,
+                                  int64_t num_col_blocks);
+void DequantizeNvfp4Cpu(const uint8_t* planar_nvfp4, float scale_2, float* dst, int64_t N,
+                        int64_t K);
+
 // GPU Dequantize-to-FP16 / FP32 helper (when needed for small 1D vectors/biases/norms).
 void launch_dequantize_to_fp32(const void* d_src, formats::WeightDType src_dtype, float* d_dst,
                                int64_t numel, cudaStream_t stream);

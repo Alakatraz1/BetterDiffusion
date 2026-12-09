@@ -3,220 +3,719 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>BetterDiffusion Studio — Hardware-Native C++20/CUDA Engine</title>
+  <title>BetterDiffusion v3.0 Studio — Hardware-Native C++20/CUDA</title>
   <style>
     :root {
-      --bg-root: #0b0e14;
-      --bg-panel: #121722;
-      --bg-card: #181f2e;
-      --bg-input: #0e131d;
-      --border: #253047;
-      --border-focus: #ff7b29;
+      --bg-root: #090c12;
+      --bg-panel: #0f141e;
+      --bg-surface: #141b28;
+      --bg-card: #182030;
+      --bg-input: #0b0f18;
+      --border: #232e44;
+      --border-subtle: #1b2436;
       --accent: #ff7b29;
-      --accent-hover: #ff924d;
+      --accent-2: #ff5500;
+      --accent-soft: rgba(255, 123, 41, 0.14);
+      --video-accent: #8b5cf6;
+      --video-accent-2: #ec4899;
+      --video-soft: rgba(139, 92, 246, 0.15);
+      --active-accent: var(--accent);
+      --active-accent-2: var(--accent-2);
+      --active-soft: var(--accent-soft);
+      --success: #2cb67d;
+      --warn: #f5a524;
       --danger: #e5484d;
-      --success: #30a46c;
-      --text: #e6edf3;
-      --text-dim: #8b9bb4;
+      --text: #edf2f7;
+      --text-muted: #a6b4cc;
+      --text-dim: #74849f;
       --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
       --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      --radius: 10px;
+      --radius-sm: 6px;
     }
+
+    body.studio-video {
+      --active-accent: var(--video-accent);
+      --active-accent-2: var(--video-accent-2);
+      --active-soft: var(--video-soft);
+    }
+
     * { box-sizing: border-box; margin: 0; padding: 0; }
-    body {
+
+    html, body {
       background: var(--bg-root);
       color: var(--text);
       font-family: var(--sans);
-      font-size: 13px;
-      min-height: 100vh;
-      display: flex;
-      flex-direction: column;
+      font-size: 12.5px;
+      line-height: 1.4;
+      -webkit-font-smoothing: antialiased;
     }
+
+    @media (min-width: 980px) {
+      body { height: 100vh; overflow: hidden; display: flex; flex-direction: column; }
+    }
+    @media (max-width: 979px) {
+      body { min-height: 100vh; display: flex; flex-direction: column; }
+    }
+
+    /* Subtle Scrollbars */
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: #263249; border-radius: 999px; }
+    ::-webkit-scrollbar-thumb:hover { background: #344463; }
+
+    /* Top Header (Compact 52px Studio Bar) */
     header.topbar {
       background: var(--bg-panel);
       border-bottom: 1px solid var(--border);
-      padding: 10px 18px;
+      padding: 8px 16px;
+      min-height: 52px;
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 14px;
+      gap: 12px;
       flex-wrap: wrap;
+      flex-shrink: 0;
+      z-index: 10;
     }
+
+    .brand-group {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
     .brand {
       display: flex;
       align-items: center;
-      gap: 10px;
+      gap: 8px;
       font-weight: 700;
-      font-size: 15px;
-      letter-spacing: 0.2px;
+      font-size: 14.5px;
+      letter-spacing: -0.2px;
+      white-space: nowrap;
     }
-    .brand-badge {
-      background: linear-gradient(135deg, #ff7b29, #ff4d00);
-      color: #fff;
-      font-size: 10px;
+
+    .brand-mark {
+      width: 24px;
+      height: 24px;
+      border-radius: 6px;
+      background: linear-gradient(135deg, var(--active-accent), var(--active-accent-2));
+      display: grid;
+      place-items: center;
+      box-shadow: 0 2px 10px rgba(255, 123, 41, 0.25);
+      flex-shrink: 0;
+    }
+    body.studio-video .brand-mark {
+      box-shadow: 0 2px 10px rgba(139, 92, 246, 0.3);
+    }
+
+    .brand-ver {
       font-family: var(--mono);
-      padding: 2px 7px;
-      border-radius: 4px;
+      font-size: 10px;
       font-weight: 700;
+      padding: 1px 6px;
+      border-radius: 4px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      color: var(--text-muted);
     }
-    .ckpt-controls {
+
+    /* Primary Image / Video Studio Switcher */
+    .studio-switcher {
+      display: inline-flex;
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 3px;
+      gap: 3px;
+    }
+
+    .studio-tab {
+      border: none;
+      background: transparent;
+      color: var(--text-dim);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 600;
+      padding: 5px 11px;
+      border-radius: 6px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: all 0.15s ease;
+      white-space: nowrap;
+    }
+
+    .studio-tab:hover { color: var(--text); }
+    .studio-tab.active {
+      background: var(--active-soft);
+      color: var(--text);
+      box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+    }
+    .studio-tab[data-studio="image"].active {
+      color: #ffb07a;
+      box-shadow: inset 0 0 0 1px rgba(255, 123, 41, 0.45);
+    }
+    .studio-tab[data-studio="video"].active {
+      color: #c4b5fd;
+      box-shadow: inset 0 0 0 1px rgba(139, 92, 246, 0.5);
+    }
+
+    .studio-count {
+      font-family: var(--mono);
+      font-size: 10px;
+      padding: 0 5px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.07);
+      color: var(--text-muted);
+    }
+
+    /* Hardware Telemetry Strip */
+    .telemetry-strip {
       display: flex;
       align-items: center;
-      gap: 8px;
-      flex: 1;
-      max-width: 580px;
+      gap: 10px;
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 4px 12px;
+      font-family: var(--mono);
+      font-size: 11px;
+      font-variant-numeric: tabular-nums;
+      color: var(--text-muted);
+      flex-wrap: wrap;
     }
+
+    .ws-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--success);
+      box-shadow: 0 0 7px var(--success);
+      flex-shrink: 0;
+    }
+    .ws-dot.offline { background: var(--danger); box-shadow: none; }
+
+    .gpu-label {
+      color: var(--text);
+      font-weight: 600;
+      max-width: 220px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    input[type="file"]::file-selector-button {
+      background: var(--bg-card);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 4px 9px;
+      margin-right: 8px;
+      font-family: inherit;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    input[type="file"]::file-selector-button:hover {
+      border-color: #3a4c6e;
+      background: #202b40;
+    }
+
+    .vram-meter {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .vram-track {
+      width: 68px;
+      height: 6px;
+      background: #1a2233;
+      border-radius: 999px;
+      overflow: hidden;
+    }
+
+    .vram-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--success);
+      transition: width 0.2s ease, background-color 0.2s ease;
+    }
+    .vram-fill.warn { background: var(--warn); }
+    .vram-fill.crit { background: var(--danger); }
+
+    .tel-sep { color: var(--border); user-select: none; }
+
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    /* Form & Button Primitives */
     select, input[type="text"], input[type="number"], textarea {
       background: var(--bg-input);
       color: var(--text);
       border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 7px 10px;
+      border-radius: var(--radius-sm);
+      padding: 6px 9px;
       font-family: inherit;
-      font-size: 13px;
+      font-size: 12.5px;
       outline: none;
-      transition: border-color 0.15s;
+      transition: border-color 0.15s, box-shadow 0.15s;
+      width: 100%;
     }
-    select:focus, input:focus, textarea:focus { border-color: var(--border-focus); }
-    #modelSelect { flex: 1; min-width: 220px; font-family: var(--mono); font-size: 12px; }
+    select:focus, input:focus, textarea:focus {
+      border-color: var(--active-accent);
+      box-shadow: 0 0 0 2px var(--active-soft);
+    }
+    select { cursor: pointer; }
+
     .btn {
       background: var(--bg-card);
       color: var(--text);
       border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 7px 12px;
+      border-radius: var(--radius-sm);
+      padding: 6px 10px;
       cursor: pointer;
+      font-family: inherit;
       font-weight: 600;
-      font-size: 12px;
-      transition: all 0.15s;
-      white-space: nowrap;
-    }
-    .btn:hover { border-color: var(--text-dim); background: #20293d; }
-    .btn-danger {
-      border-color: rgba(229, 72, 77, 0.45);
-      color: #ff8b8e;
-      background: rgba(229, 72, 77, 0.12);
-    }
-    .btn-danger:hover { background: rgba(229, 72, 77, 0.25); border-color: var(--danger); }
-    .telemetry-pill {
-      font-family: var(--mono);
       font-size: 11.5px;
-      background: #0a0e16;
-      border: 1px solid var(--border);
-      border-radius: 999px;
-      padding: 6px 14px;
-      display: flex;
+      transition: background-color 0.12s, border-color 0.12s, color 0.12s;
+      white-space: nowrap;
+      display: inline-flex;
       align-items: center;
-      gap: 10px;
-      color: #c9d5e8;
+      justify-content: center;
+      gap: 5px;
+      text-decoration: none;
     }
-    .ws-dot {
-      width: 8px;
-      height: 8px;
-      border-radius: 50%;
-      background: var(--success);
-      box-shadow: 0 0 8px var(--success);
+    .btn:hover:not(:disabled) { border-color: #3a4c6e; background: #202b40; }
+    .btn:disabled { opacity: 0.42; cursor: not-allowed; }
+    .btn-sm { padding: 4px 8px; font-size: 11px; }
+    .btn-ghost { background: transparent; border-color: var(--border-subtle); color: var(--text-muted); }
+    .btn-danger {
+      border-color: rgba(229, 72, 77, 0.4);
+      color: #ff9497;
+      background: rgba(229, 72, 77, 0.1);
     }
-    .ws-dot.offline { background: var(--danger); box-shadow: none; }
+    .btn-danger:hover:not(:disabled) {
+      background: rgba(229, 72, 77, 0.22);
+      border-color: var(--danger);
+    }
+
+    /* Main Dual-Pane Workspace with Draggable Splitter */
     main.workspace {
       display: grid;
-      grid-template-columns: minmax(380px, 46%) 1fr;
-      gap: 16px;
-      padding: 16px 18px;
+      grid-template-columns: var(--inspector-w, clamp(460px, 38vw, 560px)) 10px 1fr;
+      gap: 0;
+      padding: 12px 14px;
       flex: 1;
+      min-height: 0;
     }
-    @media (max-width: 980px) {
-      main.workspace { grid-template-columns: 1fr; }
+    @media (max-width: 979px) {
+      main.workspace { grid-template-columns: 1fr; overflow: visible; gap: 10px; }
+      .col-resizer { display: none; }
     }
-    .panel {
-      background: var(--bg-panel);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 15px;
+
+    .col-resizer {
+      position: relative;
+      cursor: col-resize;
+      user-select: none;
+      touch-action: none;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      outline: none;
+    }
+    .col-resizer::after {
+      content: "";
+      width: 4px;
+      height: 44px;
+      border-radius: 999px;
+      background: var(--border);
+      transition: background-color 0.15s ease, height 0.15s ease, box-shadow 0.15s ease;
+    }
+    .col-resizer:hover::after,
+    .col-resizer:focus-visible::after,
+    .col-resizer.dragging::after {
+      background: var(--active-accent);
+      height: 76px;
+      box-shadow: 0 0 10px var(--active-soft);
+    }
+    body.col-resizing {
+      cursor: col-resize !important;
+      user-select: none !important;
+    }
+
+    .inspector-col {
       display: flex;
       flex-direction: column;
-      gap: 13px;
+      gap: 10px;
+      overflow-y: auto;
+      padding-right: 4px;
+      min-height: 0;
     }
-    .field-group { display: flex; flex-direction: column; gap: 5px; }
+
+    .stage-col {
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      min-height: 0;
+    }
+
+    /* Inspector Cards */
+    .card {
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 11px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+
+    .card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .card-title {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.55px;
+      color: var(--text-dim);
+    }
+
+    .field-group { display: flex; flex-direction: column; gap: 4px; }
     .field-label {
       display: flex;
       justify-content: space-between;
-      color: var(--text-dim);
+      align-items: center;
+      color: var(--text-muted);
       font-weight: 600;
-      font-size: 11.5px;
-      text-transform: uppercase;
-      letter-spacing: 0.4px;
+      font-size: 11px;
     }
+    .field-hint {
+      font-family: var(--mono);
+      font-size: 10px;
+      color: var(--text-dim);
+      font-weight: 400;
+    }
+
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; }
+    .grid-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
+
+    /* Model Selector & Capability Badges */
+    #modelSelect {
+      font-family: var(--mono);
+      font-size: 12px;
+      font-weight: 600;
+    }
+
+    .empty-models-box {
+      display: none;
+      background: var(--bg-input);
+      border: 1px dashed var(--border);
+      border-radius: var(--radius-sm);
+      padding: 10px;
+      font-size: 11.5px;
+      color: var(--text-muted);
+      gap: 8px;
+      flex-direction: column;
+    }
+    .empty-models-box.visible { display: flex; }
+
+    .badge-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      align-items: center;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-family: var(--mono);
+      font-size: 10.5px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--text-muted);
+    }
+    .pill-arch { border-color: rgba(255, 123, 41, 0.45); color: #ffb07a; background: rgba(255, 123, 41, 0.12); }
+    .pill-arch.video { border-color: rgba(139, 92, 246, 0.5); color: #c4b5fd; background: rgba(139, 92, 246, 0.14); }
+    .pill-arch.flux { border-color: rgba(56, 189, 248, 0.45); color: #7dd3fc; background: rgba(56, 189, 248, 0.1); }
+    .pill-ok { border-color: rgba(44, 182, 125, 0.45); color: #6ee7b7; background: rgba(44, 182, 125, 0.1); }
+    .pill-warn { border-color: rgba(245, 165, 36, 0.45); color: #fcd34d; background: rgba(245, 165, 36, 0.12); }
+
+    details.companion-drawer {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+      padding: 6px 9px;
+    }
+    details.companion-drawer summary {
+      cursor: pointer;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-muted);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      list-style: none;
+      user-select: none;
+    }
+    details.companion-drawer summary::-webkit-details-marker { display: none; }
+    .companion-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 7px;
+      margin-top: 8px;
+    }
+
+    /* Mode Segmented Bar */
+    .segmented {
+      display: flex;
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 2px;
+      gap: 2px;
+    }
+    .seg-btn {
+      flex: 1;
+      border: none;
+      background: transparent;
+      color: var(--text-dim);
+      font-family: inherit;
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 5px 8px;
+      border-radius: 4px;
+      cursor: pointer;
+      transition: all 0.12s;
+    }
+    .seg-btn:hover { color: var(--text); }
+    .seg-btn.active {
+      background: var(--bg-card);
+      color: var(--active-accent);
+      box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.06);
+    }
+
+    /* Reference Image / Inpaint Canvas */
+    .drop-zone {
+      border: 1px dashed var(--border);
+      background: var(--bg-input);
+      border-radius: var(--radius-sm);
+      padding: 9px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      transition: border-color 0.15s, background-color 0.15s;
+    }
+    .drop-zone.dragover {
+      border-color: var(--active-accent);
+      background: var(--active-soft);
+    }
+    .inpaint-wrap {
+      position: relative;
+      align-self: center;
+      max-width: 100%;
+      display: none;
+      border-radius: 6px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+    }
+    .inpaint-wrap canvas {
+      display: block;
+      max-width: 100%;
+      max-height: 200px;
+    }
+    #maskCanvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      touch-action: none;
+    }
+
+    /* Prompts */
     textarea { resize: vertical; line-height: 1.45; }
-    #posPrompt { min-height: 92px; }
-    #negPrompt { min-height: 58px; }
-    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    #posPrompt { min-height: 78px; }
+    #negPrompt { min-height: 48px; }
+
+    /* Chips & Presets */
+    .chip-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+    .chip-btn {
+      background: var(--bg-surface);
+      color: var(--text-muted);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 4px 8px;
+      font-family: var(--mono);
+      font-size: 10.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.12s;
+    }
+    .chip-btn:hover { border-color: var(--active-accent); color: var(--text); }
+    .chip-btn.active {
+      border-color: var(--active-accent);
+      background: var(--active-soft);
+      color: var(--text);
+    }
+
+    /* Sliders */
     .slider-row {
       display: flex;
       align-items: center;
-      gap: 10px;
+      gap: 8px;
     }
-    .slider-row input[type="range"] { flex: 1; accent-color: var(--accent); cursor: pointer; }
-    .slider-row input[type="number"] { width: 72px; text-align: right; font-family: var(--mono); }
-    .preset-row { display: flex; gap: 6px; margin-top: 2px; }
-    .preset-btn {
+    .slider-row input[type="range"] {
       flex: 1;
-      padding: 4px 8px;
-      font-size: 11px;
-      font-family: var(--mono);
+      accent-color: var(--active-accent);
+      cursor: pointer;
+      height: 4px;
     }
-    .toggles-card {
-      background: var(--bg-card);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 10px 12px;
+    .slider-row input[type="number"] {
+      width: 64px;
+      text-align: right;
+      font-family: var(--mono);
+      padding: 4px 6px;
+      font-size: 12px;
+    }
+
+    .dim-bar {
+      display: grid;
+      grid-template-columns: 1fr auto 1fr;
+      gap: 6px;
+      align-items: end;
+    }
+
+    /* Toggles */
+    .toggle-grid {
       display: flex;
       flex-wrap: wrap;
-      gap: 18px;
+      gap: 10px 14px;
       align-items: center;
     }
     label.toggle {
-      display: flex;
+      display: inline-flex;
       align-items: center;
-      gap: 7px;
+      gap: 6px;
       cursor: pointer;
       font-weight: 600;
+      font-size: 11.5px;
+      color: var(--text-muted);
       user-select: none;
     }
-    label.toggle input { accent-color: var(--accent); width: 15px; height: 15px; }
-    .primary-action {
+    label.toggle:hover { color: var(--text); }
+    label.toggle input {
+      accent-color: var(--active-accent);
+      width: 14px;
+      height: 14px;
+      cursor: pointer;
+    }
+
+    .lora-row {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+    }
+    .lora-row select { flex: 1; font-size: 11.5px; font-family: var(--mono); }
+    .lora-row input[type="number"] { width: 58px; font-family: var(--mono); text-align: right; }
+
+    /* Right Stage Controls */
+    .action-bar {
       display: flex;
       gap: 10px;
+      align-items: stretch;
     }
     #generateBtn {
       flex: 1;
-      background: linear-gradient(180deg, #ff8538, #f26419);
+      background: linear-gradient(135deg, var(--active-accent), var(--active-accent-2));
       color: #fff;
       border: none;
       border-radius: 8px;
-      padding: 13px 18px;
-      font-size: 15px;
+      padding: 11px 16px;
+      font-size: 14px;
       font-weight: 700;
       cursor: pointer;
-      box-shadow: 0 4px 16px rgba(242, 100, 25, 0.28);
+      box-shadow: 0 4px 16px rgba(242, 100, 25, 0.25);
       transition: filter 0.15s, transform 0.05s;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+    }
+    body.studio-video #generateBtn {
+      box-shadow: 0 4px 16px rgba(139, 92, 246, 0.3);
     }
     #generateBtn:hover { filter: brightness(1.08); }
+    #generateBtn:active { transform: translateY(1px); }
     #generateBtn.interrupt-mode {
-      background: linear-gradient(180deg, #e5484d, #c92a2f);
+      background: linear-gradient(135deg, #e5484d, #c92a2f);
       box-shadow: 0 4px 16px rgba(229, 72, 77, 0.35);
     }
+
+    .pipeline-status {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .stage-pills {
+      display: flex;
+      gap: 6px;
+      font-family: var(--mono);
+      font-size: 10.5px;
+    }
+    .stage-pill {
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--bg-input);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-dim);
+      transition: all 0.15s;
+    }
+    .stage-pill.active {
+      border-color: var(--active-accent);
+      color: var(--text);
+      background: var(--active-soft);
+    }
+    .stage-pill.done {
+      border-color: rgba(44, 182, 125, 0.45);
+      color: #6ee7b7;
+    }
+
     .progress-wrap {
       background: var(--bg-input);
       border: 1px solid var(--border);
       border-radius: 6px;
-      height: 24px;
+      height: 22px;
       position: relative;
       overflow: hidden;
     }
     .progress-bar {
       height: 100%;
       width: 0%;
-      background: linear-gradient(90deg, #ff7b29, #ffb347);
+      background: linear-gradient(90deg, var(--active-accent), var(--active-accent-2));
       transition: width 0.12s ease;
     }
     .progress-label {
@@ -228,385 +727,624 @@
       font-family: var(--mono);
       font-size: 11px;
       font-weight: 600;
-      text-shadow: 0 1px 3px rgba(0,0,0,0.9);
+      font-variant-numeric: tabular-nums;
+      text-shadow: 0 1px 3px rgba(0, 0, 0, 0.9);
     }
+
+    /* Viewport */
     .viewport {
-      background: #080b10;
+      background: radial-gradient(circle at center, #0e1420 0%, #07090e 100%);
       border: 1px solid var(--border);
       border-radius: 8px;
-      min-height: 430px;
       flex: 1;
+      min-height: 280px;
       display: flex;
       align-items: center;
       justify-content: center;
       position: relative;
       overflow: hidden;
+      padding: 8px;
     }
-    #previewCanvas {
+
+    #previewCanvas, #outVideo {
       max-width: 100%;
-      max-height: 560px;
+      max-height: 100%;
       object-fit: contain;
-      border-radius: 4px;
-      image-rendering: auto;
+      border-radius: 5px;
+      display: none;
     }
+
     .placeholder-msg {
-      position: absolute;
       color: var(--text-dim);
       font-family: var(--mono);
-      font-size: 12px;
+      font-size: 11.5px;
       text-align: center;
+      max-width: 440px;
+      line-height: 1.65;
+      padding: 16px;
       pointer-events: none;
     }
+    .placeholder-msg strong { color: var(--text-muted); }
+
     .toolbar-row {
       display: flex;
-      gap: 8px;
       justify-content: space-between;
       align-items: center;
+      gap: 8px;
       flex-wrap: wrap;
     }
-    .meta-box {
+
+    .perf-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    details.meta-drawer {
       background: var(--bg-input);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 8px 10px;
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+      padding: 6px 10px;
+    }
+    details.meta-drawer summary {
+      cursor: pointer;
       font-family: var(--mono);
       font-size: 11px;
       color: var(--text-dim);
-      min-height: 40px;
+      user-select: none;
+    }
+    .meta-box {
+      margin-top: 6px;
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--text-muted);
       white-space: pre-wrap;
       word-break: break-word;
+      max-height: 90px;
+      overflow-y: auto;
+    }
+
+    /* Separated Gallery Strip */
+    .gallery-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      color: var(--text-dim);
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.45px;
     }
     .gallery-strip {
       display: flex;
       gap: 8px;
       overflow-x: auto;
-      padding-top: 4px;
-      min-height: 68px;
+      padding: 2px 0;
+      min-height: 62px;
+      align-items: center;
     }
-    .gallery-thumb {
-      width: 64px;
-      height: 64px;
-      border-radius: 6px;
-      border: 2px solid var(--border);
-      object-fit: cover;
-      cursor: pointer;
+    .gallery-item {
+      position: relative;
+      width: 58px;
+      height: 58px;
       flex-shrink: 0;
+      border-radius: 6px;
+      overflow: hidden;
+      border: 2px solid var(--border);
+      cursor: pointer;
+      background: var(--bg-input);
+      transition: border-color 0.12s, transform 0.12s;
     }
-    .gallery-thumb.active { border-color: var(--accent); }
-    .mode-tabs { display: flex; gap: 6px; }
-    .tab-btn { flex: 1; text-align: center; }
-    .tab-btn.active { border-color: var(--accent); color: var(--accent); background: rgba(255,123,41,0.12); }
-    .img2img-box {
-      display: none; flex-direction: column; gap: 8px;
-      background: var(--bg-card); border: 1px dashed var(--border); border-radius: 8px; padding: 10px;
+    .gallery-item:hover { transform: translateY(-1px); border-color: #465a80; }
+    .gallery-item.active { border-color: var(--active-accent); }
+    .gallery-item img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .gallery-badge {
+      position: absolute;
+      bottom: 2px;
+      right: 2px;
+      background: rgba(9, 12, 18, 0.85);
+      color: #fff;
+      font-family: var(--mono);
+      font-size: 8.5px;
+      padding: 1px 4px;
+      border-radius: 3px;
     }
-    .img2img-box.visible { display: flex; }
-    .inpaint-wrap { position: relative; max-width: 100%; align-self: center; display: none; }
-    .inpaint-wrap canvas { max-width: 100%; max-height: 220px; border-radius: 6px; display: block; }
-    #maskCanvas { position: absolute; inset: 0; width: 100%; height: 100%; cursor: crosshair; }
-    .lora-row { display: flex; gap: 8px; align-items: center; margin-top: 4px; }
-    .lora-row select { flex: 1; font-size: 12px; }
-    .lora-row input[type="number"] { width: 64px; font-family: var(--mono); }
+    .gallery-empty {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--text-dim);
+    }
+
+    .hint-banner {
+      display: none;
+      padding: 6px 9px;
+      border-radius: var(--radius-sm);
+      background: rgba(245, 165, 36, 0.1);
+      border: 1px solid rgba(245, 165, 36, 0.35);
+      color: #fcd34d;
+      font-size: 11px;
+    }
+    .hint-banner.visible { display: block; }
+    details.unsupported-box {
+      display: none;
+      background: rgba(245, 165, 36, 0.08);
+      border: 1px solid rgba(245, 165, 36, 0.35);
+      border-radius: var(--radius-sm);
+      padding: 6px 9px;
+      font-size: 11px;
+      color: #fcd34d;
+    }
+    details.unsupported-box.visible { display: block; }
+    details.unsupported-box summary {
+      cursor: pointer;
+      font-weight: 600;
+      user-select: none;
+    }
+    .unsupported-list {
+      margin-top: 6px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      color: var(--text-muted);
+      font-family: var(--mono);
+      font-size: 10.5px;
+    }
+    .unsupported-item {
+      padding: 5px 7px;
+      border-radius: 4px;
+      background: rgba(9, 12, 18, 0.65);
+      border: 1px solid var(--border-subtle);
+    }
+    .is-hidden { display: none !important; }
   </style>
 </head>
-<body>
+<body class="studio-image">
   <header class="topbar">
-    <div class="brand">
-      <span>BetterDiffusion</span>
-      <span class="brand-badge">C++20 / CUDA</span>
+    <div class="brand-group">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+          </svg>
+        </div>
+        <span>BetterDiffusion</span>
+        <span class="brand-ver">v3.0</span>
+      </div>
+
+      <div class="studio-switcher" role="tablist" aria-label="Studio Mode">
+        <button class="studio-tab active" data-studio="image" role="tab" aria-selected="true">
+          <span>Image Studio</span>
+          <span class="studio-count" id="imgModelCount">0</span>
+        </button>
+        <button class="studio-tab" data-studio="video" role="tab" aria-selected="false">
+          <span>Video Studio</span>
+          <span class="studio-count" id="vidModelCount">0</span>
+        </button>
+      </div>
     </div>
 
-    <div class="ckpt-controls">
-      <select id="modelSelect" title="Diffusion Checkpoint"></select>
-      <button class="btn" id="refreshModelsBtn" title="Rescan Models Directory">&#x21bb; Refresh</button>
-      <button class="btn" id="clearCacheBtn" title="Delete quantized .bdq SSD cache files (~/.cache/betterdiff)">
-        Clear Cache (0 MB)
-      </button>
-      <button class="btn btn-danger" id="unloadBtn" title="Unmap files & free 100% of VRAM slab">
-        Unload / Purge VRAM
-      </button>
+    <div class="telemetry-strip" id="telemetryStrip">
+      <span class="ws-dot" id="wsDot" title="WebSocket Telemetry"></span>
+      <span class="gpu-label" id="gpuName">Connecting GPU...</span>
+      <span class="tel-sep">|</span>
+      <div class="vram-meter" title="VRAM Used / Total">
+        <span>VRAM</span>
+        <div class="vram-track"><div class="vram-fill" id="vramFill"></div></div>
+        <span id="vramText">0.00/0.00 GB</span>
+      </div>
+      <span class="tel-sep">|</span>
+      <span id="gpuUtilText">GPU: 0%</span>
+      <span class="tel-sep">|</span>
+      <span id="ramText">RAM: --</span>
+      <span class="tel-sep">|</span>
+      <span id="pcieText">PCIe: 0.00 GB/s</span>
+      <span class="tel-sep">|</span>
+      <span id="tempText">--°C</span>
     </div>
 
-    <div class="telemetry-pill" id="telemetryPill">
-      <span class="ws-dot" id="wsDot"></span>
-      <span id="telemetryText">GPU: 0% | VRAM: 0.00 / 0.00 GB | PCIe: 0.00 GB/s | Temp: --°C</span>
+    <div class="header-actions">
+      <button class="btn btn-sm" id="refreshModelsBtn" title="Rescan ./models directory">&#x21bb; Rescan</button>
+      <button class="btn btn-sm" id="clearCacheBtn" title="Clear .bdq quantized SSD cache (~/.cache/betterdiff)">Cache (0 MB)</button>
+      <button class="btn btn-sm btn-danger" id="unloadBtn" title="Unload active model & free 100% VRAM slab">Purge VRAM</button>
     </div>
   </header>
 
   <main class="workspace">
-    <!-- LEFT PANEL: Prompt & Sampling Controls -->
-    <section class="panel">
-      <div class="mode-tabs">
-        <button class="btn tab-btn active" data-mode="txt2img">Txt2Img</button>
-        <button class="btn tab-btn" data-mode="img2img">Img2Img</button>
-        <button class="btn tab-btn" data-mode="inpaint">Inpaint</button>
-        <button class="btn tab-btn" data-mode="video">Video (Wan)</button>
-      </div>
+    <!-- LEFT ADAPTIVE INSPECTOR -->
+    <aside class="inspector-col">
+      <!-- 1. Studio-Filtered Model & Adaptive Companions -->
+      <section class="card">
+        <div class="card-header">
+          <span class="card-title" id="modelCardTitle">Checkpoint Model (Image)</span>
+          <span class="field-hint" id="modelSizeHint"></span>
+        </div>
 
-      <div id="videoBox" style="display:none; padding:10px; border-radius:6px; border:1px dashed var(--border); background:var(--panel-2);">
+        <select id="modelSelect" title="Select active checkpoint for this Studio"></select>
+
+        <div class="empty-models-box" id="emptyModelsBox">
+          <div id="emptyModelsMsg">No compatible checkpoints found in <code>./models/checkpoints/</code>.</div>
+          <div style="display:flex; gap:6px; flex-wrap:wrap;">
+            <button class="btn btn-sm" id="emptyRescanBtn">&#x21bb; Rescan Folder</button>
+            <button class="btn btn-sm" id="emptySwitchStudioBtn">Switch Studio</button>
+          </div>
+        </div>
+
+        <div class="badge-row" id="archBadgeRow">
+          <span class="pill pill-arch" id="archPill">No Model</span>
+          <span class="pill" id="dtypePill">--</span>
+          <span class="pill is-hidden" id="metaFlagsPill"></span>
+          <span class="pill pill-ok is-hidden" id="companionStatusPill">Ready</span>
+        </div>
+
+        <details class="companion-drawer" id="companionDrawer">
+          <summary>
+            <span id="companionSummaryLabel">Companion Models (VAE / Encoders)</span>
+            <span class="field-hint" id="companionDrawerHint">Auto</span>
+          </summary>
+          <div class="companion-grid">
+            <div class="field-group" id="compVaeGroup">
+              <div class="field-label"><span>VAE</span><span class="field-hint" id="vaeStatusHint"></span></div>
+              <select id="vaeSelect"><option value="">Bundled / Auto</option></select>
+            </div>
+            <div class="field-group" id="compT5Group">
+              <div class="field-label"><span id="t5Label">T5-XXL</span><span class="field-hint" id="t5StatusHint"></span></div>
+              <select id="t5Select"><option value="">Bundled / Auto</option></select>
+            </div>
+            <div class="field-group" id="compClipLGroup">
+              <div class="field-label"><span>CLIP-L</span><span class="field-hint" id="clipLStatusHint"></span></div>
+              <select id="clipLSelect"><option value="">Bundled / Auto</option></select>
+            </div>
+            <div class="field-group" id="compClipGGroup">
+              <div class="field-label"><span>CLIP-G</span><span class="field-hint" id="clipGStatusHint"></span></div>
+              <select id="clipGSelect"><option value="">Bundled / Auto</option></select>
+            </div>
+            <div class="field-group" id="compQwenGroup">
+              <div class="field-label"><span id="qwenLabel">Qwen2.5-VL</span><span class="field-hint" id="qwenStatusHint"></span></div>
+              <select id="qwenVlSelect"><option value="">Bundled / Auto</option></select>
+            </div>
+          </div>
+        </details>
+
+        <details class="unsupported-box" id="unsupportedBox">
+          <summary id="unsupportedSummary">0 unsupported files skipped</summary>
+          <div class="unsupported-list" id="unsupportedList"></div>
+        </details>
+      </section>
+
+      <!-- 2. Studio-Specific Generation Submode -->
+      <section class="card">
+        <div class="card-header">
+          <span class="card-title">Pipeline Mode</span>
+          <span class="field-hint" id="modeHint">Text to Image</span>
+        </div>
+
+        <div class="segmented" id="imageModeTabs">
+          <button class="seg-btn active" data-mode="txt2img">Txt2Img</button>
+          <button class="seg-btn" data-mode="img2img">Img2Img</button>
+          <button class="seg-btn" data-mode="inpaint">Inpaint</button>
+        </div>
+
+        <div class="segmented is-hidden" id="videoModeTabs">
+          <button class="seg-btn active" data-mode="t2v">Text to Video (T2V)</button>
+          <button class="seg-btn" data-mode="i2v">Image to Video (I2V)</button>
+        </div>
+
+        <div class="hint-banner" id="i2vCompatHint">
+          Loaded Wan checkpoint expects 16-ch T2V latents; I2V conditioning requires a 36-ch Wan I2V checkpoint.
+        </div>
+
+        <!-- Reference Image / Mask Box (Img2Img, Inpaint, Video I2V) -->
+        <div class="drop-zone is-hidden" id="refImageBox">
+          <div class="toolbar-row">
+            <input type="file" id="initFileInput" aria-label="Reference image file" accept="image/png,image/jpeg,image/webp" style="font-size:11px; flex:1; border:none; padding:2px 0; background:transparent;" />
+            <div style="display:flex; gap:5px;">
+              <button class="btn btn-sm" id="useLastOutBtn" title="Load current stage preview as reference image">Use Output</button>
+              <button class="btn btn-sm is-hidden" id="matchSizeBtn" title="Snap WxH to match reference aspect ratio">Match Size</button>
+            </div>
+          </div>
+          <div class="field-hint" id="dropHint">Drop a PNG / JPG / WebP image here or browse above</div>
+          <div class="inpaint-wrap" id="inpaintWrap">
+            <canvas id="initCanvas"></canvas>
+            <canvas id="maskCanvas"></canvas>
+          </div>
+          <div class="grid-2 is-hidden" id="denoiseRow">
+            <div class="field-group" style="grid-column: span 2;">
+              <div class="field-label"><span>Denoise Strength</span><span class="field-hint">0.05 exact · 1.0 full redraw</span></div>
+              <div class="slider-row">
+                <input type="range" id="denoiseRange" min="0.05" max="1" step="0.05" value="0.75" />
+                <input type="number" id="denoiseNum" min="0.05" max="1" step="0.05" value="0.75" />
+              </div>
+            </div>
+          </div>
+          <div class="is-hidden" id="inpaintTools" style="display:flex; flex-direction:column; gap:7px;">
+            <div class="toolbar-row">
+              <div class="segmented" style="width:140px;">
+                <button class="seg-btn active" id="brushToolBtn" type="button">Brush</button>
+                <button class="seg-btn" id="eraserToolBtn" type="button">Eraser</button>
+              </div>
+              <div style="display:flex; gap:5px;">
+                <button class="btn btn-sm" id="undoMaskBtn" type="button">Undo</button>
+                <button class="btn btn-sm" id="clearMaskBtn" type="button">Clear</button>
+              </div>
+            </div>
+            <div class="field-group">
+              <div class="field-label"><span>Brush Radius (px)</span></div>
+              <div class="slider-row">
+                <input type="range" id="brushRange" min="4" max="96" step="2" value="24" />
+                <input type="number" id="brushNum" min="4" max="96" step="2" value="24" />
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3. Prompts -->
+      <section class="card">
+        <div class="card-header">
+          <span class="card-title">Prompts</span>
+          <span class="field-hint">Enter Generate · Shift+Enter Newline</span>
+        </div>
+        <div class="field-group">
+          <textarea id="posPrompt" placeholder="Describe subject, lighting, camera, style..."></textarea>
+        </div>
+        <div class="is-hidden" id="negToggleRow">
+          <button class="btn btn-sm btn-ghost" id="showNegBtn" type="button">+ Negative Prompt (Optional)</button>
+        </div>
+        <div class="field-group" id="negGroup">
+          <div class="field-label">
+            <span>Negative Prompt</span>
+            <button class="btn btn-sm btn-ghost is-hidden" id="hideNegBtn" type="button" style="padding:1px 6px;">Hide</button>
+          </div>
+          <textarea id="negPrompt" placeholder="blurry, watermark, low quality, deformed, artifacts">blurry, low quality, deformed, bad anatomy, extra limbs, text, watermark, signature, ugly, artifacts</textarea>
+        </div>
+      </section>
+
+      <!-- 4. Architecture-Adaptive Quick Recipes -->
+      <section class="card" id="presetsCard">
+        <div class="card-header">
+          <span class="card-title">Recommended Presets</span>
+          <span class="field-hint" id="presetArchHint">Auto</span>
+        </div>
+        <div class="chip-row" id="presetChipRow"></div>
+      </section>
+
+      <!-- 5. Dimensions & Video Timeline -->
+      <section class="card">
+        <div class="card-header">
+          <span class="card-title" id="dimCardTitle">Canvas &amp; Aspect Ratio</span>
+          <button class="btn btn-sm btn-ghost" id="swapDimsBtn" title="Swap Width & Height">&#x21c4; Swap</button>
+        </div>
+
         <div class="grid-2">
           <div class="field-group">
-            <div class="field-label"><span>Frames (1+4k)</span></div>
-            <select id="framesSelect">
-              <option value="17" selected>17 frames (~1.0s)</option>
-              <option value="33">33 frames (~2.0s)</option>
-              <option value="49">49 frames (~3.0s)</option>
-              <option value="81">81 frames (~5.0s)</option>
+            <div class="field-label"><span>Width (px)</span></div>
+            <div class="slider-row">
+              <input type="range" id="widthRange" min="256" max="2048" step="64" value="1024" />
+              <input type="number" id="widthNum" min="256" max="2048" step="16" value="1024" />
+            </div>
+          </div>
+          <div class="field-group">
+            <div class="field-label"><span>Height (px)</span></div>
+            <div class="slider-row">
+              <input type="range" id="heightRange" min="256" max="2048" step="64" value="1024" />
+              <input type="number" id="heightNum" min="256" max="2048" step="16" value="1024" />
+            </div>
+          </div>
+        </div>
+
+        <div class="chip-row" id="resChipRow"></div>
+
+        <!-- Video Timeline Controls (Visible ONLY in Video Studio) -->
+        <div class="is-hidden" id="videoTimelineSection" style="border-top:1px solid var(--border-subtle); padding-top:8px; display:flex; flex-direction:column; gap:8px;">
+          <div class="grid-3">
+            <div class="field-group">
+              <div class="field-label"><span>Frames</span><span class="field-hint" id="vidDurationHint">1.06s</span></div>
+              <select id="framesSelect">
+                <option value="17" selected>17 (1+4×4)</option>
+                <option value="33">33 (1+4×8)</option>
+                <option value="49">49 (1+4×12)</option>
+                <option value="81">81 (1+4×20)</option>
+              </select>
+            </div>
+            <div class="field-group">
+              <div class="field-label"><span>FPS</span></div>
+              <input type="number" id="fpsNum" min="1" max="60" value="16" style="font-family:var(--mono);" />
+            </div>
+            <div class="field-group">
+              <div class="field-label"><span>Flow Shift</span></div>
+              <input type="number" id="shiftNum" min="0.5" max="15" step="0.5" value="5.0" style="font-family:var(--mono);" />
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 6. Sampling, Precision & Fine-Tuning -->
+      <section class="card">
+        <div class="card-header">
+          <span class="card-title">Sampling &amp; Precision</span>
+        </div>
+
+        <div class="grid-2">
+          <div class="field-group">
+            <div class="field-label"><span>Sampler</span></div>
+            <select id="samplerSelect"></select>
+          </div>
+          <div class="field-group">
+            <div class="field-label"><span>VRAM Precision</span></div>
+            <select id="quantSelect" title="Auto-FP8 fits 4 GB VRAM resident with minimal PCIe streaming">
+              <option value="auto">Auto (VRAM-Resident)</option>
+              <option value="fp16">FP16 Exact</option>
+              <option value="fp8">Force FP8_E4M3</option>
+              <option value="q4_k">Force Q4_K (Ultra Low)</option>
             </select>
           </div>
-          <div class="field-group">
-            <div class="field-label"><span>FPS / Flow Shift</span></div>
-            <div class="slider-row">
-              <input type="number" id="fpsNum" min="1" max="60" value="16" title="FPS" />
-              <input type="number" id="shiftNum" min="0.5" max="15" step="0.5" value="5.0" title="FlowMatch Shift" />
-            </div>
-          </div>
         </div>
-        <div class="preset-row" style="margin-top:6px;">
-          <button class="btn preset-btn vid-res-btn" data-w="512" data-h="320">Fast (512×320)</button>
-          <button class="btn preset-btn vid-res-btn" data-w="832" data-h="480">HD (832×480)</button>
-          <button class="btn preset-btn vid-res-btn" data-w="448" data-h="256">Draft (448×256)</button>
-        </div>
-      </div>
 
-      <div class="img2img-box" id="img2imgBox">
-        <div class="toolbar-row">
-          <input type="file" id="initFileInput" accept="image/png" style="font-size:11px;" />
-          <button class="btn" id="clearMaskBtn" style="display:none;">Clear Mask</button>
-        </div>
-        <div class="inpaint-wrap" id="inpaintWrap">
-          <canvas id="initCanvas"></canvas>
-          <canvas id="maskCanvas"></canvas>
-        </div>
         <div class="grid-2">
           <div class="field-group">
-            <div class="field-label"><span>Denoise Strength</span></div>
+            <div class="field-label"><span>Steps</span></div>
             <div class="slider-row">
-              <input type="range" id="denoiseRange" min="0.05" max="1" step="0.05" value="0.75" />
-              <input type="number" id="denoiseNum" min="0.05" max="1" step="0.05" value="0.75" />
+              <input type="range" id="stepsRange" min="1" max="80" value="20" />
+              <input type="number" id="stepsNum" min="1" max="150" value="20" />
             </div>
           </div>
-          <div class="field-group" id="brushGroup" style="display:none;">
-            <div class="field-label"><span>Brush Radius (px)</span></div>
+          <div class="field-group">
+            <div class="field-label"><span id="cfgLabel">CFG Scale</span></div>
             <div class="slider-row">
-              <input type="range" id="brushRange" min="4" max="80" step="2" value="24" />
-              <input type="number" id="brushNum" min="4" max="80" step="2" value="24" />
+              <input type="range" id="cfgRange" min="0" max="20" step="0.5" value="7.0" />
+              <input type="number" id="cfgNum" min="0" max="30" step="0.5" value="7.0" />
             </div>
           </div>
         </div>
-      </div>
 
-      <div class="field-group">
-        <div class="field-label">
-          <span>Positive Prompt</span>
-          <span>Enter to Generate · Shift+Enter for Newline</span>
-        </div>
-        <textarea id="posPrompt" placeholder="masterpiece, cinematic alpine valley at golden hour, volumetric light, crisp details"></textarea>
-      </div>
-
-      <div class="field-group">
-        <div class="field-label"><span>Negative Prompt</span></div>
-        <textarea id="negPrompt" placeholder="blurry, watermark, low quality, deformed, artifacts">blurry, low quality, deformed, bad anatomy, extra limbs, text, watermark, signature, ugly, artifacts</textarea>
-      </div>
-
-      <div class="grid-2">
-        <div class="field-group">
-          <div class="field-label"><span>Sampler</span></div>
-          <select id="samplerSelect">
-            <option value="Euler">Euler</option>
-            <option value="Euler a">Euler a</option>
-            <option value="DPM++ 2M Karras" selected>DPM++ 2M Karras</option>
-            <option value="DPM++ 2M SDE">DPM++ 2M SDE</option>
-            <option value="UniPC">UniPC</option>
-            <option value="FlowMatch Euler">FlowMatch Euler</option>
-            <option value="LCM">LCM</option>
-          </select>
-        </div>
-        <div class="field-group">
-          <div class="field-label"><span>Quantization / Precision</span></div>
-          <select id="quantSelect" title="Auto-FP8 fits full SDXL 6.94GB inside 4GB VRAM with 0 PCIe streaming">
-            <option value="auto">Auto (VRAM-Resident FP8)</option>
-            <option value="fp16">FP16 Exact</option>
-            <option value="fp8">Force FP8_E4M3</option>
-            <option value="q4_k">Force Q4_K (Ultra Low-VRAM)</option>
-          </select>
-        </div>
-      </div>
-
-      <div class="grid-2">
-        <div class="field-group">
-          <div class="field-label"><span>Sampling Steps</span></div>
-          <div class="slider-row">
-            <input type="range" id="stepsRange" min="1" max="80" value="20" />
-            <input type="number" id="stepsNum" min="1" max="150" value="20" />
-          </div>
-        </div>
-        <div class="field-group">
-          <div class="field-label"><span>CFG Scale</span></div>
-          <div class="slider-row">
-            <input type="range" id="cfgRange" min="1" max="20" step="0.5" value="7.0" />
-            <input type="number" id="cfgNum" min="1" max="30" step="0.5" value="7.0" />
-          </div>
-        </div>
-      </div>
-
-      <div class="grid-2">
         <div class="field-group">
           <div class="field-label"><span>Seed (-1 = Random)</span></div>
-          <div class="slider-row">
-            <input type="number" id="seedInput" value="-1" style="flex:1; text-align:left;" />
-            <button class="btn" id="randSeedBtn" title="Random Seed (-1)">🎲</button>
-            <button class="btn" id="reuseSeedBtn" title="Reuse Last Resolved Seed">♻</button>
+          <div style="display:flex; gap:6px;">
+            <input type="number" id="seedInput" value="-1" style="flex:1; font-family:var(--mono);" />
+            <button class="btn btn-sm" id="randSeedBtn" title="Reset Seed to Random (-1)">&#x1f3b2; Random</button>
+            <button class="btn btn-sm" id="reuseSeedBtn" title="Reuse Last Resolved Seed">&#x267b; Reuse</button>
           </div>
         </div>
-        <div class="field-group">
-          <div class="field-label"><span>Presets</span></div>
-          <div class="preset-row" style="margin-top:0;">
-            <button class="btn preset-btn" id="turboPresetBtn" title="4-Step Distilled Lightning/Turbo Speed Preset">⚡ 4-Step Turbo</button>
-            <button class="btn preset-btn" id="sdxlPresetBtn" title="SDXL Quality Preset">✨ SDXL 1024</button>
+
+        <!-- Architecture Fine-Tuning (Hidden for FLUX/Qwen/Wan) -->
+        <div class="grid-2" id="fineTuneRow" style="border-top:1px solid var(--border-subtle); padding-top:8px;">
+          <div class="field-group" id="clipSkipGroup">
+            <div class="field-label"><span>CLIP Skip</span></div>
+            <select id="clipSkipSelect">
+              <option value="1">1 (SD 1.5 Standard)</option>
+              <option value="2" selected>2 (SDXL / Pony)</option>
+              <option value="3">3</option>
+              <option value="4">4</option>
+            </select>
+          </div>
+          <div class="field-group" id="predGroup">
+            <div class="field-label"><span>Prediction</span></div>
+            <select id="predSelect">
+              <option value="auto" selected>Auto (Metadata)</option>
+              <option value="eps">Epsilon</option>
+              <option value="v_pred">v-prediction</option>
+            </select>
           </div>
         </div>
-      </div>
+      </section>
 
-      <div class="grid-2">
-        <div class="field-group">
-          <div class="field-label"><span>Width (px)</span></div>
-          <div class="slider-row">
-            <input type="range" id="widthRange" min="256" max="2048" step="64" value="512" />
-            <input type="number" id="widthNum" min="256" max="2048" step="64" value="512" />
-          </div>
+      <!-- 7. Acceleration & Quality Toggles -->
+      <section class="card">
+        <div class="card-header">
+          <span class="card-title">Acceleration &amp; Quality</span>
         </div>
-        <div class="field-group">
-          <div class="field-label"><span>Height (px)</span></div>
-          <div class="slider-row">
-            <input type="range" id="heightRange" min="256" max="2048" step="64" value="512" />
-            <input type="number" id="heightNum" min="256" max="2048" step="64" value="512" />
-          </div>
+        <div class="toggle-grid">
+          <label class="toggle" title="Adaptive Residual L1 Step-Skipping (~35-45% speedup)">
+            <input type="checkbox" id="teaCacheToggle" />
+            <span>TeaCache</span>
+          </label>
+          <label class="toggle" title="Drop uncond batch on final 25% steps (~1.3x speedup)">
+            <input type="checkbox" id="cfgZeroToggle" />
+            <span>CFG-Zero Late</span>
+          </label>
+          <label class="toggle" id="ztsnrWrap" title="Zero-Terminal-SNR (Illustrious / NoobAI v-pred)">
+            <input type="checkbox" id="ztsnrToggle" />
+            <span>Zero-SNR</span>
+          </label>
+          <label class="toggle" id="hiresWrap" title="2-Pass Crisp Pixel+Latent Upscaling">
+            <input type="checkbox" id="hiresToggle" />
+            <span>Hires.Fix</span>
+          </label>
+          <label class="toggle" title="Stream live latent previews over WebSocket">
+            <input type="checkbox" id="livePreviewToggle" checked />
+            <span>Live Preview</span>
+          </label>
         </div>
-      </div>
 
-      <div class="preset-row">
-        <button class="btn preset-btn res-btn" data-w="512" data-h="512">1:1 (512×512)</button>
-        <button class="btn preset-btn res-btn" data-w="1024" data-h="1024">1:1 (1024×1024)</button>
-        <button class="btn preset-btn res-btn" data-w="1024" data-h="576">16:9 (1024×576)</button>
-        <button class="btn preset-btn res-btn" data-w="576" data-h="1024">9:16 (576×1024)</button>
-      </div>
-
-      <div class="grid-2">
-        <div class="field-group">
-          <div class="field-label"><span>CLIP Skip (Pony=2)</span></div>
-          <select id="clipSkipSelect">
-            <option value="1">1 (SD1.5 Standard)</option>
-            <option value="2" selected>2 (SDXL / Pony Default)</option>
-            <option value="3">3</option>
-            <option value="4">4</option>
-          </select>
-        </div>
-        <div class="field-group">
-          <div class="field-label"><span>Prediction (NoobAI/Illustrious)</span></div>
-          <select id="predSelect">
-            <option value="auto" selected>Auto-Detect (Metadata)</option>
-            <option value="eps">Epsilon (Standard)</option>
-            <option value="v_pred">v-prediction</option>
-          </select>
-        </div>
-      </div>
-
-      <div class="toggles-card">
-        <label class="toggle" title="Adaptive Residual L1 Step-Skipping (~35-45% speedup)">
-          <input type="checkbox" id="teaCacheToggle" />
-          <span>Turbo Cache (TeaCache)</span>
-        </label>
-        <label class="toggle" title="Drop uncond batch on final 25% steps (~1.3x faster)">
-          <input type="checkbox" id="cfgZeroToggle" />
-          <span>CFG-Zero Late</span>
-        </label>
-        <label class="toggle" title="Zero-Terminal-SNR (Illustrious / NoobAI v-pred)">
-          <input type="checkbox" id="ztsnrToggle" />
-          <span>Zero-SNR</span>
-        </label>
-        <label class="toggle" title="2-Pass Crisp Pixel+Latent Upscaling">
-          <input type="checkbox" id="hiresToggle" />
-          <span>Hires.Fix (1.5×)</span>
-        </label>
-        <label class="toggle" title="Stream asynchronous D2H latent previews over WebSocket">
-          <input type="checkbox" id="livePreviewToggle" checked />
-          <span>Live Preview</span>
-        </label>
-      </div>
-
-      <details style="background:var(--panel-2); border:1px solid var(--border); border-radius:6px; padding:8px 10px;">
-        <summary style="cursor:pointer; font-size:11px; text-transform:uppercase; color:var(--text-dim); letter-spacing:0.6px;">
-          Companion Models (VAE / CLIP / T5 / UMT5 / Qwen-VL)
-        </summary>
-        <div class="grid-2" style="margin-top:8px;">
+        <div class="grid-3 is-hidden" id="hiresParamsRow" style="border-top:1px solid var(--border-subtle); padding-top:8px;">
           <div class="field-group">
-            <div class="field-label"><span>VAE (models/vae/)</span></div>
-            <select id="vaeSelect"><option value="">Bundled / Auto</option></select>
+            <div class="field-label"><span>Hires Scale</span></div>
+            <input type="number" id="hiresScaleNum" min="1.2" max="2.5" step="0.1" value="1.5" style="font-family:var(--mono);" />
           </div>
           <div class="field-group">
-            <div class="field-label"><span>T5 / UMT5 (models/encoders/)</span></div>
-            <select id="t5Select"><option value="">Bundled / Auto</option></select>
+            <div class="field-label"><span>Hires Steps</span></div>
+            <input type="number" id="hiresStepsNum" min="2" max="60" value="12" style="font-family:var(--mono);" />
           </div>
           <div class="field-group">
-            <div class="field-label"><span>CLIP-L (encoders/)</span></div>
-            <select id="clipLSelect"><option value="">Bundled / Auto</option></select>
-          </div>
-          <div class="field-group">
-            <div class="field-label"><span>CLIP-G / Qwen-VL</span></div>
-            <select id="clipGSelect"><option value="">Bundled / Auto</option></select>
+            <div class="field-label"><span>Hires Denoise</span></div>
+            <input type="number" id="hiresDenoiseNum" min="0.1" max="0.95" step="0.05" value="0.5" style="font-family:var(--mono);" />
           </div>
         </div>
-      </details>
+      </section>
 
-      <div class="field-group">
-        <div class="field-label">
-          <span>LoRA Stack (Zero-VRAM Host Fusion)</span>
-          <button class="btn" id="addLoraBtn" style="padding:2px 8px; font-size:11px;">+ Add LoRA</button>
+      <!-- 8. LoRA Stack (Image Studio Only) -->
+      <section class="card" id="loraCard">
+        <div class="card-header">
+          <span class="card-title" id="loraCardTitle">LoRA Stack (0 found)</span>
+          <button class="btn btn-sm" id="addLoraBtn" type="button">+ Add LoRA</button>
         </div>
-        <div id="loraStack">
+        <div id="loraStack" style="display:flex; flex-direction:column; gap:6px;">
           <div class="lora-row">
             <select class="lora-sel"><option value="">None</option></select>
-            <input type="number" class="lora-str" min="0" max="2" step="0.05" value="1.0" />
+            <input type="number" class="lora-str" min="-2" max="2" step="0.05" value="1.0" />
           </div>
         </div>
-      </div>
-    </section>
+      </section>
+    </aside>
 
-    <!-- RIGHT PANEL: Generate/Interrupt, Live Latent Canvas, Metadata & Gallery -->
-    <section class="panel">
-      <div class="primary-action">
-        <button id="generateBtn">Generate (Enter)</button>
-      </div>
+    <div class="col-resizer" id="colResizer" role="separator" aria-orientation="vertical" aria-label="Resize controls and output columns" tabindex="0" title="Drag to resize columns · Double-click to reset"></div>
 
-      <div class="progress-wrap">
-        <div class="progress-bar" id="progressBar"></div>
-        <div class="progress-label" id="progressLabel">Idle — Ready</div>
+    <!-- RIGHT STUDIO STAGE -->
+    <section class="stage-col">
+      <div class="action-bar">
+        <button id="generateBtn" type="button">Generate Image (Enter)</button>
       </div>
 
-      <div class="viewport">
-        <div class="placeholder-msg" id="placeholderMsg">
-          Zero-Compute CPU · 3-Stage VRAM Arena · Async PCIe Ping-Pong<br/>
-          Type a prompt and press Enter (drop custom models into ./models/checkpoints/)
+      <div class="pipeline-status">
+        <div class="stage-pills">
+          <span class="stage-pill" id="stage1Pill">1. Prompt Encode</span>
+          <span class="stage-pill" id="stage2Pill">2. DiT / UNet Denoise</span>
+          <span class="stage-pill" id="stage3Pill">3. Tiled VAE Decode</span>
         </div>
-        <canvas id="previewCanvas" width="512" height="512" style="display:none;"></canvas>
-        <video id="outVideo" controls autoplay loop playsinline style="display:none; max-width:100%; max-height:620px; border-radius:4px;"></video>
+        <div class="progress-wrap">
+          <div class="progress-bar" id="progressBar"></div>
+          <div class="progress-label" id="progressLabel">Idle — Ready</div>
+        </div>
+      </div>
+
+      <div class="viewport" id="viewport">
+        <div class="placeholder-msg" id="placeholderMsg">
+          <strong>Image Studio Ready</strong><br/>
+          Zero-Compute CPU · 3-Stage Isolated VRAM Arena · Async PCIe Ping-Pong<br/>
+          Select a checkpoint or press <strong>Enter</strong> to generate.
+        </div>
+        <canvas id="previewCanvas" width="512" height="512"></canvas>
+        <video id="outVideo" controls autoplay loop playsinline></video>
       </div>
 
       <div class="toolbar-row">
-        <div style="display:flex; gap:8px;">
-          <button class="btn" id="downloadBtn" disabled>Download PNG</button>
-          <a class="btn" id="downloadVideoBtn" style="display:none; text-decoration:none;" download="betterdiff_wan21.mp4">Download MP4</a>
-          <button class="btn" id="copyMetaBtn" disabled>Copy Metadata</button>
+        <div style="display:flex; gap:6px; flex-wrap:wrap;">
+          <button class="btn btn-sm" id="downloadBtn" disabled>Download PNG</button>
+          <a class="btn btn-sm is-hidden" id="downloadVideoBtn" download="betterdiff_wan21.mp4">Download MP4</a>
+          <button class="btn btn-sm" id="sendImg2ImgBtn" disabled>→ Img2Img</button>
+          <button class="btn btn-sm" id="sendInpaintBtn" disabled>→ Inpaint</button>
+          <button class="btn btn-sm is-hidden" id="sendI2vBtn" disabled>→ Video I2V</button>
+          <button class="btn btn-sm" id="copyMetaBtn" disabled>Copy Metadata</button>
         </div>
-        <span id="perfSummary" style="font-family:var(--mono); font-size:11.5px; color:var(--text-dim);"></span>
+        <div class="perf-pills" id="perfSummary"></div>
       </div>
 
-      <div class="meta-box" id="metaBox">No generation metadata yet.</div>
+      <details class="meta-drawer" id="metaDrawer">
+        <summary>Generation Parameters &amp; Seed Info</summary>
+        <div class="meta-box" id="metaBox">No generation metadata yet.</div>
+      </details>
 
-      <div class="field-group">
-        <div class="field-label"><span>Session Gallery</span></div>
-        <div class="gallery-strip" id="galleryStrip"></div>
+      <div style="display:flex; flex-direction:column; gap:6px;">
+        <div class="gallery-header">
+          <span id="galleryTitle">Image Session Gallery</span>
+          <span class="field-hint" id="galleryCount">0 items</span>
+        </div>
+        <div class="gallery-strip" id="galleryStrip">
+          <span class="gallery-empty">Generated outputs for this Studio appear here.</span>
+        </div>
       </div>
     </section>
   </main>
@@ -614,101 +1352,918 @@
   <script>
     (() => {
       const $ = (id) => document.getElementById(id);
-      let isGenerating = false;
-      let lastResolvedSeed = -1;
-      let currentImageDataUrl = "";
-      let currentMetadataText = "";
 
-      function bindSliderPair(rangeId, numId) {
-        const r = $(rangeId), n = $(numId);
-        r.addEventListener("input", () => { n.value = r.value; });
-        n.addEventListener("change", () => { r.value = n.value; });
+      // Architecture Capability Profiles (drives adaptive controls, samplers, presets & companions)
+      const ARCH_PROFILES = {
+        "SD1.5": {
+          media: "image", label: "SD 1.5", badgeClass: "", baseRes: 512, dimStep: 64,
+          samplers: ["DPM++ 2M Karras", "DPM++ 2M SDE", "Euler a", "Euler", "UniPC", "LCM"],
+          defaultSampler: "DPM++ 2M Karras", defaultSteps: 25, defaultCfg: 7.0,
+          cfgLabel: "CFG Scale", defaultClipSkip: 1, showClipSkip: true, showPred: true, showZtsnr: true,
+          showNegative: true, showHires: true, showLora: true,
+          companions: ["vae"],
+          resPresets: [[512,512,"1:1 512"],[768,512,"3:2 768"],[512,768,"2:3 768"],[768,768,"1:1 768"]],
+          presets: [
+            { label: "Quality (25s · CFG 7)", steps: 25, cfg: 7.0, sampler: "DPM++ 2M Karras", w: 512, h: 512 },
+            { label: "4-Step LCM/Turbo", steps: 4, cfg: 1.5, sampler: "LCM", w: 512, h: 512 }
+          ]
+        },
+        "SDXL": {
+          media: "image", label: "SDXL", badgeClass: "", baseRes: 1024, dimStep: 64,
+          samplers: ["DPM++ 2M Karras", "DPM++ 2M SDE", "Euler a", "Euler", "UniPC", "LCM"],
+          defaultSampler: "DPM++ 2M Karras", defaultSteps: 22, defaultCfg: 7.0,
+          cfgLabel: "CFG Scale", defaultClipSkip: 2, showClipSkip: true, showPred: true, showZtsnr: true,
+          showNegative: true, showHires: true, showLora: true,
+          companions: ["vae"],
+          resPresets: [[1024,1024,"1:1 1024"],[1152,896,"4:3"],[896,1152,"3:4"],[1024,576,"16:9"],[576,1024,"9:16"]],
+          presets: [
+            { label: "SDXL 1024 Standard", steps: 22, cfg: 7.0, sampler: "DPM++ 2M Karras", w: 1024, h: 1024, clipSkip: 2, pred: "auto", ztsnr: false },
+            { label: "Pony V6 XL (ClipSkip 2)", steps: 25, cfg: 7.0, sampler: "Euler a", w: 1024, h: 1024, clipSkip: 2, pred: "eps", ztsnr: false },
+            { label: "NoobAI / Illustrious v-pred", steps: 24, cfg: 5.5, sampler: "Euler a", w: 1024, h: 1024, clipSkip: 2, pred: "v_pred", ztsnr: true },
+            { label: "4-Step Lightning/Turbo", steps: 4, cfg: 1.8, sampler: "Euler a", w: 1024, h: 1024 }
+          ]
+        },
+        "FLUX.1": {
+          media: "image", label: "FLUX.1", badgeClass: "flux", baseRes: 1024, dimStep: 64,
+          samplers: ["FlowMatch Euler", "Euler"],
+          defaultSampler: "FlowMatch Euler", defaultSteps: 20, defaultCfg: 3.5,
+          cfgLabel: "Guidance", defaultClipSkip: 1, showClipSkip: false, showPred: false, showZtsnr: false,
+          showNegative: false, showHires: true, showLora: true,
+          companions: ["vae", "clipL", "t5"],
+          resPresets: [[1024,1024,"1:1 1024"],[1024,768,"4:3"],[768,1024,"3:4"],[1024,576,"16:9"],[576,1024,"9:16"]],
+          presets: [
+            { label: "FLUX.1 Dev / Krea (20s · G 3.5)", steps: 20, cfg: 3.5, sampler: "FlowMatch Euler", w: 1024, h: 1024 },
+            { label: "FLUX.1 Schnell (4s · G 1.0)", steps: 4, cfg: 1.0, sampler: "FlowMatch Euler", w: 1024, h: 1024 },
+            { label: "Fast Draft (768×768)", steps: 12, cfg: 3.5, sampler: "FlowMatch Euler", w: 768, h: 768 }
+          ]
+        },
+        "FLUX.2": {
+          media: "image", label: "FLUX.2", badgeClass: "flux", baseRes: 1024, dimStep: 64,
+          samplers: ["FlowMatch Euler", "Euler"],
+          defaultSampler: "FlowMatch Euler", defaultSteps: 20, defaultCfg: 3.5,
+          cfgLabel: "Guidance", defaultClipSkip: 1, showClipSkip: false, showPred: false, showZtsnr: false,
+          showNegative: false, showHires: true, showLora: true,
+          companions: ["vae", "clipL", "t5"],
+          resPresets: [[1024,1024,"1:1 1024"],[1024,576,"16:9"],[576,1024,"9:16"]],
+          presets: [
+            { label: "FLUX.2 Standard (20s)", steps: 20, cfg: 3.5, sampler: "FlowMatch Euler", w: 1024, h: 1024 }
+          ]
+        },
+        "SD3.5": {
+          media: "image", label: "SD 3.5", badgeClass: "flux", baseRes: 1024, dimStep: 64,
+          samplers: ["FlowMatch Euler", "DPM++ 2M Karras", "Euler"],
+          defaultSampler: "FlowMatch Euler", defaultSteps: 24, defaultCfg: 4.5,
+          cfgLabel: "CFG Scale", defaultClipSkip: 1, showClipSkip: true, showPred: false, showZtsnr: false,
+          showNegative: true, showHires: true, showLora: true,
+          companions: ["vae", "clipL", "clipG", "t5"],
+          resPresets: [[1024,1024,"1:1 1024"],[1024,576,"16:9"],[576,1024,"9:16"]],
+          presets: [
+            { label: "SD 3.5 Quality (24s · CFG 4.5)", steps: 24, cfg: 4.5, sampler: "FlowMatch Euler", w: 1024, h: 1024 },
+            { label: "SD 3.5 Turbo (8s · CFG 1.5)", steps: 8, cfg: 1.5, sampler: "FlowMatch Euler", w: 1024, h: 1024 }
+          ]
+        },
+        "Qwen-Image": {
+          media: "image", label: "Qwen-Image", badgeClass: "flux", baseRes: 1024, dimStep: 64,
+          samplers: ["FlowMatch Euler", "Euler"],
+          defaultSampler: "FlowMatch Euler", defaultSteps: 20, defaultCfg: 4.0,
+          cfgLabel: "CFG Scale", defaultClipSkip: 1, showClipSkip: false, showPred: false, showZtsnr: false,
+          showNegative: true, showHires: true, showLora: true,
+          companions: ["vae", "qwen"],
+          resPresets: [[1024,1024,"1:1 1024"],[1024,576,"16:9"],[576,1024,"9:16"]],
+          presets: [
+            { label: "Qwen-Image 1024 (20s)", steps: 20, cfg: 4.0, sampler: "FlowMatch Euler", w: 1024, h: 1024 }
+          ]
+        },
+        "Krea-2": {
+          media: "image", label: "Krea-2", badgeClass: "flux", baseRes: 1024, dimStep: 16,
+          samplers: ["FlowMatch Euler"],
+          defaultSampler: "FlowMatch Euler", defaultSteps: 8, defaultCfg: 1.0,
+          cfgLabel: "CFG Scale", defaultClipSkip: 1, showClipSkip: false, showPred: false, showZtsnr: false,
+          showNegative: false, showHires: false, showLora: true,
+          companions: ["vae", "qwen"],
+          resPresets: [[1024,1024,"1:1 1024"],[1152,896,"4:3"],[896,1152,"3:4"],[1280,768,"5:3"],[768,1280,"3:5"],[768,768,"1:1 768"]],
+          presets: [
+            { label: "Krea-2 Turbo (8s · CFG 1.0 · 1024)", steps: 8, cfg: 1.0, sampler: "FlowMatch Euler", w: 1024, h: 1024 },
+            { label: "Krea-2 Turbo Draft (8s · 768)", steps: 8, cfg: 1.0, sampler: "FlowMatch Euler", w: 768, h: 768 },
+            { label: "Krea-2 Raw (28s · CFG 4.5 · 1024)", steps: 28, cfg: 4.5, sampler: "FlowMatch Euler", w: 1024, h: 1024 }
+          ]
+        },
+        "Wan2.1": {
+          media: "video", label: "Wan 2.1", badgeClass: "video", baseRes: 512, dimStep: 16,
+          samplers: ["UniPC", "FlowMatch Euler", "Euler"],
+          defaultSampler: "UniPC", defaultSteps: 20, defaultCfg: 5.0,
+          cfgLabel: "CFG Scale", defaultClipSkip: 1, showClipSkip: false, showPred: false, showZtsnr: false,
+          showNegative: true, showHires: false, showLora: false,
+          companions: ["vae", "t5"],
+          resPresets: [[448,256,"Draft 448×256"],[512,320,"Fast 512×320"],[832,480,"HD 832×480"],[480,832,"Reel 480×832"]],
+          presets: [
+            { label: "HD Crisp (832×480 · UniPC Exact)", steps: 20, cfg: 5.0, sampler: "UniPC", w: 832, h: 480, frames: 17, fps: 16, shift: 5.0, teacache: false, cfgZero: false },
+            { label: "HD Fast (832×480 · TeaCache + CFG-Zero)", steps: 20, cfg: 5.0, sampler: "UniPC", w: 832, h: 480, frames: 17, fps: 16, shift: 5.0, teacache: true, cfgZero: true },
+            { label: "Fast Preview (512×320 · 17f)", steps: 16, cfg: 5.0, sampler: "UniPC", w: 512, h: 320, frames: 17, fps: 16, shift: 3.0, teacache: false, cfgZero: false },
+            { label: "Quick Draft (448×256 · 17f)", steps: 12, cfg: 5.0, sampler: "FlowMatch Euler", w: 448, h: 256, frames: 17, fps: 16, shift: 3.0, teacache: true, cfgZero: true }
+          ]
+        }
+      };
+
+      const STUDIO_DEFAULTS = {
+        image: {
+          model: "", mode: "txt2img",
+          prompt: "",
+          negPrompt: "blurry, low quality, deformed, bad anatomy, extra limbs, text, watermark, signature, ugly, artifacts",
+          width: 1024, height: 1024, steps: 22, cfg: 7.0, sampler: "DPM++ 2M Karras",
+          quant: "auto", seed: -1, clipSkip: 2, pred: "auto", ztsnr: false,
+          teacache: false, cfgZero: false, hires: false, hiresScale: 1.5, hiresSteps: 12, hiresDenoise: 0.5,
+          livePreview: true, denoise: 0.75, showNegOverride: null
+        },
+        video: {
+          model: "", mode: "t2v",
+          prompt: "",
+          negPrompt: "blurry, static, jitter, low quality, deformed, text, watermark, artifacts",
+          width: 832, height: 480, steps: 20, cfg: 5.0, sampler: "UniPC",
+          quant: "auto", seed: -1, clipSkip: 1, pred: "auto", ztsnr: false,
+          frames: 17, fps: 16, shift: 5.0,
+          teacache: false, cfgZero: false, hires: false, hiresScale: 1.5, hiresSteps: 12, hiresDenoise: 0.5,
+          livePreview: true, denoise: 0.75, showNegOverride: null
+        }
+      };
+
+      const clone = (o) => JSON.parse(JSON.stringify(o));
+      let studioState = { image: clone(STUDIO_DEFAULTS.image), video: clone(STUDIO_DEFAULTS.video) };
+      let activeStudio = "image";
+      let catalog = { checkpoints: [], loras: [], vaes: [], encoders: [], defaults: {}, active_model: "" };
+      let isGenerating = false;
+      let negManuallyToggled = { image: false, video: false };
+      let inspectorWidth = null;
+
+      // Separate Output Stage & Galleries per Studio
+      let gallery = { image: [], video: [] };
+      let currentOutput = {
+        image: { imageUrl: "", meta: "", seed: -1, perf: "" },
+        video: { imageUrl: "", videoUrl: "", meta: "", seed: -1, perf: "" }
+      };
+
+      // Init / Inpaint Canvas State (shared canvas, persists visual buffer nicely)
+      let hasInitImg = false;
+      let paintMode = "brush";
+      let painting = false;
+      let maskUndoStack = [];
+
+      // Restore lightweight persisted settings
+      try {
+        const saved = JSON.parse(localStorage.getItem("betterdiff_studio_v3") || "null");
+        if (saved && saved.studioState) {
+          if (saved.studioState.image) Object.assign(studioState.image, saved.studioState.image);
+          if (saved.studioState.video) Object.assign(studioState.video, saved.studioState.video);
+          if (saved.activeStudio === "video" || saved.activeStudio === "image") activeStudio = saved.activeStudio;
+          if (Number.isFinite(saved.inspectorWidth) && saved.inspectorWidth >= 340) {
+            inspectorWidth = saved.inspectorWidth;
+          }
+        }
+      } catch (_) {}
+
+      function persistState() {
+        try {
+          saveControlsToState(activeStudio);
+          localStorage.setItem("betterdiff_studio_v3", JSON.stringify({ activeStudio, studioState, inspectorWidth }));
+        } catch (_) {}
       }
-      bindSliderPair("stepsRange", "stepsNum");
-      bindSliderPair("cfgRange", "cfgNum");
-      bindSliderPair("widthRange", "widthNum");
-      bindSliderPair("heightRange", "heightNum");
-      bindSliderPair("denoiseRange", "denoiseNum");
+
+      function getFilteredModels(studio) {
+        return (catalog.checkpoints || []).filter(m => (m.media_type || (m.arch === "Wan2.1" ? "video" : "image")) === studio);
+      }
+
+      function getSelectedModelMeta() {
+        const path = $("modelSelect").value;
+        return (catalog.checkpoints || []).find(m => m.path === path) || null;
+      }
+
+      function getActiveProfile() {
+        const m = getSelectedModelMeta();
+        if (m && ARCH_PROFILES[m.arch]) return ARCH_PROFILES[m.arch];
+        return activeStudio === "video" ? ARCH_PROFILES["Wan2.1"] : ARCH_PROFILES["SDXL"];
+      }
+
+      function formatMB(mb) {
+        return mb >= 1024 ? `${(mb / 1024).toFixed(2)} GB` : `${Math.round(mb)} MB`;
+      }
+
+      // Bind synchronized range + number pairs
+      function bindSliderPair(rangeId, numId, onChange) {
+        const r = $(rangeId), n = $(numId);
+        r.addEventListener("input", () => { n.value = r.value; if (onChange) onChange(); });
+        n.addEventListener("change", () => {
+          const v = parseFloat(n.value);
+          if (Number.isFinite(v)) r.value = String(v);
+          if (onChange) onChange();
+        });
+      }
+
+      function updateDurationHint() {
+        const f = parseInt($("framesSelect").value, 10) || 17;
+        const fps = Math.max(1, parseInt($("fpsNum").value, 10) || 16);
+        $("vidDurationHint").textContent = `${(f / fps).toFixed(2)}s`;
+      }
+
+      bindSliderPair("stepsRange", "stepsNum", persistState);
+      bindSliderPair("cfgRange", "cfgNum", persistState);
+      bindSliderPair("widthRange", "widthNum", persistState);
+      bindSliderPair("heightRange", "heightNum", persistState);
+      bindSliderPair("denoiseRange", "denoiseNum", persistState);
       bindSliderPair("brushRange", "brushNum");
 
-      let activeMode = "txt2img";
-      let cachedLoras = [];
-      let hasInitImg = false;
+      $("framesSelect").addEventListener("change", () => { updateDurationHint(); persistState(); });
+      $("fpsNum").addEventListener("change", () => { updateDurationHint(); persistState(); });
 
-      document.querySelectorAll(".tab-btn").forEach((btn) => {
+      // Read/Write active studio state <-> DOM
+      function saveControlsToState(studio) {
+        const s = studioState[studio];
+        if (!s) return;
+        if ($("modelSelect").options.length > 0 && $("modelSelect").value) {
+          s.model = $("modelSelect").value;
+        }
+        const activeTab = document.querySelector((studio === "image" ? "#imageModeTabs" : "#videoModeTabs") + " .seg-btn.active");
+        if (activeTab) s.mode = activeTab.dataset.mode;
+        s.prompt = $("posPrompt").value;
+        s.negPrompt = $("negPrompt").value;
+        s.width = parseInt($("widthNum").value, 10) || s.width;
+        s.height = parseInt($("heightNum").value, 10) || s.height;
+        s.steps = parseInt($("stepsNum").value, 10) || s.steps;
+        const cfgVal = parseFloat($("cfgNum").value);
+        s.cfg = Number.isFinite(cfgVal) ? cfgVal : s.cfg;
+        if ($("samplerSelect").value) s.sampler = $("samplerSelect").value;
+        s.quant = $("quantSelect").value;
+        const seedVal = parseInt($("seedInput").value, 10);
+        s.seed = Number.isFinite(seedVal) ? seedVal : -1;
+        s.clipSkip = parseInt($("clipSkipSelect").value, 10) || 1;
+        s.pred = $("predSelect").value;
+        s.ztsnr = $("ztsnrToggle").checked;
+        s.teacache = $("teaCacheToggle").checked;
+        s.cfgZero = $("cfgZeroToggle").checked;
+        s.hires = $("hiresToggle").checked;
+        s.hiresScale = parseFloat($("hiresScaleNum").value) || 1.5;
+        s.hiresSteps = parseInt($("hiresStepsNum").value, 10) || 12;
+        s.hiresDenoise = parseFloat($("hiresDenoiseNum").value) || 0.5;
+        s.livePreview = $("livePreviewToggle").checked;
+        s.denoise = parseFloat($("denoiseNum").value) || 0.75;
+        if (studio === "video") {
+          s.frames = parseInt($("framesSelect").value, 10) || 17;
+          s.fps = parseInt($("fpsNum").value, 10) || 16;
+          s.shift = parseFloat($("shiftNum").value) || 5.0;
+        }
+      }
+
+      function loadStateToControls(studio) {
+        const s = studioState[studio];
+        $("posPrompt").value = s.prompt || "";
+        $("negPrompt").value = s.negPrompt || "";
+        $("widthRange").value = $("widthNum").value = s.width;
+        $("heightRange").value = $("heightNum").value = s.height;
+        $("stepsRange").value = $("stepsNum").value = s.steps;
+        $("cfgRange").value = $("cfgNum").value = s.cfg;
+        $("quantSelect").value = s.quant || "auto";
+        $("seedInput").value = String(s.seed ?? -1);
+        $("clipSkipSelect").value = String(s.clipSkip || 1);
+        $("predSelect").value = s.pred || "auto";
+        $("ztsnrToggle").checked = !!s.ztsnr;
+        $("teaCacheToggle").checked = !!s.teacache;
+        $("cfgZeroToggle").checked = !!s.cfgZero;
+        $("hiresToggle").checked = !!s.hires;
+        $("hiresScaleNum").value = s.hiresScale || 1.5;
+        $("hiresStepsNum").value = s.hiresSteps || 12;
+        $("hiresDenoiseNum").value = s.hiresDenoise || 0.5;
+        $("livePreviewToggle").checked = s.livePreview !== false;
+        $("denoiseRange").value = $("denoiseNum").value = s.denoise || 0.75;
+        if (studio === "video") {
+          $("framesSelect").value = String(s.frames || 17);
+          $("fpsNum").value = String(s.fps || 16);
+          $("shiftNum").value = String(s.shift || 5.0);
+          updateDurationHint();
+        }
+      }
+
+      // Smart companion matching & dropdown population
+      function populateCompanionSelects(models) {
+        const fill = (id, list, filterFn) => {
+          const sel = $(id), prev = sel.value;
+          sel.innerHTML = '<option value="">Bundled / Auto</option>';
+          (list || []).filter(filterFn).forEach(it => {
+            const opt = document.createElement("option");
+            opt.value = it.path;
+            opt.textContent = `${it.filename} (${formatMB(it.size_mb || 0)})`;
+            if (it.path === prev) opt.selected = true;
+            sel.appendChild(opt);
+          });
+        };
+        fill("vaeSelect", models.vaes, () => true);
+        fill("t5Select", models.encoders, e => e.arch === "T5-XXL");
+        fill("clipLSelect", models.encoders, e => e.arch === "CLIP");
+        fill("clipGSelect", models.encoders, e => e.arch === "CLIP");
+        fill("qwenVlSelect", models.encoders, e => e.arch === "Qwen2.5-VL");
+      }
+
+      function autoMatchCompanions(m, prof) {
+        if (!m) return;
+        const defs = catalog.defaults || {};
+        const pickBest = (selEl, keywords, avoidKeywords = []) => {
+          if (selEl.value) return selEl.value;
+          const opts = Array.from(selEl.options).filter(o => o.value !== "");
+          if (opts.length === 0) return "";
+          for (const kw of keywords) {
+            const hit = opts.find(o => {
+              const fn = o.textContent.toLowerCase();
+              return fn.includes(kw) && !avoidKeywords.some(ak => fn.includes(ak));
+            });
+            if (hit) { selEl.value = hit.value; return hit.value; }
+          }
+          if (opts.length === 1) { selEl.value = opts[0].value; return opts[0].value; }
+          return "";
+        };
+
+        // Reset selects only if previous auto-pick conflicts with studio arch
+        const resetIfIncompatible = (selEl, mustNotContain) => {
+          const val = (selEl.value || "").toLowerCase();
+          if (val && mustNotContain.some(k => val.includes(k))) selEl.value = "";
+        };
+        if (m.arch === "Wan2.1") {
+          resetIfIncompatible($("vaeSelect"), ["sdxl", "flux", "ae.s"]);
+          resetIfIncompatible($("t5Select"), ["clip", "umt5_nope"]);
+          if (!m.has_vae && !defs.vae) pickBest($("vaeSelect"), ["wan"]);
+          if (!m.has_t5 && !defs.t5) pickBest($("t5Select"), ["umt5", "t5"]);
+        } else if (m.arch === "Krea-2") {
+          resetIfIncompatible($("vaeSelect"), ["sdxl", "flux", "ae.s"]);
+          if (!m.has_vae && !defs.vae) pickBest($("vaeSelect"), ["wan"]);
+          if (!defs.qwen_vl) pickBest($("qwenVlSelect"), ["qwen3", "qwen"]);
+        } else {
+          resetIfIncompatible($("vaeSelect"), ["wan"]);
+          if (prof.companions.includes("vae") && !m.has_vae && !defs.vae && m.arch !== "SD1.5" && m.arch !== "SDXL") {
+            pickBest($("vaeSelect"), ["ae", m.arch.toLowerCase()], ["wan"]);
+          }
+          if (prof.companions.includes("clipL") && !m.has_clip_l && !defs.clip_l) {
+            pickBest($("clipLSelect"), ["clip_l", "clipl", "clip-l", "t5_nope"]);
+          }
+          if (prof.companions.includes("clipG") && !m.has_clip_g && !defs.clip_g) {
+            pickBest($("clipGSelect"), ["clip_g", "clipg", "clip-g"]);
+          }
+          if (prof.companions.includes("t5") && !m.has_t5 && !defs.t5) {
+            pickBest($("t5Select"), ["t5", "t5xxl"], ["umt5"]);
+          }
+          if (prof.companions.includes("qwen") && !defs.qwen_vl) {
+            pickBest($("qwenVlSelect"), ["qwen"]);
+          }
+        }
+      }
+
+      function refreshCompanionStatus(m, prof) {
+        const map = {
+          vae: $("compVaeGroup"),
+          t5: $("compT5Group"),
+          clipL: $("compClipLGroup"),
+          clipG: $("compClipGGroup"),
+          qwen: $("compQwenGroup")
+        };
+        Object.entries(map).forEach(([k, el]) => {
+          el.classList.toggle("is-hidden", !prof.companions.includes(k));
+        });
+        $("t5Label").textContent = (activeStudio === "video" || (m && m.arch === "Wan2.1")) ? "UMT5-XXL" : "T5-XXL";
+        $("qwenLabel").textContent = (m && m.arch === "Krea-2") ? "Qwen3-VL-4B" : "Qwen2.5-VL";
+
+        if (!m) {
+          $("companionStatusPill").classList.add("is-hidden");
+          return;
+        }
+
+        const defs = catalog.defaults || {};
+        const missing = [];
+        const check = (key, label, bundled, selEl, defVal, hintEl) => {
+          if (!prof.companions.includes(key)) return;
+          if (bundled) {
+            hintEl.textContent = "Bundled";
+          } else if (selEl.value) {
+            hintEl.textContent = "Selected";
+          } else if (defVal) {
+            hintEl.textContent = "CLI Default";
+          } else if (m.arch === "SD1.5" || m.arch === "SDXL") {
+            hintEl.textContent = "Optional";
+          } else {
+            hintEl.textContent = "Needed";
+            missing.push(label);
+          }
+        };
+
+        check("vae", "VAE", m.has_vae, $("vaeSelect"), defs.vae, $("vaeStatusHint"));
+        check("t5", m.arch === "Wan2.1" ? "UMT5" : "T5", m.has_t5, $("t5Select"), defs.t5, $("t5StatusHint"));
+        check("clipL", "CLIP-L", m.has_clip_l, $("clipLSelect"), defs.clip_l, $("clipLStatusHint"));
+        check("clipG", "CLIP-G", m.has_clip_g, $("clipGSelect"), defs.clip_g, $("clipGStatusHint"));
+        check("qwen", "Qwen-VL", false, $("qwenVlSelect"), defs.qwen_vl, $("qwenStatusHint"));
+
+        const pill = $("companionStatusPill");
+        pill.classList.remove("is-hidden", "pill-ok", "pill-warn");
+        if (missing.length > 0) {
+          pill.textContent = `Missing: ${missing.join(", ")}`;
+          pill.classList.add("pill-warn");
+          $("companionDrawer").open = true;
+          $("companionDrawerHint").textContent = `Select in ./models/`;
+        } else {
+          pill.textContent = "Components Ready";
+          pill.classList.add("pill-ok");
+          $("companionDrawerHint").textContent = "Auto-matched";
+        }
+      }
+
+      // Render adaptive UI controls for active studio + architecture
+      function applyAdaptiveUI(applyModelDefaults = false) {
+        const m = getSelectedModelMeta();
+        const prof = getActiveProfile();
+        const s = studioState[activeStudio];
+
+        // 1. Model Header Badges
+        $("modelSizeHint").textContent = m ? formatMB(m.size_mb || 0) : "";
+        const archPill = $("archPill");
+        archPill.className = "pill pill-arch " + (prof.badgeClass || "");
+        if (!m) {
+          archPill.textContent = activeStudio === "video" ? "No Video Model" : "No Image Model";
+          $("dtypePill").textContent = "--";
+          $("metaFlagsPill").classList.add("is-hidden");
+        } else {
+          let label = prof.label;
+          if (m.arch === "FLUX.1") label = m.is_flux_dev ? "FLUX.1 Dev" : "FLUX.1 Schnell/Base";
+          if (m.arch === "Wan2.1") label = m.is_i2v ? "Wan 2.1 I2V (36ch)" : "Wan 2.1 T2V (16ch)";
+          archPill.textContent = label;
+          $("dtypePill").textContent = m.dtype || "--";
+
+          const flags = [];
+          if (m.is_v_pred) flags.push("v-pred");
+          if (m.is_ztsnr) flags.push("Zero-SNR");
+          if (m.has_vae) flags.push("Bundled VAE");
+          if (flags.length > 0) {
+            $("metaFlagsPill").textContent = flags.join(" · ");
+            $("metaFlagsPill").classList.remove("is-hidden");
+          } else {
+            $("metaFlagsPill").classList.add("is-hidden");
+          }
+        }
+
+        // 2. If checkpoint just changed, apply architecture defaults cleanly
+        if (applyModelDefaults && m) {
+          s.width = prof.baseRes === 512 && activeStudio === "video" ? 832 : prof.baseRes;
+          s.height = activeStudio === "video" ? 480 : prof.baseRes;
+          s.steps = prof.defaultSteps;
+          s.cfg = prof.defaultCfg;
+          s.sampler = prof.defaultSampler;
+          s.clipSkip = prof.defaultClipSkip;
+          s.pred = m.is_v_pred ? "v_pred" : "auto";
+          s.ztsnr = !!m.is_ztsnr;
+          if (activeStudio === "video") {
+            s.mode = m.is_i2v ? "i2v" : "t2v";
+          }
+          loadStateToControls(activeStudio);
+        }
+
+        // 3. Companion visibility & smart auto-pick
+        autoMatchCompanions(m, prof);
+        refreshCompanionStatus(m, prof);
+
+        // 4. Populate Samplers valid for architecture
+        const samSel = $("samplerSelect");
+        const desiredSampler = prof.samplers.includes(s.sampler) ? s.sampler : prof.defaultSampler;
+        samSel.innerHTML = "";
+        prof.samplers.forEach(name => {
+          const o = document.createElement("option");
+          o.value = name;
+          o.textContent = name;
+          if (name === desiredSampler) o.selected = true;
+          samSel.appendChild(o);
+        });
+        s.sampler = samSel.value;
+
+        // 5. Dimensions step + Resolution Chips + Video Timeline
+        $("widthRange").step = String(prof.dimStep);
+        $("heightRange").step = String(prof.dimStep);
+        $("widthRange").max = activeStudio === "video" ? "1280" : "2048";
+        $("heightRange").max = activeStudio === "video" ? "1280" : "2048";
+        $("dimCardTitle").textContent = activeStudio === "video" ? "Video Frame & Timeline" : "Canvas & Aspect Ratio";
+        $("videoTimelineSection").classList.toggle("is-hidden", activeStudio !== "video");
+
+        const resRow = $("resChipRow");
+        resRow.innerHTML = "";
+        prof.resPresets.forEach(([w, h, lbl]) => {
+          const b = document.createElement("button");
+          b.type = "button";
+          b.className = "chip-btn";
+          b.textContent = lbl;
+          b.addEventListener("click", () => {
+            $("widthRange").value = $("widthNum").value = String(w);
+            $("heightRange").value = $("heightNum").value = String(h);
+            persistState();
+          });
+          resRow.appendChild(b);
+        });
+
+        // 6. Architecture Presets
+        $("presetArchHint").textContent = prof.label;
+        const pRow = $("presetChipRow");
+        pRow.innerHTML = "";
+        prof.presets.forEach(p => {
+          const b = document.createElement("button");
+          b.type = "button";
+          b.className = "chip-btn";
+          b.textContent = p.label;
+          b.addEventListener("click", () => {
+            $("widthRange").value = $("widthNum").value = String(p.w);
+            $("heightRange").value = $("heightNum").value = String(p.h);
+            $("stepsRange").value = $("stepsNum").value = String(p.steps);
+            $("cfgRange").value = $("cfgNum").value = String(p.cfg);
+            if (p.sampler) $("samplerSelect").value = p.sampler;
+            if (p.clipSkip !== undefined) $("clipSkipSelect").value = String(p.clipSkip);
+            if (p.pred !== undefined) $("predSelect").value = p.pred;
+            if (p.ztsnr !== undefined) $("ztsnrToggle").checked = !!p.ztsnr;
+            if (p.frames !== undefined) $("framesSelect").value = String(p.frames);
+            if (p.fps !== undefined) $("fpsNum").value = String(p.fps);
+            if (p.shift !== undefined) $("shiftNum").value = String(p.shift);
+            if (p.teacache !== undefined) $("teaCacheToggle").checked = !!p.teacache;
+            if (p.cfgZero !== undefined) $("cfgZeroToggle").checked = !!p.cfgZero;
+            updateDurationHint();
+            persistState();
+          });
+          pRow.appendChild(b);
+        });
+
+        // 7. Adaptive Prompt / Fine-Tuning / Toggles / LoRA visibility
+        $("cfgLabel").textContent = prof.cfgLabel;
+        $("fineTuneRow").classList.toggle("is-hidden", !prof.showClipSkip && !prof.showPred);
+        $("clipSkipGroup").classList.toggle("is-hidden", !prof.showClipSkip);
+        $("predGroup").classList.toggle("is-hidden", !prof.showPred);
+        $("ztsnrWrap").classList.toggle("is-hidden", !prof.showZtsnr);
+        $("hiresWrap").classList.toggle("is-hidden", !prof.showHires);
+        $("hiresParamsRow").classList.toggle("is-hidden", !prof.showHires || !$("hiresToggle").checked);
+        $("loraCard").classList.toggle("is-hidden", !prof.showLora);
+
+        const showNeg = negManuallyToggled[activeStudio] ? s.showNegOverride : prof.showNegative;
+        $("negGroup").classList.toggle("is-hidden", !showNeg);
+        $("negToggleRow").classList.toggle("is-hidden", showNeg);
+        $("hideNegBtn").classList.toggle("is-hidden", prof.showNegative);
+
+        updateSubModeUI();
+      }
+
+      function updateSubModeUI() {
+        const s = studioState[activeStudio];
+        const m = getSelectedModelMeta();
+        $("imageModeTabs").classList.toggle("is-hidden", activeStudio !== "image");
+        $("videoModeTabs").classList.toggle("is-hidden", activeStudio !== "video");
+
+        const containerSel = activeStudio === "image" ? "#imageModeTabs" : "#videoModeTabs";
+        document.querySelectorAll(containerSel + " .seg-btn").forEach(b => {
+          b.classList.toggle("active", b.dataset.mode === s.mode);
+        });
+
+        const needsRef = (s.mode === "img2img" || s.mode === "inpaint" || s.mode === "i2v");
+        $("refImageBox").classList.toggle("is-hidden", !needsRef);
+        $("denoiseRow").classList.toggle("is-hidden", !(s.mode === "img2img" || s.mode === "inpaint"));
+        $("inpaintTools").classList.toggle("is-hidden", s.mode !== "inpaint");
+        $("maskCanvas").style.pointerEvents = (s.mode === "inpaint") ? "auto" : "none";
+        $("matchSizeBtn").classList.toggle("is-hidden", !hasInitImg);
+
+        const modeLabels = {
+          txt2img: "Text to Image",
+          img2img: "Image to Image",
+          inpaint: "Masked Inpainting",
+          t2v: "Wan 2.1 Text to Video",
+          i2v: "Wan 2.1 Image to Video"
+        };
+        $("modeHint").textContent = modeLabels[s.mode] || s.mode;
+
+        const showI2vWarn = (activeStudio === "video" && s.mode === "i2v" && m && !m.is_i2v);
+        $("i2vCompatHint").classList.toggle("visible", !!showI2vWarn);
+      }
+
+      function populateCheckpointDropdown(studio, preferredPath) {
+        const models = getFilteredModels(studio);
+        const sel = $("modelSelect");
+        sel.innerHTML = "";
+        $("emptyModelsBox").classList.toggle("visible", models.length === 0);
+        sel.classList.toggle("is-hidden", models.length === 0);
+        $("archBadgeRow").classList.toggle("is-hidden", models.length === 0);
+
+        $("modelCardTitle").textContent = studio === "video" ? "Checkpoint Model (Video)" : "Checkpoint Model (Image)";
+        $("emptyModelsMsg").innerHTML = studio === "video"
+          ? "No Wan 2.1 video checkpoints found in <code>./models/video/</code>."
+          : "No image checkpoints found in <code>./models/checkpoints/</code>.";
+        $("emptySwitchStudioBtn").textContent = studio === "video" ? "Switch to Image Studio" : "Switch to Video Studio";
+
+        if (models.length === 0) return;
+
+        let chosen = preferredPath && models.some(m => m.path === preferredPath) ? preferredPath : "";
+        if (!chosen && catalog.active_model && models.some(m => m.path === catalog.active_model)) {
+          chosen = catalog.active_model;
+        }
+        if (!chosen) chosen = models[0].path;
+
+        models.forEach(m => {
+          const opt = document.createElement("option");
+          opt.value = m.path;
+          opt.textContent = `${m.filename} ${m.tag} (${formatMB(m.size_mb || 0)})`;
+          if (m.path === chosen) opt.selected = true;
+          sel.appendChild(opt);
+        });
+        studioState[studio].model = sel.value;
+      }
+
+      function renderStageOutput(studio) {
+        const out = currentOutput[studio];
+        const curBtn = $("generateBtn");
+        if (!isGenerating) {
+          curBtn.textContent = studio === "video" ? "Generate Video (Enter)" : "Generate Image (Enter)";
+        }
+
+        const isVidOut = studio === "video" && !!out.videoUrl;
+        $("previewCanvas").style.display = (!isVidOut && out.imageUrl) ? "block" : "none";
+        $("outVideo").style.display = isVidOut ? "block" : "none";
+        $("placeholderMsg").style.display = (isVidOut || out.imageUrl) ? "none" : "block";
+
+        if (isVidOut) {
+          if ($("outVideo").getAttribute("src") !== out.videoUrl) {
+            $("outVideo").src = out.videoUrl;
+          }
+        } else if (out.imageUrl) {
+          drawUrlToCanvas(out.imageUrl);
+        } else {
+          $("placeholderMsg").innerHTML = studio === "video"
+            ? "<strong>Video Studio Ready (Wan 2.1 4 GB Isolated Pipeline)</strong><br/>Strict 3-Stage Allocation: UMT5 → 3D DiT (FP8/Q4_K) → Chunked Causal VAE<br/>Type a motion prompt and press <strong>Enter</strong>."
+            : "<strong>Image Studio Ready</strong><br/>Zero-Compute CPU · 3-Stage Isolated VRAM Arena · Async PCIe Ping-Pong<br/>Select a checkpoint or press <strong>Enter</strong> to generate.";
+        }
+
+        // Studio-specific output actions
+        $("downloadBtn").textContent = studio === "video" ? "Download Frame" : "Download PNG";
+        $("downloadBtn").disabled = !out.imageUrl;
+        $("copyMetaBtn").disabled = !out.meta;
+        $("useLastOutBtn").disabled = !out.imageUrl;
+
+        $("sendImg2ImgBtn").classList.toggle("is-hidden", studio !== "image");
+        $("sendInpaintBtn").classList.toggle("is-hidden", studio !== "image");
+        $("sendImg2ImgBtn").disabled = !out.imageUrl;
+        $("sendInpaintBtn").disabled = !out.imageUrl;
+
+        $("downloadVideoBtn").classList.toggle("is-hidden", !(studio === "video" && out.videoUrl));
+        if (out.videoUrl) $("downloadVideoBtn").href = out.videoUrl;
+        $("sendI2vBtn").classList.toggle("is-hidden", studio !== "video");
+        $("sendI2vBtn").disabled = !out.imageUrl;
+
+        $("metaBox").textContent = out.meta || "No generation metadata yet.";
+        $("perfSummary").textContent = out.perf || "";
+
+        renderGallery(studio);
+      }
+
+      function renderGallery(studio) {
+        const items = gallery[studio] || [];
+        $("galleryTitle").textContent = studio === "video" ? "Video Session Gallery" : "Image Session Gallery";
+        $("galleryCount").textContent = `${items.length} item${items.length === 1 ? "" : "s"}`;
+        const strip = $("galleryStrip");
+        strip.innerHTML = "";
+        if (items.length === 0) {
+          strip.innerHTML = '<span class="gallery-empty">Generated outputs for this Studio appear here.</span>';
+          return;
+        }
+        items.forEach((item, idx) => {
+          const wrap = document.createElement("div");
+          wrap.className = "gallery-item" + (item.active ? " active" : "");
+          const img = document.createElement("img");
+          img.src = item.imageUrl;
+          img.alt = "Generated preview";
+          wrap.appendChild(img);
+          if (item.videoUrl) {
+            const b = document.createElement("span");
+            b.className = "gallery-badge";
+            b.textContent = item.frames ? `${item.frames}f` : "MP4";
+            wrap.appendChild(b);
+          }
+          wrap.addEventListener("click", () => {
+            items.forEach(x => { x.active = false; });
+            item.active = true;
+            currentOutput[studio] = {
+              imageUrl: item.imageUrl,
+              videoUrl: item.videoUrl || "",
+              meta: item.meta,
+              seed: item.seed,
+              perf: item.perf
+            };
+            renderStageOutput(studio);
+          });
+          strip.appendChild(wrap);
+        });
+      }
+
+      function switchStudio(targetStudio, forceReloadControls = true) {
+        if (targetStudio !== "image" && targetStudio !== "video") return;
+        if (activeStudio !== targetStudio) {
+          saveControlsToState(activeStudio);
+        }
+        activeStudio = targetStudio;
+        document.body.classList.toggle("studio-video", activeStudio === "video");
+        document.body.classList.toggle("studio-image", activeStudio === "image");
+
+        document.querySelectorAll(".studio-tab").forEach(btn => {
+          const on = btn.dataset.studio === activeStudio;
+          btn.classList.toggle("active", on);
+          btn.setAttribute("aria-selected", on ? "true" : "false");
+        });
+
+        const prevModel = studioState[activeStudio].model;
+        populateCheckpointDropdown(activeStudio, prevModel);
+        if (forceReloadControls) loadStateToControls(activeStudio);
+
+        const changedModel = !prevModel || prevModel !== $("modelSelect").value;
+        applyAdaptiveUI(changedModel);
+        renderStageOutput(activeStudio);
+        persistState();
+      }
+
+      // Event Wiring
+      document.querySelectorAll(".studio-tab").forEach(btn => {
+        btn.addEventListener("click", () => switchStudio(btn.dataset.studio, true));
+      });
+      $("emptySwitchStudioBtn").addEventListener("click", () => {
+        switchStudio(activeStudio === "image" ? "video" : "image", true);
+      });
+
+      document.querySelectorAll("#imageModeTabs .seg-btn, #videoModeTabs .seg-btn").forEach(btn => {
         btn.addEventListener("click", () => {
-          document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
-          btn.classList.add("active");
-          activeMode = btn.dataset.mode;
-          $("videoBox").style.display = (activeMode === "video") ? "block" : "none";
-          $("img2imgBox").classList.toggle("visible", activeMode !== "txt2img");
-          $("brushGroup").style.display = (activeMode === "inpaint") ? "flex" : "none";
-          $("clearMaskBtn").style.display = (activeMode === "inpaint") ? "inline-block" : "none";
-          $("maskCanvas").style.pointerEvents = (activeMode === "inpaint") ? "auto" : "none";
+          studioState[activeStudio].mode = btn.dataset.mode;
+          updateSubModeUI();
+          persistState();
         });
       });
 
-      document.querySelectorAll(".res-btn, .vid-res-btn").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          $("widthRange").value = $("widthNum").value = btn.dataset.w;
-          $("heightRange").value = $("heightNum").value = btn.dataset.h;
-        });
+      $("modelSelect").addEventListener("change", () => {
+        studioState[activeStudio].model = $("modelSelect").value;
+        applyAdaptiveUI(true);
+        persistState();
       });
 
-      $("turboPresetBtn").addEventListener("click", () => {
-        $("stepsRange").value = $("stepsNum").value = "4";
-        $("cfgRange").value = $("cfgNum").value = "1.8";
-        $("samplerSelect").value = "Euler a";
-      });
-      $("sdxlPresetBtn").addEventListener("click", () => {
-        $("widthRange").value = $("widthNum").value = "1024";
-        $("heightRange").value = $("heightNum").value = "1024";
-        $("stepsRange").value = $("stepsNum").value = "20";
-        $("cfgRange").value = $("cfgNum").value = "7.0";
-        $("samplerSelect").value = "DPM++ 2M Karras";
-        $("quantSelect").value = "auto";
+      $("hiresToggle").addEventListener("change", () => {
+        $("hiresParamsRow").classList.toggle("is-hidden", !$("hiresToggle").checked);
+        persistState();
       });
 
-      // Init PNG loader + interactive inpainting mask brush
-      $("initFileInput").addEventListener("change", (ev) => {
-        const file = ev.target.files[0];
-        if (!file) return;
+      ["vaeSelect","t5Select","clipLSelect","clipGSelect","qwenVlSelect"].forEach(id => {
+        $(id).addEventListener("change", () => refreshCompanionStatus(getSelectedModelMeta(), getActiveProfile()));
+      });
+
+      ["posPrompt","negPrompt","samplerSelect","quantSelect","seedInput","clipSkipSelect","predSelect",
+       "ztsnrToggle","teaCacheToggle","cfgZeroToggle","livePreviewToggle","shiftNum",
+       "hiresScaleNum","hiresStepsNum","hiresDenoiseNum"].forEach(id => {
+        $(id).addEventListener("change", persistState);
+      });
+
+      $("showNegBtn").addEventListener("click", () => {
+        negManuallyToggled[activeStudio] = true;
+        studioState[activeStudio].showNegOverride = true;
+        applyAdaptiveUI(false);
+      });
+      $("hideNegBtn").addEventListener("click", () => {
+        negManuallyToggled[activeStudio] = true;
+        studioState[activeStudio].showNegOverride = false;
+        applyAdaptiveUI(false);
+      });
+
+      $("swapDimsBtn").addEventListener("click", () => {
+        const w = $("widthNum").value, h = $("heightNum").value;
+        $("widthRange").value = $("widthNum").value = h;
+        $("heightRange").value = $("heightNum").value = w;
+        persistState();
+      });
+
+      $("randSeedBtn").addEventListener("click", () => { $("seedInput").value = "-1"; persistState(); });
+      $("reuseSeedBtn").addEventListener("click", () => {
+        const s = currentOutput[activeStudio].seed;
+        if (Number.isFinite(s) && s >= 0) {
+          $("seedInput").value = String(s);
+          persistState();
+        }
+      });
+
+      // Reference Image Loading (Browse, Drag & Drop, or Use Last Output)
+      function loadReferenceImageFromSrc(srcUrl) {
         const img = new Image();
         img.onload = () => {
           const ic = $("initCanvas"), mc = $("maskCanvas");
-          ic.width = mc.width = img.width;
-          ic.height = mc.height = img.height;
+          ic.width = mc.width = img.naturalWidth || img.width;
+          ic.height = mc.height = img.naturalHeight || img.height;
           ic.getContext("2d").drawImage(img, 0, 0);
           mc.getContext("2d").clearRect(0, 0, mc.width, mc.height);
+          maskUndoStack = [];
           $("inpaintWrap").style.display = "block";
           hasInitImg = true;
+          updateSubModeUI();
         };
-        img.src = URL.createObjectURL(file);
+        img.src = srcUrl;
+      }
+
+      $("initFileInput").addEventListener("change", (ev) => {
+        const file = ev.target.files[0];
+        if (!file) return;
+        const url = URL.createObjectURL(file);
+        loadReferenceImageFromSrc(url);
+      });
+
+      const dropZone = $("refImageBox");
+      dropZone.addEventListener("dragover", (e) => { e.preventDefault(); dropZone.classList.add("dragover"); });
+      dropZone.addEventListener("dragleave", () => dropZone.classList.remove("dragover"));
+      dropZone.addEventListener("drop", (e) => {
+        e.preventDefault();
+        dropZone.classList.remove("dragover");
+        const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+        if (file && file.type.startsWith("image/")) {
+          loadReferenceImageFromSrc(URL.createObjectURL(file));
+        }
+      });
+
+      function sendOutputToMode(targetMode) {
+        const out = currentOutput[activeStudio];
+        if (!out.imageUrl) return;
+        studioState[activeStudio].mode = targetMode;
+        loadReferenceImageFromSrc(out.imageUrl);
+        updateSubModeUI();
+        persistState();
+      }
+      $("useLastOutBtn").addEventListener("click", () => {
+        const out = currentOutput[activeStudio];
+        if (out.imageUrl) loadReferenceImageFromSrc(out.imageUrl);
+      });
+      $("sendImg2ImgBtn").addEventListener("click", () => sendOutputToMode("img2img"));
+      $("sendInpaintBtn").addEventListener("click", () => sendOutputToMode("inpaint"));
+      $("sendI2vBtn").addEventListener("click", () => sendOutputToMode("i2v"));
+
+      $("matchSizeBtn").addEventListener("click", () => {
+        const ic = $("initCanvas");
+        if (!hasInitImg || !ic.width || !ic.height) return;
+        const step = getActiveProfile().dimStep || 64;
+        const snap = (v, minV, maxV) => Math.max(minV, Math.min(maxV, Math.round(v / step) * step));
+        $("widthRange").value = $("widthNum").value = String(snap(ic.width, 256, activeStudio === "video" ? 1280 : 2048));
+        $("heightRange").value = $("heightNum").value = String(snap(ic.height, 256, activeStudio === "video" ? 1280 : 2048));
+        persistState();
+      });
+
+      // Interactive Inpaint Mask Painting + Undo
+      $("brushToolBtn").addEventListener("click", () => {
+        paintMode = "brush";
+        $("brushToolBtn").classList.add("active");
+        $("eraserToolBtn").classList.remove("active");
+      });
+      $("eraserToolBtn").addEventListener("click", () => {
+        paintMode = "eraser";
+        $("eraserToolBtn").classList.add("active");
+        $("brushToolBtn").classList.remove("active");
       });
       $("clearMaskBtn").addEventListener("click", () => {
-        const mc = $("maskCanvas");
-        mc.getContext("2d").clearRect(0, 0, mc.width, mc.height);
+        const mc = $("maskCanvas"), ctx = mc.getContext("2d");
+        maskUndoStack.push(ctx.getImageData(0, 0, mc.width, mc.height));
+        if (maskUndoStack.length > 15) maskUndoStack.shift();
+        ctx.clearRect(0, 0, mc.width, mc.height);
       });
-      let painting = false;
-      $("maskCanvas").addEventListener("mousedown", () => { painting = true; });
-      window.addEventListener("mouseup", () => { painting = false; });
-      $("maskCanvas").addEventListener("mousemove", (e) => {
-        if (!painting || activeMode !== "inpaint") return;
+      $("undoMaskBtn").addEventListener("click", () => {
+        if (maskUndoStack.length === 0) return;
+        const mc = $("maskCanvas");
+        mc.getContext("2d").putImageData(maskUndoStack.pop(), 0, 0);
+      });
+
+      function paintAtEvent(e) {
         const mc = $("maskCanvas"), rect = mc.getBoundingClientRect();
+        if (!rect.width || !rect.height) return;
         const x = (e.clientX - rect.left) * (mc.width / rect.width);
         const y = (e.clientY - rect.top) * (mc.height / rect.height);
         const r = (parseFloat($("brushNum").value) || 24) * (mc.width / rect.width);
         const ctx = mc.getContext("2d");
-        ctx.fillStyle = "rgba(255,255,255,0.9)";
-        ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
+        ctx.save();
+        ctx.globalCompositeOperation = paintMode === "eraser" ? "destination-out" : "source-over";
+        ctx.fillStyle = "rgba(255, 255, 255, 0.9)";
+        ctx.beginPath();
+        ctx.arc(x, y, r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+      $("maskCanvas").addEventListener("pointerdown", (e) => {
+        if (studioState[activeStudio].mode !== "inpaint") return;
+        const mc = $("maskCanvas");
+        maskUndoStack.push(mc.getContext("2d").getImageData(0, 0, mc.width, mc.height));
+        if (maskUndoStack.length > 15) maskUndoStack.shift();
+        painting = true;
+        mc.setPointerCapture(e.pointerId);
+        paintAtEvent(e);
       });
+      $("maskCanvas").addEventListener("pointermove", (e) => { if (painting) paintAtEvent(e); });
+      window.addEventListener("pointerup", () => { painting = false; });
 
+      // LoRA Stack
       function populateLoraSelect(sel) {
         const prev = sel.value;
         sel.innerHTML = '<option value="">None</option>';
-        cachedLoras.forEach((l) => {
+        (catalog.loras || []).forEach(l => {
           const opt = document.createElement("option");
-          opt.value = l.path; opt.textContent = l.filename;
+          opt.value = l.path;
+          const tagPart = l.tag ? ` ${l.tag}` : "";
+          opt.textContent = `${l.filename}${tagPart}${l.size_mb ? " (" + formatMB(l.size_mb) + ")" : ""}`;
           if (l.path === prev) opt.selected = true;
           sel.appendChild(opt);
         });
@@ -716,105 +2271,100 @@
       $("addLoraBtn").addEventListener("click", () => {
         const row = document.createElement("div");
         row.className = "lora-row";
-        row.innerHTML = '<select class="lora-sel"></select><input type="number" class="lora-str" min="0" max="2" step="0.05" value="0.8" /><button class="btn" onclick="this.parentElement.remove()" style="padding:4px 8px;">×</button>';
+        row.innerHTML = '<select class="lora-sel"></select><input type="number" class="lora-str" min="-2" max="2" step="0.05" value="0.8" /><button class="btn btn-sm" type="button">×</button>';
+        row.querySelector("button").addEventListener("click", () => row.remove());
         populateLoraSelect(row.querySelector(".lora-sel"));
         $("loraStack").appendChild(row);
       });
 
-      $("randSeedBtn").addEventListener("click", () => { $("seedInput").value = "-1"; });
-      $("reuseSeedBtn").addEventListener("click", () => {
-        if (lastResolvedSeed >= 0) $("seedInput").value = String(lastResolvedSeed);
-      });
-
-      let initialArchApplied = false;
-      function applyArchDefaults() {
-        const sel = $("modelSelect");
-        const opt = sel.options[sel.selectedIndex];
-        const arch = opt ? (opt.dataset.arch || "") : "";
-        if (arch.includes("Wan")) {
-          $("widthRange").value = $("widthNum").value = "512";
-          $("heightRange").value = $("heightNum").value = "320";
-          $("stepsRange").value = $("stepsNum").value = "25";
-          $("cfgRange").value = $("cfgNum").value = "5.0";
-          $("samplerSelect").value = "FlowMatch Euler";
-          $("videoBox").style.display = "block";
-        } else {
-          const isHiRes = arch.includes("SDXL") || arch.includes("FLUX") || arch.includes("SD3");
-          const target = isHiRes ? "1024" : "512";
-          $("widthRange").value = $("widthNum").value = target;
-          $("heightRange").value = $("heightNum").value = target;
-          $("clipSkipSelect").value = arch.includes("SDXL") ? "2" : "1";
-          if (opt && opt.dataset.vpred === "1") $("predSelect").value = "v_pred";
-          else $("predSelect").value = "auto";
-          $("ztsnrToggle").checked = !!(opt && opt.dataset.ztsnr === "1");
-        }
-      }
-      $("modelSelect").addEventListener("change", applyArchDefaults);
-
-      async function loadModels() {
-        try {
-          const res = await fetch("/api/models");
-          const data = await res.json();
-          const sel = $("modelSelect");
-          sel.innerHTML = "";
-          if (!data.checkpoints || data.checkpoints.length === 0) {
-            const opt = document.createElement("option");
-            opt.value = "";
-            opt.textContent = "Drop .safetensors / .gguf into ./models/checkpoints/ & click Refresh";
-            sel.appendChild(opt);
-          } else {
-            data.checkpoints.forEach((m) => {
-              const opt = document.createElement("option");
-              opt.value = m.path;
-              opt.dataset.arch = m.arch || "";
-              opt.dataset.vpred = m.is_v_pred ? "1" : "0";
-              opt.dataset.ztsnr = m.is_ztsnr ? "1" : "0";
-              opt.textContent = `${m.filename} ${m.tag} (${m.size_mb} MB)`;
-              if (m.path === data.active_model) opt.selected = true;
-              sel.appendChild(opt);
-            });
-            if (!initialArchApplied) {
-              applyArchDefaults();
-              initialArchApplied = true;
-            }
-          }
-
-          cachedLoras = data.loras || [];
-          document.querySelectorAll(".lora-sel").forEach(populateLoraSelect);
-
-          const fillSel = (id, list) => {
-            const s = $(id), prev = s.value;
-            s.innerHTML = '<option value="">Bundled / Auto</option>';
-            (list || []).forEach(it => {
-              const o = document.createElement("option");
-              o.value = it.path; o.textContent = `${it.filename} ${it.tag || ""}`;
-              if (it.path === prev) o.selected = true;
-              s.appendChild(o);
-            });
-          };
-          fillSel("vaeSelect", data.vaes);
-          fillSel("t5Select", data.encoders);
-          fillSel("clipLSelect", data.encoders);
-          fillSel("clipGSelect", data.encoders);
-        } catch (err) {
-          console.error("Failed to fetch models:", err);
-        }
-      }
-
-      function drawBase64ToCanvas(b64) {
+      // Stage Preview Canvas Drawing
+      function drawUrlToCanvas(url) {
         const img = new Image();
         img.onload = () => {
           const canvas = $("previewCanvas");
-          canvas.width = img.width;
-          canvas.height = img.height;
-          const ctx = canvas.getContext("2d");
-          ctx.drawImage(img, 0, 0);
+          canvas.width = img.naturalWidth || img.width;
+          canvas.height = img.naturalHeight || img.height;
+          canvas.getContext("2d").drawImage(img, 0, 0);
           canvas.style.display = "block";
+          $("outVideo").style.display = "none";
           $("placeholderMsg").style.display = "none";
         };
-        img.src = "data:image/png;base64," + b64;
+        img.src = url;
       }
 
+      function setPipelineStage(stageIdx) {
+        const pills = [$("stage1Pill"), $("stage2Pill"), $("stage3Pill")];
+        pills.forEach((p, i) => {
+          p.classList.remove("active", "done");
+          if (stageIdx > 0 && i + 1 < stageIdx) p.classList.add("done");
+          else if (stageIdx > 0 && i + 1 === stageIdx) p.classList.add("active");
+        });
+      }
+
+      // Fetch Models & Cache
+      async function loadModels() {
+        try {
+          const res = await fetch("/api/models");
+          catalog = await res.json();
+          const imgList = getFilteredModels("image");
+          const vidList = getFilteredModels("video");
+          $("imgModelCount").textContent = String(imgList.length);
+          $("vidModelCount").textContent = String(vidList.length);
+
+          populateCompanionSelects(catalog);
+          const lorasCount = (catalog.loras || []).length;
+          $("loraCardTitle").textContent = `LoRA Stack (${lorasCount} found)`;
+          document.querySelectorAll(".lora-sel").forEach(populateLoraSelect);
+
+          const unsup = catalog.unsupported || [];
+          const uBox = $("unsupportedBox");
+          uBox.classList.toggle("visible", unsup.length > 0);
+          if (unsup.length > 0) {
+            $("unsupportedSummary").textContent =
+              `${unsup.length} unsupported file${unsup.length === 1 ? "" : "s"} skipped in ./models/`;
+            const uList = $("unsupportedList");
+            uList.innerHTML = "";
+            unsup.forEach(u => {
+              const row = document.createElement("div");
+              row.className = "unsupported-item";
+              const hdr = document.createElement("div");
+              hdr.style.color = "#edf2f7";
+              hdr.style.fontWeight = "600";
+              hdr.textContent = `${u.filename} ${u.tag || ""} (${formatMB(u.size_mb || 0)})`;
+              const rsn = document.createElement("div");
+              rsn.textContent = u.reason || "Unsupported architecture";
+              row.appendChild(hdr);
+              row.appendChild(rsn);
+              uList.appendChild(row);
+            });
+          }
+
+          // Respect active_model or auto-switch studio if chosen studio has 0 models
+          if (catalog.active_model) {
+            const am = (catalog.checkpoints || []).find(c => c.path === catalog.active_model);
+            if (am) {
+              activeStudio = am.media_type === "video" ? "video" : "image";
+            }
+          } else if (getFilteredModels(activeStudio).length === 0) {
+            const other = activeStudio === "image" ? "video" : "image";
+            if (getFilteredModels(other).length > 0) activeStudio = other;
+          }
+          switchStudio(activeStudio, true);
+        } catch (err) {
+          console.error("Failed to fetch /api/models:", err);
+        }
+      }
+
+      async function refreshCacheInfo() {
+        try {
+          const r = await fetch("/api/cache");
+          const c = await r.json();
+          $("clearCacheBtn").textContent = `Cache (${formatMB(c.total_mb || 0)})`;
+        } catch (_) {}
+      }
+
+      // Zero-thrash 10 Hz WebSocket Telemetry + Live Progress
+      let lastTel = {};
       function connectWebSocket() {
         const proto = location.protocol === "https:" ? "wss:" : "ws:";
         const ws = new WebSocket(`${proto}//${location.host}/ws`);
@@ -827,74 +2377,130 @@
           try {
             const msg = JSON.parse(ev.data);
             if (msg.type === "telemetry") {
-              $("telemetryText").textContent =
-                `GPU: ${msg.gpu_util}% | VRAM: ${msg.vram_used_gb.toFixed(2)} / ${msg.vram_total_gb.toFixed(2)} GB | PCIe: ${msg.pcie_gbs.toFixed(2)} GB/s | Temp: ${msg.temp_c}°C`;
-            } else if (msg.type === "progress") {
-              const pct = Math.min(100, Math.round((msg.step / Math.max(1, msg.total_steps)) * 100));
+              const gFull = msg.gpu_name || "CUDA GPU";
+              const gName = gFull.replace(/^NVIDIA GeForce\s+/i, "");
+              if (lastTel.gpu !== gName) {
+                $("gpuName").textContent = gName;
+                $("gpuName").title = gFull;
+                lastTel.gpu = gName;
+              }
+
+              const vUsed = (msg.vram_used_gb || 0).toFixed(2);
+              const vTot = Math.max(0.01, msg.vram_total_gb || 0);
+              const vTxt = `${vUsed}/${vTot.toFixed(2)} GB`;
+              if (lastTel.vTxt !== vTxt) {
+                $("vramText").textContent = vTxt;
+                lastTel.vTxt = vTxt;
+                const pct = Math.min(100, Math.round(((msg.vram_used_gb || 0) / vTot) * 100));
+                const fill = $("vramFill");
+                fill.style.width = `${pct}%`;
+                fill.className = "vram-fill" + (pct >= 90 ? " crit" : (pct >= 75 ? " warn" : ""));
+              }
+
+              const uTxt = `GPU: ${msg.gpu_util || 0}%`;
+              if (lastTel.uTxt !== uTxt) { $("gpuUtilText").textContent = uTxt; lastTel.uTxt = uTxt; }
+
+              const ramMb = msg.rss_mb || 0;
+              const rTxt = `RAM: ${ramMb >= 1024 ? (ramMb / 1024).toFixed(1) + "G" : ramMb + "M"}`;
+              if (lastTel.rTxt !== rTxt) { $("ramText").textContent = rTxt; lastTel.rTxt = rTxt; }
+
+              const pTxt = `PCIe: ${(msg.pcie_gbs || 0).toFixed(2)} GB/s`;
+              if (lastTel.pTxt !== pTxt) { $("pcieText").textContent = pTxt; lastTel.pTxt = pTxt; }
+
+              const tTxt = `${msg.temp_c || 0}°C`;
+              if (lastTel.tTxt !== tTxt) { $("tempText").textContent = tTxt; lastTel.tTxt = tTxt; }
+            } else if (msg.type === "progress" && isGenerating) {
+              const tot = Math.max(1, msg.total_steps);
+              const pct = Math.min(100, Math.round((msg.step / tot) * 100));
               $("progressBar").style.width = `${pct}%`;
-              const tcNote = msg.teacache_skipped ? " [TeaCache ⚡]" : "";
-              $("progressLabel").textContent =
-                `Step ${msg.step} / ${msg.total_steps} (${pct}%) · ${msg.it_s.toFixed(2)} it/s${tcNote}`;
+              if (msg.step >= tot) {
+                setPipelineStage(3);
+                $("progressLabel").textContent = `Stage 3: Decoding VAE... (Step ${msg.step}/${tot} · ${msg.it_s.toFixed(2)} it/s)`;
+              } else {
+                setPipelineStage(2);
+                const tc = msg.teacache_skipped ? " [TeaCache ⚡]" : "";
+                const eta = msg.it_s > 0.01 ? ` · ~${Math.max(0, (tot - msg.step) / msg.it_s).toFixed(1)}s left` : "";
+                $("progressLabel").textContent = `Step ${msg.step}/${tot} (${pct}%) · ${msg.it_s.toFixed(2)} it/s${eta}${tc}`;
+              }
               if (msg.preview_b64) {
-                drawBase64ToCanvas(msg.preview_b64);
+                drawUrlToCanvas("data:image/png;base64," + msg.preview_b64);
               }
             }
           } catch (_) {}
         };
       }
 
+      // Trigger Generation / Interrupt
       async function triggerGenerateOrInterrupt() {
         if (isGenerating) {
           await fetch("/api/interrupt", { method: "POST" });
           $("progressLabel").textContent = "Aborting in-flight step...";
           return;
         }
+        if (!$("modelSelect").value) {
+          $("progressLabel").textContent = "Error: Drop a checkpoint into ./models/checkpoints/ first.";
+          return;
+        }
+
+        const runStudio = activeStudio;
+        saveControlsToState(runStudio);
+        persistState();
 
         isGenerating = true;
         const btn = $("generateBtn");
-        btn.textContent = "Interrupt (Stop Mid-Step)";
+        btn.textContent = "Interrupt Generation";
         btn.classList.add("interrupt-mode");
-        $("progressBar").style.width = "2%";
-        $("progressLabel").textContent = "Stage 1: Encoding Prompt...";
+        setPipelineStage(1);
+        $("progressBar").style.width = "3%";
+        $("progressLabel").textContent = "Stage 1: Encoding Prompt (VRAM Isolated)...";
 
-        const loraRows = Array.from(document.querySelectorAll(".lora-row"))
-          .map(r => ({ path: r.querySelector(".lora-sel").value, strength: parseFloat(r.querySelector(".lora-str").value) || 1.0 }))
-          .filter(x => x.path !== "");
+        const s = studioState[runStudio];
+        const prof = getActiveProfile();
+        const loraRows = prof.showLora
+          ? Array.from(document.querySelectorAll(".lora-row"))
+              .map(r => ({ path: r.querySelector(".lora-sel").value, strength: parseFloat(r.querySelector(".lora-str").value) || 1.0 }))
+              .filter(x => x.path !== "")
+          : [];
 
         const payload = {
-          model: $("modelSelect").value,
+          model: s.model,
           vae_path: $("vaeSelect").value,
-          clip_l_path: $("clipLSelect").value,
-          clip_g_path: $("clipGSelect").value,
-          t5_path: $("t5Select").value,
-          qwen_vl_path: $("clipGSelect").value,
-          prompt: $("posPrompt").value,
-          negative_prompt: $("negPrompt").value,
-          sampler_name: $("samplerSelect").value,
-          quant_mode: $("quantSelect").value,
-          clip_skip: parseInt($("clipSkipSelect").value, 10) || 1,
-          prediction_type: $("predSelect").value,
-          zero_terminal_snr: $("ztsnrToggle").checked,
-          num_frames: parseInt($("framesSelect").value, 10) || 17,
-          fps: parseInt($("fpsNum").value, 10) || 16,
-          flow_shift: parseFloat($("shiftNum").value) || 5.0,
-          steps: parseInt($("stepsNum").value, 10) || 20,
-          cfg_scale: parseFloat($("cfgNum").value) || 7.0,
-          width: parseInt($("widthNum").value, 10) || 512,
-          height: parseInt($("heightNum").value, 10) || 512,
-          seed: parseInt($("seedInput").value, 10),
-          teacache: $("teaCacheToggle").checked,
-          cfg_zero: $("cfgZeroToggle").checked,
-          hires_fix: $("hiresToggle").checked,
-          live_preview: $("livePreviewToggle").checked,
+          clip_l_path: prof.companions.includes("clipL") ? $("clipLSelect").value : "",
+          clip_g_path: prof.companions.includes("clipG") ? $("clipGSelect").value : "",
+          t5_path: prof.companions.includes("t5") ? $("t5Select").value : "",
+          qwen_vl_path: prof.companions.includes("qwen") ? $("qwenVlSelect").value : "",
+          prompt: s.prompt,
+          negative_prompt: prof.showNegative || s.showNegOverride ? s.negPrompt : "",
+          sampler_name: s.sampler,
+          quant_mode: s.quant,
+          clip_skip: prof.showClipSkip ? s.clipSkip : 1,
+          prediction_type: prof.showPred ? s.pred : "auto",
+          zero_terminal_snr: prof.showZtsnr ? s.ztsnr : false,
+          num_frames: runStudio === "video" ? s.frames : 1,
+          fps: runStudio === "video" ? s.fps : 16,
+          flow_shift: runStudio === "video" ? s.shift : 5.0,
+          steps: s.steps,
+          cfg_scale: s.cfg,
+          width: s.width,
+          height: s.height,
+          seed: s.seed,
+          teacache: s.teacache,
+          cfg_zero: s.cfgZero,
+          hires_fix: prof.showHires && s.hires,
+          hires_scale: s.hiresScale,
+          hires_steps: s.hiresSteps,
+          hires_denoise: s.hiresDenoise,
+          live_preview: s.livePreview,
           loras: loraRows,
           lora: loraRows.length > 0 ? loraRows[0].path : "",
           lora_strength: loraRows.length > 0 ? loraRows[0].strength : 1.0
         };
-        if (activeMode !== "txt2img" && hasInitImg) {
+
+        const needsRef = (s.mode === "img2img" || s.mode === "inpaint" || s.mode === "i2v");
+        if (needsRef && hasInitImg) {
           payload.init_image_b64 = $("initCanvas").toDataURL("image/png");
-          payload.denoise_strength = parseFloat($("denoiseNum").value) || 0.75;
-          if (activeMode === "inpaint") {
+          payload.denoise_strength = s.denoise;
+          if (s.mode === "inpaint") {
             payload.mask_image_b64 = $("maskCanvas").toDataURL("image/png");
           }
         }
@@ -907,121 +2513,107 @@
           });
           const data = await res.json();
           if (data.error) {
+            setPipelineStage(0);
+            $("progressBar").style.width = "0%";
             $("progressLabel").textContent = `Error: ${data.error}`;
           } else if (data.aborted) {
+            setPipelineStage(0);
             $("progressBar").style.width = "0%";
-            $("progressLabel").textContent = "Interrupted — Arena Cleaned";
+            $("progressLabel").textContent = "Interrupted — VRAM Arena Reset";
           } else if (data.images && data.images.length > 0) {
-            const b64 = data.images[0];
-            currentImageDataUrl = "data:image/png;base64," + b64;
-            currentMetadataText = data.info || "";
-            lastResolvedSeed = data.seed;
-            if (data.video_url) {
-              $("previewCanvas").style.display = "none";
-              $("placeholderMsg").style.display = "none";
-              const vid = $("outVideo");
-              vid.src = data.video_url;
-              vid.style.display = "block";
-              const dlv = $("downloadVideoBtn");
-              dlv.href = data.video_url;
-              dlv.style.display = "inline-block";
-            } else {
-              $("outVideo").style.display = "none";
-              $("downloadVideoBtn").style.display = "none";
-              drawBase64ToCanvas(b64);
-            }
-
+            setPipelineStage(4);
             $("progressBar").style.width = "100%";
             const m = data.metrics || {};
-            $("progressLabel").textContent =
-              `Done in ${(m.total_ms / 1000).toFixed(2)}s (${(m.it_s || 0).toFixed(2)} it/s)`;
-            $("perfSummary").textContent =
-              `Encode: ${(m.stage1_ms || 0).toFixed(0)}ms${m.prompt_cache_hit ? " (cached)" : ""} · Denoise: ${(m.stage2_ms || 0).toFixed(0)}ms · VAE: ${(m.stage3_ms || 0).toFixed(0)}ms`;
-            $("metaBox").textContent = currentMetadataText;
-            $("downloadBtn").disabled = false;
-            $("copyMetaBtn").disabled = false;
+            const totalS = ((m.total_ms || 0) / 1000).toFixed(2);
+            $("progressLabel").textContent = `Done in ${totalS}s (${(m.it_s || 0).toFixed(2)} it/s)`;
 
-            const thumb = document.createElement("img");
-            thumb.src = currentImageDataUrl;
-            thumb.className = "gallery-thumb active";
-            const savedMeta = currentMetadataText;
-            const savedUrl = currentImageDataUrl;
-            thumb.addEventListener("click", () => {
-              document.querySelectorAll(".gallery-thumb").forEach(t => t.classList.remove("active"));
-              thumb.classList.add("active");
-              currentImageDataUrl = savedUrl;
-              currentMetadataText = savedMeta;
-              $("metaBox").textContent = savedMeta;
-              drawBase64ToCanvas(savedUrl.split(",")[1]);
-            });
-            document.querySelectorAll(".gallery-thumb").forEach(t => t.classList.remove("active"));
-            $("galleryStrip").prepend(thumb);
+            const imageUrl = "data:image/png;base64," + data.images[0];
+            const perf = [
+              `S1: ${(m.stage1_ms || 0).toFixed(0)}ms${m.prompt_cache_hit ? " (cached)" : ""}`,
+              `S2: ${(m.stage2_ms || 0).toFixed(0)}ms`,
+              `S3: ${(m.stage3_ms || 0).toFixed(0)}ms`,
+              m.teacache_skips > 0 ? `TeaCache skips: ${m.teacache_skips}` : null
+            ].filter(Boolean).join("  ·  ");
+
+            const item = {
+              imageUrl,
+              videoUrl: data.video_url || "",
+              frames: data.video_frames || 0,
+              meta: data.info || "",
+              seed: Number.isFinite(data.seed) ? data.seed : -1,
+              perf,
+              active: true
+            };
+
+            gallery[runStudio].forEach(x => { x.active = false; });
+            gallery[runStudio].unshift(item);
+            if (gallery[runStudio].length > 24) gallery[runStudio].pop();
+
+            currentOutput[runStudio] = {
+              imageUrl: item.imageUrl,
+              videoUrl: item.videoUrl,
+              meta: item.meta,
+              seed: item.seed,
+              perf: item.perf
+            };
+
+            if (activeStudio === runStudio) {
+              renderStageOutput(runStudio);
+            }
           }
         } catch (err) {
+          setPipelineStage(0);
           $("progressLabel").textContent = `Network error: ${err.message}`;
         } finally {
           isGenerating = false;
-          btn.textContent = "Generate (Enter)";
           btn.classList.remove("interrupt-mode");
+          btn.textContent = activeStudio === "video" ? "Generate Video (Enter)" : "Generate Image (Enter)";
           refreshCacheInfo();
         }
       }
 
-      async function refreshCacheInfo() {
-        try {
-          const r = await fetch("/api/cache");
-          const c = await r.json();
-          const mb = c.total_mb || 0;
-          const label = mb >= 1024 ? `${(mb / 1024).toFixed(2)} GB` : `${mb.toFixed(0)} MB`;
-          $("clearCacheBtn").textContent = `Clear Cache (${label})`;
-        } catch (_) {}
-      }
-
       $("generateBtn").addEventListener("click", triggerGenerateOrInterrupt);
       $("refreshModelsBtn").addEventListener("click", loadModels);
+      $("emptyRescanBtn").addEventListener("click", loadModels);
+
       $("clearCacheBtn").addEventListener("click", async () => {
         const res = await fetch("/api/cache/clear", { method: "POST" });
         const d = await res.json();
         await refreshCacheInfo();
-        const freed = (d.freed_mb || 0) >= 1024
-          ? `${((d.freed_mb || 0) / 1024).toFixed(2)} GB`
-          : `${(d.freed_mb || 0).toFixed(0)} MB`;
-        $("progressLabel").textContent =
-          `Cleared ${freed} SSD cache (${d.files_removed || 0} file(s))`;
+        $("progressLabel").textContent = `Cleared ${formatMB(d.freed_mb || 0)} SSD cache (${d.files_removed || 0} file(s))`;
       });
+
       $("unloadBtn").addEventListener("click", async () => {
         await fetch("/api/unload", { method: "POST" });
+        setPipelineStage(0);
         $("progressBar").style.width = "0%";
         $("progressLabel").textContent = "VRAM Purged — 0 MB Model Footprint";
       });
 
       $("downloadBtn").addEventListener("click", () => {
-        if (!currentImageDataUrl) return;
+        const out = currentOutput[activeStudio];
+        if (!out.imageUrl) return;
         const a = document.createElement("a");
-        a.href = currentImageDataUrl;
-        a.download = `betterdiff_s${lastResolvedSeed >= 0 ? lastResolvedSeed : "img"}.png`;
+        a.href = out.imageUrl;
+        a.download = `betterdiff_s${out.seed >= 0 ? out.seed : "img"}.png`;
         a.click();
       });
 
       $("copyMetaBtn").addEventListener("click", async () => {
-        if (!currentMetadataText) return;
-        await navigator.clipboard.writeText(currentMetadataText);
+        const meta = currentOutput[activeStudio].meta;
+        if (!meta) return;
+        await navigator.clipboard.writeText(meta);
         $("copyMetaBtn").textContent = "Copied!";
         setTimeout(() => { $("copyMetaBtn").textContent = "Copy Metadata"; }, 1200);
       });
 
-      $("posPrompt").addEventListener("keydown", (e) => {
-        if (e.key === "Enter" && !e.shiftKey) {
-          e.preventDefault();
-          triggerGenerateOrInterrupt();
-        }
-      });
-
-      $("negPrompt").addEventListener("keydown", (e) => {
-        if (e.key === "Enter" && !e.shiftKey) {
-          e.preventDefault();
-          triggerGenerateOrInterrupt();
-        }
+      ["posPrompt", "negPrompt"].forEach(id => {
+        $(id).addEventListener("keydown", (e) => {
+          if (e.key === "Enter" && !e.shiftKey) {
+            e.preventDefault();
+            triggerGenerateOrInterrupt();
+          }
+        });
       });
 
       window.addEventListener("keydown", (e) => {
@@ -1031,6 +2623,71 @@
         }
       });
 
+      // Draggable Two-Column Splitter Controller
+      function initColumnResizer() {
+        const ws = document.querySelector("main.workspace");
+        const grip = $("colResizer");
+        if (!ws || !grip) return;
+
+        const clampWidth = (w) => {
+          const total = ws.clientWidth || window.innerWidth;
+          const maxW = Math.max(360, Math.min(Math.round(total * 0.72), total - 320));
+          return Math.max(340, Math.min(Math.round(w), maxW));
+        };
+        const applyWidth = (w, save = false) => {
+          if (!w) {
+            ws.style.removeProperty("--inspector-w");
+            inspectorWidth = null;
+          } else {
+            const clamped = clampWidth(w);
+            ws.style.setProperty("--inspector-w", clamped + "px");
+            inspectorWidth = clamped;
+          }
+          if (save) persistState();
+        };
+
+        if (inspectorWidth && window.innerWidth >= 980) {
+          applyWidth(inspectorWidth, false);
+        }
+
+        let dragStartX = 0, dragStartW = 0, isDragging = false;
+        grip.addEventListener("pointerdown", (e) => {
+          if (window.innerWidth < 980) return;
+          isDragging = true;
+          dragStartX = e.clientX;
+          dragStartW = ws.querySelector(".inspector-col").getBoundingClientRect().width;
+          grip.classList.add("dragging");
+          document.body.classList.add("col-resizing");
+          grip.setPointerCapture(e.pointerId);
+          e.preventDefault();
+        });
+        grip.addEventListener("pointermove", (e) => {
+          if (!isDragging) return;
+          applyWidth(dragStartW + (e.clientX - dragStartX), false);
+        });
+        const endDrag = (e) => {
+          if (!isDragging) return;
+          isDragging = false;
+          grip.classList.remove("dragging");
+          document.body.classList.remove("col-resizing");
+          try { grip.releasePointerCapture(e.pointerId); } catch (_) {}
+          persistState();
+        };
+        grip.addEventListener("pointerup", endDrag);
+        grip.addEventListener("pointercancel", endDrag);
+        grip.addEventListener("dblclick", () => applyWidth(null, true));
+        grip.addEventListener("keydown", (e) => {
+          const cur = ws.querySelector(".inspector-col").getBoundingClientRect().width;
+          if (e.key === "ArrowLeft") { e.preventDefault(); applyWidth(cur - 24, true); }
+          else if (e.key === "ArrowRight") { e.preventDefault(); applyWidth(cur + 24, true); }
+          else if (e.key === "Home") { e.preventDefault(); applyWidth(null, true); }
+        });
+        window.addEventListener("resize", () => {
+          if (inspectorWidth && window.innerWidth >= 980) applyWidth(inspectorWidth, false);
+        });
+      }
+
+      initColumnResizer();
       loadModels();
       refreshCacheInfo();
       connectWebSocket();

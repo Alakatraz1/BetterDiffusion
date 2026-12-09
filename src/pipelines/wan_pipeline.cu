@@ -1142,13 +1142,10 @@ void WanPipeline::run_stage2_denoise(formats::ModelTensorStore& store,
   pcie_bytes_out = streamer.total_pcie_streamed_bytes();
 }
 
-void WanPipeline::run_stage3_tiled_vae(formats::ModelTensorStore& store,
-                                       const GenerationRequest& req,
-                                       const std::vector<float>& host_latents, int lat_c, int lat_h,
-                                       int lat_w, std::vector<uint8_t>& rgb8_out) {
-  (void)store;
-  const std::string vae_file =
-      FindCompanionFile(req.vae_path, req.model_path, formats::ModelArch::COMPONENT_VAE, "wan");
+void DecodeWan21VaeLatents(cuda::CudaContext& ctx_, core::VramArena& vram_,
+                           core::PinnedHostArena& pinned_, const std::string& vae_file,
+                           const std::vector<float>& host_latents, int lat_c, int lat_h, int lat_w,
+                           int num_frames_in, std::vector<std::vector<uint8_t>>& all_frames_rgb8) {
   if (vae_file.empty()) {
     throw std::runtime_error(
         "Wan 2.1 VAE file (wan_2.1_vae.safetensors) not found. Pass --vae <path> or place it in models/vae/.");
@@ -1160,7 +1157,7 @@ void WanPipeline::run_stage3_tiled_vae(formats::ModelTensorStore& store,
   formats::ModelTensorStore vae_store;
   vae_store.add_file(vae_file);
 
-  const int num_frames = std::max(1, req.num_frames);
+  const int num_frames = std::max(1, num_frames_in);
   const int T_lat = 1 + (num_frames - 1) / 4;
   const size_t plane_lat = static_cast<size_t>(lat_h) * lat_w;
 
@@ -1450,11 +1447,26 @@ void WanPipeline::run_stage3_tiled_vae(formats::ModelTensorStore& store,
     if (y_start + cur_th >= lat_h) break;
   }
 
-  std::vector<std::vector<uint8_t>> all_frames_rgb8(static_cast<size_t>(total_out_frames));
+  all_frames_rgb8.assign(static_cast<size_t>(total_out_frames), {});
   for (int f = 0; f < total_out_frames; ++f) {
     cuda::FinalizeBlendedCanvasToRgb8(accum_rgb[f], accum_w[f], full_h, full_w,
                                       all_frames_rgb8[f]);
   }
+}
+
+void WanPipeline::run_stage3_tiled_vae(formats::ModelTensorStore& store,
+                                       const GenerationRequest& req,
+                                       const std::vector<float>& host_latents, int lat_c, int lat_h,
+                                       int lat_w, std::vector<uint8_t>& rgb8_out) {
+  (void)store;
+  const std::string vae_file =
+      FindCompanionFile(req.vae_path, req.model_path, formats::ModelArch::COMPONENT_VAE, "wan");
+  std::vector<std::vector<uint8_t>> all_frames_rgb8;
+  DecodeWan21VaeLatents(ctx_, vram_, pinned_, vae_file, host_latents, lat_c, lat_h, lat_w,
+                        req.num_frames, all_frames_rgb8);
+  const int total_out_frames = static_cast<int>(all_frames_rgb8.size());
+  const int full_h = lat_h * 8;
+  const int full_w = lat_w * 8;
 
   // Export crisp MP4 + set middle frame as rgb8_out preview
   std::string mp4_path = req.out_video_path;

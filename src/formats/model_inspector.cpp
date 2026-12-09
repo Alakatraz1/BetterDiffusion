@@ -18,6 +18,7 @@ std::string ModelInspector::arch_to_string(ModelArch arch) {
     case ModelArch::SDXL: return "SDXL";
     case ModelArch::SD1_5: return "SD1.5";
     case ModelArch::WAN_2_1: return "Wan2.1";
+    case ModelArch::KREA_2: return "Krea-2";
     case ModelArch::COMPONENT_VAE: return "VAE";
     case ModelArch::COMPONENT_CLIP: return "CLIP";
     case ModelArch::COMPONENT_T5: return "T5-XXL";
@@ -50,6 +51,9 @@ ModelInspection ModelInspector::inspect_tensors(const std::vector<TensorInfo>& t
   bool has_sdxl_adm = false;
   bool has_wan_dit = false;
   bool has_lora_keys = false;
+  bool has_lokr_keys = false;
+  bool has_krea2_dit = false;
+  bool has_nvfp4 = false;
   bool has_vae_decoder = false;
   bool has_t5_encoder = false;
   bool has_qwen_vl = false;
@@ -73,8 +77,21 @@ ModelInspection ModelInspector::inspect_tensors(const std::vector<TensorInfo>& t
       info.is_ztsnr = true;
     }
     if (n.find("lora_up") != std::string::npos || n.find("lora_down") != std::string::npos ||
-        n.find(".lora_A.") != std::string::npos || n.find(".lora_B.") != std::string::npos) {
+        n.find(".lora_A.") != std::string::npos || n.find(".lora_B.") != std::string::npos ||
+        n.find(".lokr_w1") != std::string::npos || n.find(".lokr_w2") != std::string::npos ||
+        n.find(".hada_w1_a") != std::string::npos) {
       has_lora_keys = true;
+      if (n.find(".lokr_w1") != std::string::npos || n.find(".lokr_w2") != std::string::npos) {
+        has_lokr_keys = true;
+      }
+    }
+    if (n.find("blocks.0.attn.wq.weight") != std::string::npos ||
+        n.find("txtfusion.refiner_blocks.") != std::string::npos ||
+        n == "txtmlp.1.weight") {
+      has_krea2_dit = true;
+    }
+    if (n.find("weight_scale_2") != std::string::npos) {
+      has_nvfp4 = true;
     }
     if (n.find("double_blocks.") != std::string::npos) {
       has_double_blocks = true;
@@ -163,7 +180,8 @@ ModelInspection ModelInspector::inspect_tensors(const std::vector<TensorInfo>& t
       has_t5_encoder = true;
     }
     if (n.find("model.layers.0.self_attn.q_proj") != std::string::npos ||
-        n.find("visual.blocks.") != std::string::npos) {
+        n.find("visual.blocks.") != std::string::npos ||
+        n.find("blk.0.attn_q_norm.weight") != std::string::npos) {
       has_qwen_vl = true;
     }
     if ((n == "img_in.weight" || n == "model.diffusion_model.img_in.weight") &&
@@ -188,6 +206,11 @@ ModelInspection ModelInspector::inspect_tensors(const std::vector<TensorInfo>& t
     }
     if (lower.find("umt5") != std::string::npos && !has_wan_dit) {
       has_t5_encoder = true;
+    }
+    if ((lower.find("qwen3") != std::string::npos || lower.find("qwen2.5") != std::string::npos ||
+         lower.find("qwen-vl") != std::string::npos || lower.find("qwenvl") != std::string::npos) &&
+        !has_qwen_dit && !has_krea2_dit) {
+      has_qwen_vl = true;
     }
   }
 
@@ -214,6 +237,11 @@ ModelInspection ModelInspector::inspect_tensors(const std::vector<TensorInfo>& t
     info.arch = ModelArch::COMPONENT_LORA;
   } else if (has_wan_dit) {
     info.arch = ModelArch::WAN_2_1;
+  } else if (has_krea2_dit) {
+    info.arch = ModelArch::KREA_2;
+    if (has_nvfp4) {
+      info.dominant_dtype = WeightDType::NVFP4;
+    }
   } else if (has_double_blocks && has_single_blocks) {
     info.arch = (has_flux2_modulation || info.dit_hidden_dim >= 4096) ? ModelArch::FLUX_2
                                                                       : ModelArch::FLUX_1;
@@ -233,8 +261,16 @@ ModelInspection ModelInspector::inspect_tensors(const std::vector<TensorInfo>& t
     info.arch = ModelArch::COMPONENT_VAE;
   }
 
-  info.display_tag =
-      "[" + arch_to_string(info.arch) + " " + dtype_to_short_tag(info.dominant_dtype) + "]";
+  if (info.arch == ModelArch::UNKNOWN) {
+    info.display_tag =
+        "[UNKNOWN " + dtype_to_short_tag(info.dominant_dtype) + "]";
+    info.unsupported_reason = "Unrecognized tensor layout / unsupported model architecture.";
+  } else if (info.arch == ModelArch::COMPONENT_LORA && has_lokr_keys) {
+    info.display_tag = "[LoKr " + dtype_to_short_tag(info.dominant_dtype) + "]";
+  } else {
+    info.display_tag =
+        "[" + arch_to_string(info.arch) + " " + dtype_to_short_tag(info.dominant_dtype) + "]";
+  }
   return info;
 }
 
@@ -273,6 +309,7 @@ ModelInspector::DirectoryCatalog ModelInspector::scan_directory(const std::strin
         case ModelArch::SDXL:
         case ModelArch::SD1_5:
         case ModelArch::WAN_2_1:
+        case ModelArch::KREA_2:
           cat.checkpoints.push_back(std::move(mi));
           break;
         case ModelArch::COMPONENT_LORA:
@@ -287,10 +324,27 @@ ModelInspector::DirectoryCatalog ModelInspector::scan_directory(const std::strin
           cat.companion_encoders.push_back(std::move(mi));
           break;
         default:
+          cat.unsupported.push_back(std::move(mi));
           break;
       }
+    } catch (const std::exception& e) {
+      ModelInspection bad;
+      bad.path = entry.path().string();
+      bad.filename = entry.path().filename().string();
+      std::error_code ec;
+      bad.file_size_bytes = entry.file_size(ec);
+      bad.display_tag = "[Unreadable]";
+      bad.unsupported_reason = e.what();
+      cat.unsupported.push_back(std::move(bad));
     } catch (...) {
-      // Skip unreadable or partial download files gracefully.
+      ModelInspection bad;
+      bad.path = entry.path().string();
+      bad.filename = entry.path().filename().string();
+      std::error_code ec;
+      bad.file_size_bytes = entry.file_size(ec);
+      bad.display_tag = "[Unreadable]";
+      bad.unsupported_reason = "Failed to parse model header.";
+      cat.unsupported.push_back(std::move(bad));
     }
   }
 
@@ -301,6 +355,7 @@ ModelInspector::DirectoryCatalog ModelInspector::scan_directory(const std::strin
   std::sort(cat.loras.begin(), cat.loras.end(), sort_by_name);
   std::sort(cat.companion_vaes.begin(), cat.companion_vaes.end(), sort_by_name);
   std::sort(cat.companion_encoders.begin(), cat.companion_encoders.end(), sort_by_name);
+  std::sort(cat.unsupported.begin(), cat.unsupported.end(), sort_by_name);
   return cat;
 }
 

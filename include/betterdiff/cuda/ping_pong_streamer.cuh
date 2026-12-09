@@ -31,7 +31,10 @@ struct StreamTensorDesc {
   size_t byte_size = 0;
   size_t src_byte_size = 0;
   size_t offset_in_block = 0;  // 256-byte aligned offset inside packed block slab
-  float weight_scale = 1.0f;   // Per-tensor dequant multiplier (used for Scaled FP8_E4M3)
+  float weight_scale = 1.0f;   // Per-tensor dequant multiplier (FP8_E4M3 or NVFP4 weight_scale_2)
+  const void* nvfp4_scale_src = nullptr;  // Optional swizzled F8_E4M3 block-16 scales for NVFP4
+  int64_t nvfp4_out_rows = 0;
+  int64_t nvfp4_in_cols = 0;
   std::vector<HostLoraPair> loras;
   bool has_lora() const noexcept { return !loras.empty(); }
   bool auto_quantized = false;

@@ -336,7 +336,14 @@ void PingPongStreamer::stage_block_to_host(StreamBlockPack& block, uint8_t* dst_
     if (td.byte_size == 0) {
       continue;
     }
-    if (td.has_lora()) {
+    if (td.dtype == formats::WeightDType::NVFP4 && td.nvfp4_scale_src != nullptr) {
+      const size_t q_bytes =
+          static_cast<size_t>(td.nvfp4_out_rows) * static_cast<size_t>(td.nvfp4_in_cols >> 1);
+      std::memcpy(dst_host + td.offset_in_block, td.mmap_src, q_bytes);
+      UnswizzleNvfp4BlockScalesCpu(static_cast<const uint8_t*>(td.nvfp4_scale_src),
+                                   dst_host + td.offset_in_block + q_bytes, td.nvfp4_out_rows,
+                                   td.nvfp4_in_cols >> 4);
+    } else if (td.has_lora()) {
       if (td.mmap_src == nullptr) continue;
       ApplyHostLoraFusion(td, dst_host + td.offset_in_block);
     } else if (bdq_mmap != nullptr && td.bdq_file_offset > 0) {

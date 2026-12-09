@@ -33,6 +33,7 @@ enum class WeightDType : uint32_t {
   BF16 = 30,
   FP8_E4M3 = 100,
   U8 = 101,
+  NVFP4 = 102,
   UNKNOWN = 999
 };
 
