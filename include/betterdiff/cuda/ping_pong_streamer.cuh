@@ -4,9 +4,13 @@
 #include "betterdiff/cuda/cuda_context.cuh"
 #include "betterdiff/formats/gguf_parser.hpp"
 
+#include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -117,8 +121,19 @@ class PingPongStreamer {
 
  private:
   void issue_prefetch_async(size_t block_idx);
+  void stage_nvfp4_scales_to_vram(const StreamBlockPack& block, const uint8_t* h_swz_src,
+                                   uint8_t* vram_dst, size_t swz_bytes);
+  static size_t block_nvfp4_swz_bytes(const StreamBlockPack& block);
   static void stage_block_to_host(StreamBlockPack& block, uint8_t* dst_host,
-                                  const uint8_t* bdq_mmap = nullptr);
+                                  const uint8_t* bdq_mmap = nullptr,
+                                  uint8_t* dst_swz_host = nullptr);
+  void close_bdq_mmap() noexcept;
+  void start_stage_worker();
+  void stop_stage_worker();
+  void drain_stage_worker();
+  void stage_worker_loop();
+  void request_bg_stage(size_t block_idx, int slot);
+  void ensure_bounce_staged(size_t block_idx, int slot);
 
   CudaContext& ctx_;
   core::VramArena& vram_;
@@ -132,9 +147,26 @@ class PingPongStreamer {
   uint8_t* bounce_host_slots_[2] = {nullptr, nullptr};
   cudaEvent_t slot_ready_events_[2] = {nullptr, nullptr};
   cudaEvent_t slot_free_events_[2] = {nullptr, nullptr};
+  cudaEvent_t bounce_dma_done_[2] = {nullptr, nullptr};
   int64_t slot_loaded_block_[2] = {-1, -1};
   bool slot_has_inflight_compute_[2] = {false, false};
   uint64_t total_streamed_bytes_ = 0;
+
+  uint8_t* d_nvfp4_swz_tmp_ = nullptr;
+  uint8_t* h_nvfp4_swz_tmp_[2] = {nullptr, nullptr};
+  size_t max_nvfp4_swz_bytes_ = 0;
+
+  int bdq_fd_ = -1;
+  const uint8_t* bdq_base_ = nullptr;
+  size_t bdq_len_ = 0;
+
+  std::thread stage_worker_;
+  std::mutex stage_mu_;
+  std::condition_variable stage_cv_;
+  bool stage_stop_ = false;
+  int64_t stage_req_block_[2] = {-1, -1};
+  bool stage_slot_busy_[2] = {false, false};
+  int64_t staged_bounce_block_[2] = {-1, -1};
 };
 
 }  // namespace betterdiff::cuda

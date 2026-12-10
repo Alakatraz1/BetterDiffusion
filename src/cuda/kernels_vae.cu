@@ -234,6 +234,42 @@ __device__ __forceinline__ uint4 LoadConvWeight8Halfs(const uint8_t* __restrict_
   return out;
 }
 
+__device__ __forceinline__ void VaeLdMatrixX4(uint32_t (&reg)[4], const void* smem_ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+               : "=r"(reg[0]), "=r"(reg[1]), "=r"(reg[2]), "=r"(reg[3])
+               : "r"(addr));
+#else
+  (void)reg; (void)smem_ptr;
+#endif
+}
+
+__device__ __forceinline__ void VaeLdMatrixX2(uint32_t (&reg)[2], const void* smem_ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
+               : "=r"(reg[0]), "=r"(reg[1])
+               : "r"(addr));
+#else
+  (void)reg; (void)smem_ptr;
+#endif
+}
+
+__device__ __forceinline__ void VaeMmaM16N8K16(float (&d)[4], const uint32_t (&a)[4],
+                                                const uint32_t (&b)[2], const float (&c)[4]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+      : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]),
+        "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3]));
+#else
+  (void)d; (void)a; (void)b; (void)c;
+#endif
+}
+
 template <typename T, int kMode, int kWMode>
 __global__ __launch_bounds__(256, 2) void ImplicitIm2colWmmaConv2dKernel(
     const T* __restrict__ d_in, const uint8_t* __restrict__ d_weight,
@@ -256,6 +292,7 @@ __global__ __launch_bounds__(256, 2) void ImplicitIm2colWmmaConv2dKernel(
 
   const int tid = threadIdx.x;
   const int warp_id = tid >> 5;
+  const int lane = tid & 31;
   const int warp_m = (warp_id >> 1) * 32;
   const int warp_n = (warp_id & 1) * 32;
 
@@ -282,6 +319,9 @@ __global__ __launch_bounds__(256, 2) void ImplicitIm2colWmmaConv2dKernel(
   const int oh1 = rem1 / W_out;
   const int ow1 = rem1 - oh1 * W_out;
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  float acc[2][4][4] = {{{0.0f}}};
+#else
   wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2][2];
   #pragma unroll
   for (int mi = 0; mi < 2; ++mi) {
@@ -290,6 +330,7 @@ __global__ __launch_bounds__(256, 2) void ImplicitIm2colWmmaConv2dKernel(
       wmma::fill_fragment(acc[mi][ni], 0.0f);
     }
   }
+#endif
 
   // Prologue: load first BK tile into shared buffer 0.
   {
@@ -320,6 +361,27 @@ __global__ __launch_bounds__(256, 2) void ImplicitIm2colWmmaConv2dKernel(
                                              next_k + load_c, C_out, K_total);
     }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    #pragma unroll
+    for (int k_sub = 0; k_sub < BK; k_sub += 16) {
+      uint32_t a_reg[2][4];
+      #pragma unroll
+      for (int mi = 0; mi < 2; ++mi) {
+        VaeLdMatrixX4(a_reg[mi], &shared.ab.smem_A[buf][warp_m + mi * 16 + (lane & 15)]
+                                                    [k_sub + ((lane >> 4) << 3)]);
+      }
+      const int b_k_col = k_sub + ((lane >> 3) & 1) * 8;
+      #pragma unroll
+      for (int ni = 0; ni < 4; ++ni) {
+        uint32_t b_reg[2];
+        VaeLdMatrixX2(b_reg, &shared.ab.smem_B[buf][warp_n + ni * 8 + (lane & 7)][b_k_col]);
+        #pragma unroll
+        for (int mi = 0; mi < 2; ++mi) {
+          VaeMmaM16N8K16(acc[mi][ni], a_reg[mi], b_reg, acc[mi][ni]);
+        }
+      }
+    }
+#else
     #pragma unroll
     for (int k_sub = 0; k_sub < BK; k_sub += 16) {
       wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a_frag[2];
@@ -342,6 +404,7 @@ __global__ __launch_bounds__(256, 2) void ImplicitIm2colWmmaConv2dKernel(
         }
       }
     }
+#endif
 
     if (next_k < K_total) {
       const int next_buf = buf ^ 1;
@@ -353,10 +416,40 @@ __global__ __launch_bounds__(256, 2) void ImplicitIm2colWmmaConv2dKernel(
     }
   }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  const int group = lane >> 2;
+  const int col_pair = (lane & 3) * 2;
+  #pragma unroll
+  for (int mi = 0; mi < 2; ++mi) {
+    const int row0 = block_m + warp_m + mi * 16 + group;
+    const int row1 = row0 + 8;
+    const int b_r0 = (row0 < M_total) ? (row0 / H_outxW_out) : 0;
+    const int hw_r0 = (row0 < M_total) ? (row0 - b_r0 * H_outxW_out) : 0;
+    const int b_r1 = (row1 < M_total) ? (row1 / H_outxW_out) : 0;
+    const int hw_r1 = (row1 < M_total) ? (row1 - b_r1 * H_outxW_out) : 0;
+    #pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {
+      const int oc0 = block_n + warp_n + ni * 8 + col_pair;
+      const int oc1 = oc0 + 1;
+      const float bv0 = (oc0 < C_out) ? ReadConvBias(d_bias, bias_dtype, oc0) : 0.0f;
+      const float bv1 = (oc1 < C_out) ? ReadConvBias(d_bias, bias_dtype, oc1) : 0.0f;
+      auto wr = [&](int r, int br, int hwr, int oc, float reg_v, float bv) {
+        if (r >= M_total || oc >= C_out) return;
+        const float v = reg_v * out_scale + bv;
+        const int64_t out_idx = (static_cast<int64_t>(br) * C_out + oc) * H_outxW_out + hwr;
+        if constexpr (std::is_same_v<T, __half>) d_out[out_idx] = __float2half(v);
+        else d_out[out_idx] = v;
+      };
+      wr(row0, b_r0, hw_r0, oc0, acc[mi][ni][0], bv0);
+      wr(row0, b_r0, hw_r0, oc1, acc[mi][ni][1], bv1);
+      wr(row1, b_r1, hw_r1, oc0, acc[mi][ni][2], bv0);
+      wr(row1, b_r1, hw_r1, oc1, acc[mi][ni][3], bv1);
+    }
+  }
+#else
   __syncthreads();
 
   // Write results directly into NCHW output layout!
-  const int lane = tid & 31;
   #pragma unroll
   for (int mi = 0; mi < 2; ++mi) {
     #pragma unroll
@@ -387,6 +480,7 @@ __global__ __launch_bounds__(256, 2) void ImplicitIm2colWmmaConv2dKernel(
       __syncwarp();
     }
   }
+#endif
 }
 
 template <typename T>
@@ -430,8 +524,9 @@ void DispatchWmmaConv2d(const T* d_in, const void* d_weight, formats::WeightDTyp
   }
 }
 
-// Direct FP32 Conv2d path for tiny channel counts (e.g. C_out == 3 or 4 final RGB/latent convs
-// where full FP32 precision without FP16 input rounding preserves exact color gradients).
+// Cooperative shared-memory FP32 Conv2d path for tiny output channel counts (e.g. C_out == 3/4):
+// 256 threads/CTA share the same (b, oc) so weights are decoded once per CTA into SMEM and all
+// spatial reads/writes are 100% coalesced along W_out.
 template <typename T>
 __global__ void DirectFp32Conv2dSmallOutKernel(const T* __restrict__ d_in,
                                                const uint8_t* __restrict__ d_weight,
@@ -441,43 +536,65 @@ __global__ void DirectFp32Conv2dSmallOutKernel(const T* __restrict__ d_in,
                                                T* __restrict__ d_out, int batch_n, int C_in, int H,
                                                int W, int C_out, int kH, int kW, int stride,
                                                int pad, int H_out, int W_out, float weight_scale) {
-  const int64_t total = static_cast<int64_t>(batch_n) * C_out * H_out * W_out;
-  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= total) return;
+  (void)batch_n;
+  __shared__ float s_w[4096];
 
-  const int ow = static_cast<int>(idx % W_out);
-  int64_t rem = idx / W_out;
-  const int oh = static_cast<int>(rem % H_out);
-  rem /= H_out;
-  const int oc = static_cast<int>(rem % C_out);
-  const int b = static_cast<int>(rem / C_out);
-
+  const int HW_out = H_out * W_out;
+  const int hw = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int oc = static_cast<int>(blockIdx.y);
+  const int b = static_cast<int>(blockIdx.z);
   const int K_total = C_in * kH * kW;
+  const int oh = hw / W_out;
+  const int ow = hw - oh * W_out;
+  const int ih_base = oh * stride - pad;
+  const int iw_base = ow * stride - pad;
+  const int64_t HW_in = static_cast<int64_t>(H) * W;
+  const int64_t b_base = static_cast<int64_t>(b) * C_in;
+  const int kHxkW = kH * kW;
+
   float dot = 0.0f;
-  for (int ic = 0; ic < C_in; ++ic) {
-    for (int kh = 0; kh < kH; ++kh) {
-      const int ih = oh * stride - pad + kh;
-      if (ih < 0 || ih >= H) continue;
-      for (int kw = 0; kw < kW; ++kw) {
-        const int iw = ow * stride - pad + kw;
-        if (iw < 0 || iw >= W) continue;
-        const int64_t in_idx = ((static_cast<int64_t>(b) * C_in + ic) * H + ih) * W + iw;
-        float iv = 0.0f;
-        if constexpr (std::is_same_v<T, __half>) {
-          iv = __half2float(d_in[in_idx]);
-        } else {
-          iv = d_in[in_idx];
+  for (int k_base = 0; k_base < K_total; k_base += 4096) {
+    const int k_chunk = min(4096, K_total - k_base);
+    for (int i = threadIdx.x; i < k_chunk; i += blockDim.x) {
+      s_w[i] = DecodeConvWeight(d_weight, weight_dtype, oc, k_base + i, K_total);
+    }
+    __syncthreads();
+
+    if (hw < HW_out) {
+      int k_local = 0;
+      const int ic_start = k_base / kHxkW;
+      const int k_end = k_base + k_chunk;
+      for (int k = k_base; k < k_end; ++k, ++k_local) {
+        const int ic = (k_base == 0) ? (k / kHxkW) : ((ic_start * kHxkW <= k) ? (k / kHxkW) : (k / kHxkW));
+        const int rem = k - ic * kHxkW;
+        const int kh = rem / kW;
+        const int kw = rem - kh * kW;
+        const int ih = ih_base + kh;
+        const int iw = iw_base + kw;
+        if (static_cast<unsigned>(ih) < static_cast<unsigned>(H) &&
+            static_cast<unsigned>(iw) < static_cast<unsigned>(W)) {
+          const int64_t in_idx = ((b_base + ic) * HW_in) + static_cast<int64_t>(ih) * W + iw;
+          float iv = 0.0f;
+          if constexpr (std::is_same_v<T, __half>) {
+            iv = __half2float(d_in[in_idx]);
+          } else {
+            iv = d_in[in_idx];
+          }
+          dot += iv * s_w[k_local];
         }
-        const int gk = (ic * kH + kh) * kW + kw;
-        dot += iv * DecodeConvWeight(d_weight, weight_dtype, oc, gk, K_total);
       }
     }
+    __syncthreads();
   }
-  const float sum = dot * weight_scale + ReadConvBias(d_bias, bias_dtype, oc);
-  if constexpr (std::is_same_v<T, __half>) {
-    d_out[idx] = __float2half(sum);
-  } else {
-    d_out[idx] = sum;
+
+  if (hw < HW_out) {
+    const float sum = dot * weight_scale + ReadConvBias(d_bias, bias_dtype, oc);
+    const int64_t out_idx = (static_cast<int64_t>(b) * C_out + oc) * HW_out + hw;
+    if constexpr (std::is_same_v<T, __half>) {
+      d_out[out_idx] = __float2half(sum);
+    } else {
+      d_out[out_idx] = sum;
+    }
   }
 }
 
@@ -617,8 +734,9 @@ void launch_conv2d_nchw_f16(const __half* d_in, const void* d_weight,
   if (N <= 0 || H_out <= 0 || W_out <= 0) return;
 
   if (C_out <= 8) {
-    const int64_t total = static_cast<int64_t>(N) * C_out * H_out * W_out;
-    DirectFp32Conv2dSmallOutKernel<__half><<<static_cast<int>((total + 255) / 256), 256, 0, stream>>>(
+    dim3 grid(static_cast<unsigned>((H_out * W_out + 255) / 256), static_cast<unsigned>(C_out),
+              static_cast<unsigned>(N));
+    DirectFp32Conv2dSmallOutKernel<__half><<<grid, 256, 0, stream>>>(
         d_in, static_cast<const uint8_t*>(d_weight), weight_dtype, d_bias, bias_dtype, d_out, N,
         C_in, H, W, C_out, kH, kW, stride, pad, H_out, W_out, weight_scale);
   } else {
@@ -639,8 +757,9 @@ void launch_conv2d_nchw_f32(const float* d_in, const void* d_weight,
   if (N <= 0 || H_out <= 0 || W_out <= 0) return;
 
   if (C_out <= 8) {
-    const int64_t total = static_cast<int64_t>(N) * C_out * H_out * W_out;
-    DirectFp32Conv2dSmallOutKernel<float><<<static_cast<int>((total + 255) / 256), 256, 0, stream>>>(
+    dim3 grid(static_cast<unsigned>((H_out * W_out + 255) / 256), static_cast<unsigned>(C_out),
+              static_cast<unsigned>(N));
+    DirectFp32Conv2dSmallOutKernel<float><<<grid, 256, 0, stream>>>(
         d_in, static_cast<const uint8_t*>(d_weight), weight_dtype, d_bias, bias_dtype, d_out, N,
         C_in, H, W, C_out, kH, kW, stride, pad, H_out, W_out, weight_scale);
   } else {

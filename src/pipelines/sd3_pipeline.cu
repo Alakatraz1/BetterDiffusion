@@ -5,6 +5,7 @@
 #include "betterdiff/cuda/kernels_norms_acts.cuh"
 #include "betterdiff/cuda/kernels_quant.cuh"
 #include "betterdiff/cuda/kernels_vae.cuh"
+#include "betterdiff/pipelines/pipeline_utils.cuh"
 
 #include <algorithm>
 #include <chrono>
@@ -19,14 +20,15 @@ namespace betterdiff::pipelines {
 
 namespace {
 
-cuda::StreamTensorDesc Sd3Desc(const std::string& key, const formats::TensorInfo* ti) {
-  cuda::StreamTensorDesc d;
-  d.key = key;
-  if (ti != nullptr) {
-    d.dtype = ti->dtype;
-    d.shape = ti->shape;
-    d.mmap_src = ti->data;
-    d.byte_size = ti->byte_size;
+cuda::StreamTensorDesc Sd3Desc(const std::string& key, const formats::TensorInfo* ti,
+                                 const formats::ModelTensorStore* store = nullptr) {
+  cuda::StreamTensorDesc d = MakeRawStreamDesc(key, ti);
+  if (ti != nullptr && store != nullptr && ti->dtype == formats::WeightDType::FP8_E4M3) {
+    const std::string stem = StripWeightSuffix(ti->name);
+    if (const auto* sc = store->find_any({stem + ".scale_weight", stem + ".weight_scale",
+                                          ti->name + "_scale", stem + ".scale"})) {
+      d.weight_scale = ReadTensorScalarF32(sc);
+    }
   }
   return d;
 }
@@ -80,8 +82,12 @@ CachedConditioning Sd3Pipeline::run_stage1_encode(formats::ModelTensorStore& sto
       formats::ModelTensorStore ext;
       formats::ModelTensorStore* s = &store;
       std::string pfx = "text_encoders.clip_l.transformer.";
-      if (!req.clip_l_path.empty()) {
-        ext.add_file(req.clip_l_path);
+      std::string clip_l_file = req.clip_l_path;
+      if (clip_l_file.empty() && store.find(pfx + "text_model.embeddings.position_embedding.weight") == nullptr) {
+        clip_l_file = FindCompanionBySubtype("", req.model_path, formats::ModelArch::COMPONENT_CLIP, "clip-l");
+      }
+      if (!clip_l_file.empty()) {
+        ext.add_file(clip_l_file);
         s = &ext;
         pfx = "";
       }
@@ -97,8 +103,12 @@ CachedConditioning Sd3Pipeline::run_stage1_encode(formats::ModelTensorStore& sto
       formats::ModelTensorStore ext;
       formats::ModelTensorStore* s = &store;
       std::string pfx = "text_encoders.clip_g.transformer.";
-      if (!req.clip_g_path.empty()) {
-        ext.add_file(req.clip_g_path);
+      std::string clip_g_file = req.clip_g_path;
+      if (clip_g_file.empty() && store.find(pfx + "text_model.embeddings.position_embedding.weight") == nullptr) {
+        clip_g_file = FindCompanionBySubtype("", req.model_path, formats::ModelArch::COMPONENT_CLIP, "clip-g");
+      }
+      if (!clip_g_file.empty()) {
+        ext.add_file(clip_g_file);
         s = &ext;
         pfx = "";
       }
@@ -114,8 +124,12 @@ CachedConditioning Sd3Pipeline::run_stage1_encode(formats::ModelTensorStore& sto
     {
       formats::ModelTensorStore ext;
       formats::ModelTensorStore* s = &store;
-      if (!req.t5_path.empty()) {
-        ext.add_file(req.t5_path);
+      std::string t5_file = req.t5_path;
+      if (t5_file.empty() && store.find("text_encoders.t5xxl.transformer.encoder.block.0.layer.0.SelfAttention.q.weight") == nullptr) {
+        t5_file = FindCompanionBySubtype("", req.model_path, formats::ModelArch::COMPONENT_T5, "t5-xxl");
+      }
+      if (!t5_file.empty()) {
+        ext.add_file(t5_file);
         s = &ext;
       }
       execute_t5_encoder_gpu(*s, t5_tokenizer_.encode(text, t5_len, true), t5_hid);
@@ -213,32 +227,32 @@ void Sd3Pipeline::run_stage2_denoise(formats::ModelTensorStore& store,
     has_ctx_pre_only.push_back(pre_only);
 
     std::vector<cuda::StreamTensorDesc> descs = {
-        Sd3Desc("x_mod_w", store.find(bp + ".x_block.adaLN_modulation.1.weight")),
+        Sd3Desc("x_mod_w", store.find(bp + ".x_block.adaLN_modulation.1.weight"), &store),
         Sd3Desc("x_mod_b", store.find(bp + ".x_block.adaLN_modulation.1.bias")),
-        Sd3Desc("x_qkv_w", x_qkv_w),
+        Sd3Desc("x_qkv_w", x_qkv_w, &store),
         Sd3Desc("x_qkv_b", store.find(bp + ".x_block.attn.qkv.bias")),
         Sd3Desc("x_qn_w", store.find(bp + ".x_block.attn.ln_q.weight")),
         Sd3Desc("x_kn_w", store.find(bp + ".x_block.attn.ln_k.weight")),
-        Sd3Desc("x_proj_w", store.find(bp + ".x_block.attn.proj.weight")),
+        Sd3Desc("x_proj_w", store.find(bp + ".x_block.attn.proj.weight"), &store),
         Sd3Desc("x_proj_b", store.find(bp + ".x_block.attn.proj.bias")),
-        Sd3Desc("x_mlp0_w", store.find(bp + ".x_block.mlp.fc1.weight")),
+        Sd3Desc("x_mlp0_w", store.find(bp + ".x_block.mlp.fc1.weight"), &store),
         Sd3Desc("x_mlp0_b", store.find(bp + ".x_block.mlp.fc1.bias")),
-        Sd3Desc("x_mlp2_w", store.find(bp + ".x_block.mlp.fc2.weight")),
+        Sd3Desc("x_mlp2_w", store.find(bp + ".x_block.mlp.fc2.weight"), &store),
         Sd3Desc("x_mlp2_b", store.find(bp + ".x_block.mlp.fc2.bias")),
 
-        Sd3Desc("c_mod_w", store.find(bp + ".context_block.adaLN_modulation.1.weight")),
+        Sd3Desc("c_mod_w", store.find(bp + ".context_block.adaLN_modulation.1.weight"), &store),
         Sd3Desc("c_mod_b", store.find(bp + ".context_block.adaLN_modulation.1.bias")),
-        Sd3Desc("c_qkv_w", store.find(bp + ".context_block.attn.qkv.weight")),
+        Sd3Desc("c_qkv_w", store.find(bp + ".context_block.attn.qkv.weight"), &store),
         Sd3Desc("c_qkv_b", store.find(bp + ".context_block.attn.qkv.bias")),
         Sd3Desc("c_qn_w", store.find(bp + ".context_block.attn.ln_q.weight")),
         Sd3Desc("c_kn_w", store.find(bp + ".context_block.attn.ln_k.weight")),
     };
     if (!pre_only) {
-      descs.push_back(Sd3Desc("c_proj_w", store.find(bp + ".context_block.attn.proj.weight")));
+      descs.push_back(Sd3Desc("c_proj_w", store.find(bp + ".context_block.attn.proj.weight"), &store));
       descs.push_back(Sd3Desc("c_proj_b", store.find(bp + ".context_block.attn.proj.bias")));
-      descs.push_back(Sd3Desc("c_mlp0_w", store.find(bp + ".context_block.mlp.fc1.weight")));
+      descs.push_back(Sd3Desc("c_mlp0_w", store.find(bp + ".context_block.mlp.fc1.weight"), &store));
       descs.push_back(Sd3Desc("c_mlp0_b", store.find(bp + ".context_block.mlp.fc1.bias")));
-      descs.push_back(Sd3Desc("c_mlp2_w", store.find(bp + ".context_block.mlp.fc2.weight")));
+      descs.push_back(Sd3Desc("c_mlp2_w", store.find(bp + ".context_block.mlp.fc2.weight"), &store));
       descs.push_back(Sd3Desc("c_mlp2_b", store.find(bp + ".context_block.mlp.fc2.bias")));
     }
     streamer.add_block("sd3_joint_" + std::to_string(i), descs);
@@ -358,6 +372,7 @@ void Sd3Pipeline::run_stage2_denoise(formats::ModelTensorStore& store,
   teacache.reset(req.steps, lat_numel, vram_);
 
   const size_t step_mark = vram_.mark();
+  float* h_t_pin = pinned_.alloc_typed<float>(static_cast<size_t>(B), 16);
 
   for (int step = 0; step < req.steps; ++step) {
     if (core::LifecycleManager::instance().is_abort_requested()) break;
@@ -367,9 +382,9 @@ void Sd3Pipeline::run_stage2_denoise(formats::ModelTensorStore& store,
     const float sigma = sigmas[step];
     const float sigma_next = sigmas[step + 1];
 
-    std::vector<float> h_t(static_cast<size_t>(B), sigma * 1000.0f);
+    for (int bi = 0; bi < B; ++bi) h_t_pin[bi] = sigma * 1000.0f;
     float* d_t = vram_.alloc_typed<float>(static_cast<size_t>(B), 256);
-    BD_CUDA_CHECK(cudaMemcpyAsync(d_t, h_t.data(), B * sizeof(float), cudaMemcpyHostToDevice,
+    BD_CUDA_CHECK(cudaMemcpyAsync(d_t, h_t_pin, B * sizeof(float), cudaMemcpyHostToDevice,
                                   ctx_.stream_compute()));
     float* d_sin = vram_.alloc_typed<float>(static_cast<size_t>(B * 256), 256);
     float* d_mid = vram_.alloc_typed<float>(static_cast<size_t>(B * D), 256);
@@ -619,9 +634,15 @@ void Sd3Pipeline::run_stage3_tiled_vae(formats::ModelTensorStore& store,
                                        const std::vector<float>& host_latents, int lat_c, int lat_h,
                                        int lat_w, std::vector<uint8_t>& rgb8_out) {
   // SD3.5 16-channel VAE constants: scale_factor = 1.5305, shift_factor = 0.0609
-  if (!req.vae_path.empty()) {
+  std::string vae_file = req.vae_path;
+  if (vae_file.empty() && store.find("first_stage_model.decoder.conv_in.weight") == nullptr &&
+      store.find("decoder.conv_in.weight") == nullptr) {
+    vae_file = FindCompanionBySubtype("", req.model_path, formats::ModelArch::COMPONENT_VAE,
+                                      "flux-16ch");
+  }
+  if (!vae_file.empty()) {
     formats::ModelTensorStore ext_vae;
-    ext_vae.add_file(req.vae_path);
+    ext_vae.add_file(vae_file);
     execute_kl_vae_decoder_gpu(ext_vae, host_latents, lat_c, lat_h, lat_w, 1.5305f, 0.0609f, false,
                                rgb8_out);
     ext_vae.close_all();

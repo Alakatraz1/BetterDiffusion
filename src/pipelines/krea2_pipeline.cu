@@ -5,6 +5,7 @@
 #include "betterdiff/cuda/kernels_norms_acts.cuh"
 #include "betterdiff/cuda/kernels_quant.cuh"
 #include "betterdiff/cuda/kernels_vae.cuh"
+#include "betterdiff/pipelines/pipeline_utils.cuh"
 #include "betterdiff/pipelines/teacache.hpp"
 #include "betterdiff/pipelines/wan_pipeline.hpp"
 
@@ -14,6 +15,7 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <iostream>
 #include <random>
 #include <stdexcept>
 #include <vector>
@@ -24,104 +26,22 @@ namespace betterdiff::pipelines {
 
 namespace {
 
-// Krea-2 conditioning taps 12 intermediate layers of Qwen3-VL-4B BEFORE each block executes.
+// Krea-2 conditioning taps 12 intermediate layers of Qwen3-4B / Qwen3-VL-4B BEFORE each block executes.
 constexpr std::array<int, 12> kKrea2TapLayers = {2, 5, 8, 11, 14, 17, 20, 23, 26, 29, 32, 35};
-
-std::string LowerAscii(std::string s) {
-  std::transform(s.begin(), s.end(), s.begin(),
-                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-  return s;
-}
-
-std::string FindKreaCompanion(const std::string& explicit_path, const std::string& model_path,
-                              formats::ModelArch target_arch, const std::string& name_hint) {
-  if (!explicit_path.empty() && fs::exists(explicit_path)) {
-    return explicit_path;
-  }
-  std::vector<fs::path> search_dirs;
-  if (!model_path.empty()) {
-    fs::path mp(model_path);
-    if (mp.has_parent_path()) {
-      search_dirs.push_back(mp.parent_path());
-      if (mp.parent_path().has_parent_path()) {
-        search_dirs.push_back(mp.parent_path().parent_path());
-      }
-    }
-  }
-  search_dirs.push_back(fs::current_path() / "models");
-
-  std::string best_match;
-  for (const auto& dir : search_dirs) {
-    if (!fs::exists(dir)) continue;
-    auto cat = formats::ModelInspector::scan_directory(dir.string());
-    const auto& list = (target_arch == formats::ModelArch::COMPONENT_VAE) ? cat.companion_vaes
-                                                                          : cat.companion_encoders;
-    for (const auto& m : list) {
-      if (m.arch != target_arch) continue;
-      if (best_match.empty()) best_match = m.path;
-      if (!name_hint.empty() && LowerAscii(m.filename).find(name_hint) != std::string::npos) {
-        return m.path;
-      }
-    }
-    if (!best_match.empty()) return best_match;
-  }
-  return best_match;
-}
 
 const formats::TensorInfo* FindKreaTensor(const formats::ModelTensorStore& store,
                                           const std::string& key) {
-  if (const auto* t = store.find(key)) return t;
-  return store.find("model.diffusion_model." + key);
+  return FindTensorOptionalPrefix(store, key);
 }
 
-// Builds a PingPongStreamer tensor descriptor for a linear layer (supports native NVFP4 + BF16/F16).
 cuda::StreamTensorDesc MakeKreaLinearDesc(const std::string& key,
                                           const formats::ModelTensorStore& store,
                                           const std::string& base_name) {
-  cuda::StreamTensorDesc d;
-  d.key = key;
-  const auto* w = FindKreaTensor(store, base_name + ".weight");
-  if (w == nullptr) {
-    throw std::runtime_error("Krea-2 checkpoint missing tensor: " + base_name + ".weight");
-  }
-  const auto* ws1 = FindKreaTensor(store, base_name + ".weight_scale");
-  const auto* ws2 = FindKreaTensor(store, base_name + ".weight_scale_2");
-  if (w->dtype == formats::WeightDType::U8 && ws1 != nullptr && ws2 != nullptr &&
-      w->shape.size() == 2) {
-    const int64_t N = w->shape[0];
-    const int64_t K = w->shape[1] * 2;
-    d.dtype = formats::WeightDType::NVFP4;
-    d.shape = {N, K};
-    d.mmap_src = w->data;
-    d.nvfp4_scale_src = ws1->data;
-    d.nvfp4_out_rows = N;
-    d.nvfp4_in_cols = K;
-    d.byte_size = static_cast<size_t>(N * (K >> 1) + N * (K >> 4));
-    if (ws2->dtype == formats::WeightDType::F32 && ws2->byte_size >= 4) {
-      std::memcpy(&d.weight_scale, ws2->data, sizeof(float));
-    } else if (ws2->data != nullptr) {
-      cuda::DequantizeRowCpu(ws2->data, ws2->dtype, &d.weight_scale, 1);
-    }
-  } else {
-    d.dtype = w->dtype;
-    d.shape = w->shape;
-    d.mmap_src = w->data;
-    d.byte_size = w->byte_size;
-    d.weight_scale = 1.0f;
-  }
-  return d;
+  return MakeScaledLinearDesc(key, store, base_name);
 }
 
 cuda::StreamTensorDesc MakeRawDesc(const std::string& key, const formats::TensorInfo* ti) {
-  cuda::StreamTensorDesc d;
-  d.key = key;
-  if (ti != nullptr) {
-    d.dtype = ti->dtype;
-    d.shape = ti->shape;
-    d.mmap_src = ti->data;
-    d.byte_size = ti->byte_size;
-  }
-  return d;
+  return MakeRawStreamDesc(key, ti);
 }
 
 // Uploads a zero-centered Krea-2 RMSNorm `.scale` vector (`weight = 1.0f + scale`) as FP32 on GPU.
@@ -198,26 +118,6 @@ __global__ void AddModLinF32Kernel(const float* __restrict__ tvec, const uint8_t
   out[idx] = tvec[idx] + mv;
 }
 
-// Kronecker left contraction: z[m, i, v] = sum_{u=0}^{q-1} w1[i, u] * x[m, u * s + v]
-// Input x: [M, q * s], w1: [p, q] (FP32), Output z: [M * p, s] (FP16).
-__global__ void LokrLeftContractF16Kernel(const __half* __restrict__ x, const float* __restrict__ w1,
-                                          __half* __restrict__ z, int M, int p, int q, int s) {
-  const int64_t total = static_cast<int64_t>(M) * p * s;
-  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= total) return;
-  const int v = static_cast<int>(idx % s);
-  const int64_t mp = idx / s;
-  const int i = static_cast<int>(mp % p);
-  const int m = static_cast<int>(mp / p);
-  const int64_t x_row = static_cast<int64_t>(m) * (q * s);
-  float acc = 0.0f;
-  for (int u = 0; u < q; ++u) {
-    acc += w1[i * q + u] * __half2float(x[x_row + u * s + v]);
-  }
-  z[idx] = __float2half(acc);
-}
-
-// Patchify [16, H_lat, W_lat] -> [H_p * W_p, 64] matching einops "c (h 2) (w 2) -> (h w) (c 2 2)".
 __global__ void KreaPatchifyKernel(const float* __restrict__ lat, __half* __restrict__ patches,
                                    int C, int H_lat, int W_lat, int h_p, int w_p) {
   const int64_t img_tokens = static_cast<int64_t>(h_p) * w_p;
@@ -257,23 +157,6 @@ __global__ void KreaUnpatchifyKernel(const __half* __restrict__ patches, float* 
   out_lat[idx] = __half2float(patches[static_cast<int64_t>(tok) * (C * 4) + f]);
 }
 
-// Descriptor for optional runtime LoRA / LoKr adapter attached to a linear layer in block `blk`.
-struct RuntimeAdapter {
-  bool is_lokr = false;
-  float strength = 1.0f;
-  std::string key_a;  // lora_A / lora_down OR lokr_w1
-  std::string key_b;  // lora_B / lora_up   OR lokr_w2
-  std::vector<float> lokr_w1_f32;
-  int p = 0, q = 0, r = 0, s = 0;
-  int rank = 0;
-  float scale = 1.0f;
-};
-
-struct LoadedKreaAdapter {
-  std::unique_ptr<formats::ModelTensorStore> store;
-  float strength = 1.0f;
-};
-
 }  // namespace
 
 Krea2Pipeline::Krea2Pipeline(cuda::CudaContext& ctx, core::VramArena& vram,
@@ -282,8 +165,8 @@ Krea2Pipeline::Krea2Pipeline(cuda::CudaContext& ctx, core::VramArena& vram,
 
 CachedConditioning Krea2Pipeline::run_stage1_encode(formats::ModelTensorStore& store,
                                                     const GenerationRequest& req) {
-  const std::string qwen_file =
-      FindKreaCompanion(req.qwen_vl_path, req.model_path, formats::ModelArch::COMPONENT_QWEN_VL, "qwen3");
+  const std::string qwen_file = FindCompanionBySubtype(
+      req.qwen_vl_path, req.model_path, formats::ModelArch::COMPONENT_QWEN_VL, "qwen3-4b", "qwen3");
 
   formats::ModelTensorStore ext_qwen;
   formats::ModelTensorStore* qsrc = &store;
@@ -292,29 +175,50 @@ CachedConditioning Krea2Pipeline::run_stage1_encode(formats::ModelTensorStore& s
     qsrc = &ext_qwen;
   }
 
-  if (qsrc->find_any({"model.embed_tokens.weight", "token_embd.weight", "embed_tokens.weight"}) ==
-      nullptr) {
+  if (qsrc->find_any({"model.embed_tokens.weight", "language_model.model.embed_tokens.weight",
+                      "token_embd.weight", "embed_tokens.weight"}) == nullptr) {
     throw std::runtime_error(
-        "Qwen3-VL-4B text encoder not found for Krea-2. Place Qwen3VL-4B-Instruct-Q4_K_M.gguf "
-        "in models/encoders/ or select it in Companions.");
+        "Qwen3-4B / Qwen3-VL-4B text encoder not found for Krea-2. Place a Qwen3-4B GGUF or "
+        "Safetensors encoder in models/encoders/ or select one in Companions.");
   }
 
-  if (!qwen3_tokenizer_.is_loaded()) {
-    for (const auto& g : qsrc->gguf_files()) {
-      if (qwen3_tokenizer_.load_from_gguf(*g)) break;
+  bool tok_ok = false;
+  for (const auto& g : qsrc->gguf_files()) {
+    if (qwen3_tokenizer_.load_from_gguf(*g)) {
+      tok_ok = true;
+      break;
     }
-    if (!qwen3_tokenizer_.is_loaded()) {
-      fs::path dir = qwen_file.empty() ? fs::path(req.model_path).parent_path()
-                                       : fs::path(qwen_file).parent_path();
-      if (!dir.empty() && fs::exists(dir / "tokenizer.json")) {
-        qwen3_tokenizer_.load_hf_tokenizer_json((dir / "tokenizer.json").string());
-      } else {
-        qwen3_tokenizer_.init_synthetic_fallback();
+  }
+  if (!tok_ok) {
+    fs::path dir = qwen_file.empty() ? fs::path(req.model_path).parent_path()
+                                     : fs::path(qwen_file).parent_path();
+    if (!dir.empty() && fs::exists(dir / "tokenizer.json")) {
+      tok_ok = qwen3_tokenizer_.load_hf_tokenizer_json((dir / "tokenizer.json").string());
+    }
+    if (!tok_ok) {
+      const auto cat = formats::ModelInspector::scan_directory((fs::current_path() / "models").string());
+      for (const auto& enc : cat.companion_encoders) {
+        if (enc.arch == formats::ModelArch::COMPONENT_QWEN_VL && enc.encoder_kind == "qwen3-4b" &&
+            LowerAsciiStr(enc.filename).find(".gguf") != std::string::npos) {
+          formats::ModelTensorStore tmp_tok;
+          tmp_tok.add_file(enc.path);
+          for (const auto& g : tmp_tok.gguf_files()) {
+            if (qwen3_tokenizer_.load_from_gguf(*g)) {
+              tok_ok = true;
+              break;
+            }
+          }
+          tmp_tok.close_all();
+          if (tok_ok) break;
+        }
       }
     }
+    if (!tok_ok && !qwen3_tokenizer_.is_loaded()) {
+      qwen3_tokenizer_.init_synthetic_fallback();
+    }
   }
 
-  // Exact Krea-2 prompt template + template_end prefix stripping (matching ComfyUI krea2.py).
+  // Configurable Krea-2 prompt template (supports Default / Custom System Prompt / Raw Prompt Bypass).
   auto build_krea2_tokens = [&](const std::string& prompt_text, std::vector<int32_t>& ids_out,
                                 int& template_end_out) {
     auto encode_raw = [&](const std::string& s) {
@@ -326,14 +230,33 @@ CachedConditioning Krea2Pipeline::run_stage1_encode(formats::ModelTensorStore& s
       return piece;
     };
 
-    const std::string sys_body =
-        "system\nDescribe the image by detailing the color, shape, size, texture, quantity, text, "
-        "spatial relationships of the objects and background:";
-    auto sys_toks = encode_raw(sys_body);
     auto usr_toks = encode_raw(prompt_text);
-    auto asst_toks = encode_raw("assistant\n");
+    const size_t max_user = 220;
+    if (usr_toks.size() > max_user) usr_toks.resize(max_user);
 
     ids_out.clear();
+    if (req.raw_prompt) {
+      ids_out.push_back(151644);  // <|im_start|>
+      ids_out.push_back(872);     // user
+      ids_out.push_back(198);     // \n
+      template_end_out = static_cast<int>(ids_out.size());
+      ids_out.insert(ids_out.end(), usr_toks.begin(), usr_toks.end());
+      ids_out.push_back(151645);  // <|im_end|>
+      ids_out.push_back(198);     // \n
+      ids_out.push_back(151644);  // <|im_start|>
+      auto asst_toks = encode_raw("assistant\n");
+      ids_out.insert(ids_out.end(), asst_toks.begin(), asst_toks.end());
+      return;
+    }
+
+    const std::string default_sys =
+        "Describe the image by detailing the color, shape, size, texture, quantity, text, "
+        "spatial relationships of the objects and background:";
+    const std::string sys_body =
+        "system\n" + (req.system_prompt.empty() ? default_sys : req.system_prompt);
+    auto sys_toks = encode_raw(sys_body);
+    auto asst_toks = encode_raw("assistant\n");
+
     ids_out.push_back(151644);  // <|im_start|>
     ids_out.insert(ids_out.end(), sys_toks.begin(), sys_toks.end());
     ids_out.push_back(151645);  // <|im_end|>
@@ -342,9 +265,6 @@ CachedConditioning Krea2Pipeline::run_stage1_encode(formats::ModelTensorStore& s
     ids_out.push_back(872);     // user
     ids_out.push_back(198);     // \n
     template_end_out = static_cast<int>(ids_out.size());
-
-    const size_t max_user = 220;
-    if (usr_toks.size() > max_user) usr_toks.resize(max_user);
     ids_out.insert(ids_out.end(), usr_toks.begin(), usr_toks.end());
     ids_out.push_back(151645);  // <|im_end|>
     ids_out.push_back(198);     // \n
@@ -364,8 +284,9 @@ CachedConditioning Krea2Pipeline::run_stage1_encode(formats::ModelTensorStore& s
     const int seq_len = static_cast<int>(tok_ids.size());
     out_seq_trimmed = std::max(1, seq_len - template_end);
 
-    const auto* emb_w =
-        qsrc->find_any({"model.embed_tokens.weight", "token_embd.weight", "embed_tokens.weight"});
+    const auto* emb_w = qsrc->find_any({"model.embed_tokens.weight",
+                                        "language_model.model.embed_tokens.weight",
+                                        "token_embd.weight", "embed_tokens.weight"});
     const int D = static_cast<int>(emb_w->shape.back());  // 2560 in Qwen3-VL-4B
     out_dim = D;
 
@@ -392,30 +313,52 @@ CachedConditioning Krea2Pipeline::run_stage1_encode(formats::ModelTensorStore& s
     for (int l = 0; l < 48; ++l) {
       const std::string ls = std::to_string(l);
       const auto* ln1 = qsrc->find_any(
-          {"model.layers." + ls + ".input_layernorm.weight", "blk." + ls + ".attn_norm.weight"});
+          {"model.layers." + ls + ".input_layernorm.weight",
+           "language_model.model.layers." + ls + ".input_layernorm.weight",
+           "blk." + ls + ".attn_norm.weight"});
       if (ln1 == nullptr) break;
       ++num_layers;
 
       const auto* qw = qsrc->find_any(
-          {"model.layers." + ls + ".self_attn.q_proj.weight", "blk." + ls + ".attn_q.weight"});
+          {"model.layers." + ls + ".self_attn.q_proj.weight",
+           "language_model.model.layers." + ls + ".self_attn.q_proj.weight",
+           "blk." + ls + ".attn_q.weight"});
       const auto* kw = qsrc->find_any(
-          {"model.layers." + ls + ".self_attn.k_proj.weight", "blk." + ls + ".attn_k.weight"});
+          {"model.layers." + ls + ".self_attn.k_proj.weight",
+           "language_model.model.layers." + ls + ".self_attn.k_proj.weight",
+           "blk." + ls + ".attn_k.weight"});
       const auto* vw = qsrc->find_any(
-          {"model.layers." + ls + ".self_attn.v_proj.weight", "blk." + ls + ".attn_v.weight"});
-      const auto* ow = qsrc->find_any({"model.layers." + ls + ".self_attn.o_proj.weight",
-                                       "blk." + ls + ".attn_output.weight"});
+          {"model.layers." + ls + ".self_attn.v_proj.weight",
+           "language_model.model.layers." + ls + ".self_attn.v_proj.weight",
+           "blk." + ls + ".attn_v.weight"});
+      const auto* ow = qsrc->find_any(
+          {"model.layers." + ls + ".self_attn.o_proj.weight",
+           "language_model.model.layers." + ls + ".self_attn.o_proj.weight",
+           "blk." + ls + ".attn_output.weight"});
       const auto* qnw = qsrc->find_any(
-          {"model.layers." + ls + ".self_attn.q_norm.weight", "blk." + ls + ".attn_q_norm.weight"});
+          {"model.layers." + ls + ".self_attn.q_norm.weight",
+           "language_model.model.layers." + ls + ".self_attn.q_norm.weight",
+           "blk." + ls + ".attn_q_norm.weight"});
       const auto* knw = qsrc->find_any(
-          {"model.layers." + ls + ".self_attn.k_norm.weight", "blk." + ls + ".attn_k_norm.weight"});
-      const auto* ln2 = qsrc->find_any({"model.layers." + ls + ".post_attention_layernorm.weight",
-                                        "blk." + ls + ".ffn_norm.weight"});
+          {"model.layers." + ls + ".self_attn.k_norm.weight",
+           "language_model.model.layers." + ls + ".self_attn.k_norm.weight",
+           "blk." + ls + ".attn_k_norm.weight"});
+      const auto* ln2 = qsrc->find_any(
+          {"model.layers." + ls + ".post_attention_layernorm.weight",
+           "language_model.model.layers." + ls + ".post_attention_layernorm.weight",
+           "blk." + ls + ".ffn_norm.weight"});
       const auto* gw = qsrc->find_any(
-          {"model.layers." + ls + ".mlp.gate_proj.weight", "blk." + ls + ".ffn_gate.weight"});
+          {"model.layers." + ls + ".mlp.gate_proj.weight",
+           "language_model.model.layers." + ls + ".mlp.gate_proj.weight",
+           "blk." + ls + ".ffn_gate.weight"});
       const auto* uw = qsrc->find_any(
-          {"model.layers." + ls + ".mlp.up_proj.weight", "blk." + ls + ".ffn_up.weight"});
+          {"model.layers." + ls + ".mlp.up_proj.weight",
+           "language_model.model.layers." + ls + ".mlp.up_proj.weight",
+           "blk." + ls + ".ffn_up.weight"});
       const auto* dw = qsrc->find_any(
-          {"model.layers." + ls + ".mlp.down_proj.weight", "blk." + ls + ".ffn_down.weight"});
+          {"model.layers." + ls + ".mlp.down_proj.weight",
+           "language_model.model.layers." + ls + ".mlp.down_proj.weight",
+           "blk." + ls + ".ffn_down.weight"});
 
       if (qw && !qw->shape.empty()) q_dim = static_cast<int>(qw->shape[0]);
       if (kw && !kw->shape.empty()) kv_dim = static_cast<int>(kw->shape[0]);
@@ -550,13 +493,18 @@ CachedConditioning Krea2Pipeline::run_stage1_encode(formats::ModelTensorStore& s
 }
 
 void Krea2Pipeline::run_stage2_denoise(formats::ModelTensorStore& store,
-                                       const formats::ModelTensorStore* lora_store,
+                                       const formats::ModelTensorStore* /*lora_store*/,
                                        const GenerationRequest& req, const CachedConditioning& cond,
                                        std::vector<float>& host_latents_out, int& lat_c,
                                        int& lat_h, int& lat_w, int& teacache_skips_out,
                                        uint64_t& pcie_bytes_out, ProgressCallback progress_cb) {
   auto& lm = core::LifecycleManager::instance();
   pcie_bytes_out = 0;
+
+  // Load primary + extra LoRA / LoKr adapters cleanly up front (covers both txtfusion & blocks)
+  RuntimeAdapterManager adapters;
+  adapters.add_adapters_from_request(req);
+  size_t total_txtfusion_matched = 0;
 
   const int txt_dim = cond.context_dim > 0 ? cond.context_dim : 2560;
   const int features = 6144;
@@ -632,6 +580,7 @@ void Krea2Pipeline::run_stage2_denoise(formats::ModelTensorStore& store,
     __half* d_ma = vram_.alloc_typed<__half>(static_cast<size_t>(max_rows) * txt_mlp_hidden, 256);
 
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    size_t txtfusion_matched = 0;
     auto run_txtfusion_blk = [&](const std::string& prefix, int B_cur, int S_cur) {
       const size_t blk_mark = vram_.mark();
       const int rows = B_cur * S_cur;
@@ -664,19 +613,81 @@ void Krea2Pipeline::run_stage2_denoise(formats::ModelTensorStore& store,
       const void* d_mu_w = upload_desc_to_vram(mu);
       const void* d_md_w = upload_desc_to_vram(md);
 
+      __half* d_tf_tmp = adapters.empty() ? nullptr : vram_.alloc_typed<__half>(static_cast<size_t>(max_rows) * 256, 256);
+      __half* d_tf_lokr = adapters.empty() ? nullptr : vram_.alloc_typed<__half>(static_cast<size_t>(max_rows) * txt_mlp_hidden, 256);
+      float* d_tf_w1 = adapters.empty() ? nullptr : vram_.alloc_typed<float>(256, 256);
+
+      auto apply_tf_adapters = [&](const std::string& tgt, const __half* d_in, __half* d_out,
+                                   int N_out, int K_in) {
+        if (adapters.empty()) return;
+        const std::string base = "diffusion_model." + prefix + "." + tgt;
+        const std::string base2 = prefix + "." + tgt;
+        for (const auto& ad : adapters.files()) {
+          const auto* la = ad.store->find_any({base + ".lora_A.weight", base + ".lora_down.weight",
+                                               base2 + ".lora_A.weight", base2 + ".lora_down.weight"});
+          const auto* lb = ad.store->find_any({base + ".lora_B.weight", base + ".lora_up.weight",
+                                               base2 + ".lora_B.weight", base2 + ".lora_up.weight"});
+          if (la && lb && la->shape.size() == 2 && lb->shape.size() == 2) {
+            ++txtfusion_matched;
+            const int rank = static_cast<int>(la->shape[0]);
+            if (rank > 256) d_tf_tmp = vram_.alloc_typed<__half>(static_cast<size_t>(max_rows) * rank, 256);
+            float alpha = static_cast<float>(rank);
+            if (const auto* al = ad.store->find_any({base + ".alpha", base2 + ".alpha"})) {
+              alpha = ReadTensorScalarF32(al);
+            }
+            const float sc = (rank > 0 ? alpha / static_cast<float>(rank) : 1.0f) * ad.strength;
+            const void* d_la = upload_desc_to_vram(MakeRawDesc("la", la));
+            const void* d_lb = upload_desc_to_vram(MakeRawDesc("lb", lb));
+            cuda::launch_fused_quant_gemm_f16(d_in, d_la, la->dtype, nullptr,
+                                              formats::WeightDType::F32, d_tf_tmp, rows, rank, K_in,
+                                              ctx_.stream_compute());
+            cuda::launch_fused_quant_gemm_f16(d_tf_tmp, d_lb, lb->dtype, nullptr,
+                                              formats::WeightDType::F32, d_out, rows, N_out, rank,
+                                              ctx_.stream_compute(), cuda::GemmActivation::NONE,
+                                              true, sc);
+            continue;
+          }
+          const auto* w1 = ad.store->find_any({base + ".lokr_w1", base2 + ".lokr_w1"});
+          const auto* w2 = ad.store->find_any({base + ".lokr_w2", base2 + ".lokr_w2"});
+          if (w1 && w2 && w1->shape.size() == 2 && w2->shape.size() == 2) {
+            const int p = static_cast<int>(w1->shape[0]);
+            const int q = static_cast<int>(w1->shape[1]);
+            const int r = static_cast<int>(w2->shape[0]);
+            const int s = static_cast<int>(w2->shape[1]);
+            if (p * r != N_out || q * s != K_in) continue;
+            ++txtfusion_matched;
+            std::vector<float> hw1(static_cast<size_t>(p) * q);
+            cuda::DequantizeRowCpu(w1->data, w1->dtype, hw1.data(), p * q);
+            UploadPinnedBytesAsync(pinned_, d_tf_w1, hw1.data(), hw1.size() * sizeof(float),
+                                   ctx_.stream_compute());
+            cuda::launch_lokr_left_contract_f16(d_in, d_tf_w1, d_tf_lokr, rows, p, q, s,
+                                                ctx_.stream_compute());
+            const void* d_w2 = upload_desc_to_vram(MakeRawDesc("w2", w2));
+            cuda::launch_fused_quant_gemm_f16(d_tf_lokr, d_w2, w2->dtype, nullptr,
+                                              formats::WeightDType::F32, d_out, rows * p, r, s,
+                                              ctx_.stream_compute(), cuda::GemmActivation::NONE,
+                                              true, ad.strength);
+          }
+        }
+      };
+
       cuda::launch_rmsnorm_f16(d_x, d_pre_w, d_norm, rows, txt_dim, 1e-5f, ctx_.stream_compute());
       cuda::launch_fused_quant_gemm_f16(d_norm, d_wq, wq.dtype, nullptr, formats::WeightDType::F32,
                                         d_q, rows, txt_dim, txt_dim, ctx_.stream_compute(),
                                         cuda::GemmActivation::NONE, false, wq.weight_scale);
+      apply_tf_adapters("attn.wq", d_norm, d_q, txt_dim, txt_dim);
       cuda::launch_fused_quant_gemm_f16(d_norm, d_wk, wk.dtype, nullptr, formats::WeightDType::F32,
                                         d_k, rows, txt_dim, txt_dim, ctx_.stream_compute(),
                                         cuda::GemmActivation::NONE, false, wk.weight_scale);
+      apply_tf_adapters("attn.wk", d_norm, d_k, txt_dim, txt_dim);
       cuda::launch_fused_quant_gemm_f16(d_norm, d_wv, wv.dtype, nullptr, formats::WeightDType::F32,
                                         d_v, rows, txt_dim, txt_dim, ctx_.stream_compute(),
                                         cuda::GemmActivation::NONE, false, wv.weight_scale);
+      apply_tf_adapters("attn.wv", d_norm, d_v, txt_dim, txt_dim);
       cuda::launch_fused_quant_gemm_f16(d_norm, d_wg, wg.dtype, nullptr, formats::WeightDType::F32,
                                         d_g, rows, txt_dim, txt_dim, ctx_.stream_compute(),
                                         cuda::GemmActivation::NONE, false, wg.weight_scale);
+      apply_tf_adapters("attn.gate", d_norm, d_g, txt_dim, txt_dim);
       cuda::launch_qk_rmsnorm_f16(d_q, d_qn_w, rows * txt_heads, head_dim, 1e-5f,
                                   ctx_.stream_compute());
       cuda::launch_qk_rmsnorm_f16(d_k, d_kn_w, rows * txt_heads, head_dim, 1e-5f,
@@ -689,19 +700,23 @@ void Krea2Pipeline::run_stage2_denoise(formats::ModelTensorStore& store,
       cuda::launch_fused_quant_gemm_f16(d_attn, d_wo, wo.dtype, nullptr, formats::WeightDType::F32,
                                         d_x, rows, txt_dim, txt_dim, ctx_.stream_compute(),
                                         cuda::GemmActivation::NONE, true, wo.weight_scale);
+      apply_tf_adapters("attn.wo", d_attn, d_x, txt_dim, txt_dim);
 
       cuda::launch_rmsnorm_f16(d_x, d_post_w, d_norm, rows, txt_dim, 1e-5f, ctx_.stream_compute());
       cuda::launch_fused_quant_gemm_f16(d_norm, d_mg_w, mg.dtype, nullptr, formats::WeightDType::F32,
                                         d_mg, rows, txt_mlp_hidden, txt_dim, ctx_.stream_compute(),
                                         cuda::GemmActivation::NONE, false, mg.weight_scale);
+      apply_tf_adapters("mlp.gate", d_norm, d_mg, txt_mlp_hidden, txt_dim);
       cuda::launch_fused_quant_gemm_f16(d_norm, d_mu_w, mu.dtype, nullptr, formats::WeightDType::F32,
                                         d_mu, rows, txt_mlp_hidden, txt_dim, ctx_.stream_compute(),
                                         cuda::GemmActivation::NONE, false, mu.weight_scale);
+      apply_tf_adapters("mlp.up", d_norm, d_mu, txt_mlp_hidden, txt_dim);
       cuda::launch_swiglu_f16(d_mg, d_mu, d_ma, static_cast<int64_t>(rows) * txt_mlp_hidden,
                               ctx_.stream_compute());
       cuda::launch_fused_quant_gemm_f16(d_ma, d_md_w, md.dtype, nullptr, formats::WeightDType::F32,
                                         d_x, rows, txt_dim, txt_mlp_hidden, ctx_.stream_compute(),
                                         cuda::GemmActivation::NONE, true, md.weight_scale);
+      apply_tf_adapters("mlp.down", d_ma, d_x, txt_dim, txt_mlp_hidden);
       BD_CUDA_CHECK(cudaStreamSynchronize(ctx_.stream_compute()));
       vram_.rollback(blk_mark);
     };
@@ -754,6 +769,10 @@ void Krea2Pipeline::run_stage2_denoise(formats::ModelTensorStore& store,
     BD_CUDA_CHECK(cudaStreamSynchronize(ctx_.stream_compute()));
     vram_.reset_stage();
     pinned_.reset();
+    if (!adapters.empty() && txtfusion_matched > 0) {
+      total_txtfusion_matched = std::max(total_txtfusion_matched, txtfusion_matched);
+      std::cout << "[betterdiff] Krea-2 TxtFusion adapted layers: " << txtfusion_matched << "\n";
+    }
   };
 
   const int pos_txtlen = std::max(1, cond.seq_len);
@@ -772,25 +791,6 @@ void Krea2Pipeline::run_stage2_denoise(formats::ModelTensorStore& store,
   // --------------------------------------------------------------------------
   vram_.reset_stage();
   pinned_.reset();
-
-  // Open primary LoRA + extra LoRAs cleanly
-  std::vector<LoadedKreaAdapter> adapters;
-  if (lora_store != nullptr && !req.lora_path.empty()) {
-    LoadedKreaAdapter a;
-    a.store = std::make_unique<formats::ModelTensorStore>();
-    a.store->add_file(req.lora_path);
-    a.strength = req.lora_strength;
-    adapters.push_back(std::move(a));
-  }
-  for (const auto& ex : req.extra_loras) {
-    if (!ex.path.empty()) {
-      LoadedKreaAdapter a;
-      a.store = std::make_unique<formats::ModelTensorStore>();
-      a.store->add_file(ex.path);
-      a.strength = ex.strength;
-      adapters.push_back(std::move(a));
-    }
-  }
 
   // Spatial dimensions & padding to patch=2 (Wan 2.1 16-ch latent space, f8)
   lat_c = 16;
@@ -835,10 +835,11 @@ void Krea2Pipeline::run_stage2_denoise(formats::ModelTensorStore& store,
   float* d_last_norm_w = UploadZeroCenteredNormWeight(
       vram_, pinned_, ctx_, FindKreaTensor(store, "last.norm.scale"), features);
 
-  // Per-block adapter attachment map: block -> target_suffix ("attn.wq" etc.) -> list of RuntimeAdapter
+  // Per-block adapter attachment map (using unified RuntimeAdapterManager + VRAM-resident w1)
   const std::vector<std::string> kAdapterTargets = {"attn.wq", "attn.wk", "attn.wv", "attn.gate",
                                                     "attn.wo", "mlp.gate", "mlp.up", "mlp.down"};
-  std::vector<std::unordered_map<std::string, std::vector<RuntimeAdapter>>> blk_adapters(num_blocks);
+  std::vector<std::unordered_map<std::string, std::vector<RuntimeAdapterManager::AdapterOp>>>
+      blk_adapters(num_blocks);
 
   // Register all 28 SingleStreamBlocks + any matching LoRA/LoKr weights into PingPongStreamer
   cuda::PingPongStreamer streamer(ctx_, vram_, pinned_);
@@ -860,52 +861,14 @@ void Krea2Pipeline::run_stage2_denoise(formats::ModelTensorStore& store,
     descs.push_back(MakeKreaLinearDesc("mu", store, p + ".mlp.up"));
     descs.push_back(MakeKreaLinearDesc("md", store, p + ".mlp.down"));
 
-    for (size_t ai = 0; ai < adapters.size(); ++ai) {
-      const auto& ad = adapters[ai];
-      for (const auto& tgt : kAdapterTargets) {
-        const std::string base = "diffusion_model." + p + "." + tgt;
-        const std::string base2 = p + "." + tgt;
-        const auto* la = ad.store->find_any({base + ".lora_A.weight", base + ".lora_down.weight",
-                                             base2 + ".lora_A.weight", base2 + ".lora_down.weight"});
-        const auto* lb = ad.store->find_any({base + ".lora_B.weight", base + ".lora_up.weight",
-                                             base2 + ".lora_B.weight", base2 + ".lora_up.weight"});
-        if (la && lb && la->shape.size() == 2 && lb->shape.size() == 2) {
-          RuntimeAdapter ra;
-          ra.is_lokr = false;
-          ra.strength = ad.strength;
-          ra.rank = static_cast<int>(la->shape[0]);
-          ra.key_a = "ad" + std::to_string(ai) + "_" + tgt + "_a";
-          ra.key_b = "ad" + std::to_string(ai) + "_" + tgt + "_b";
-          float alpha = static_cast<float>(ra.rank);
-          if (const auto* al = ad.store->find_any({base + ".alpha", base2 + ".alpha"})) {
-            cuda::DequantizeRowCpu(al->data, al->dtype, &alpha, 1);
-          }
-          ra.scale = (ra.rank > 0 ? alpha / static_cast<float>(ra.rank) : 1.0f) * ad.strength;
-          descs.push_back(MakeRawDesc(ra.key_a, la));
-          descs.push_back(MakeRawDesc(ra.key_b, lb));
-          blk_adapters[i][tgt].push_back(std::move(ra));
-          continue;
-        }
-        const auto* w1 = ad.store->find_any({base + ".lokr_w1", base2 + ".lokr_w1"});
-        const auto* w2 = ad.store->find_any({base + ".lokr_w2", base2 + ".lokr_w2"});
-        if (w1 && w2 && w1->shape.size() == 2 && w2->shape.size() == 2) {
-          RuntimeAdapter ra;
-          ra.is_lokr = true;
-          ra.strength = ad.strength;
-          ra.p = static_cast<int>(w1->shape[0]);
-          ra.q = static_cast<int>(w1->shape[1]);
-          ra.r = static_cast<int>(w2->shape[0]);
-          ra.s = static_cast<int>(w2->shape[1]);
-          ra.lokr_w1_f32.resize(static_cast<size_t>(ra.p) * ra.q);
-          cuda::DequantizeRowCpu(w1->data, w1->dtype, ra.lokr_w1_f32.data(), ra.p * ra.q);
-          ra.key_b = "ad" + std::to_string(ai) + "_" + tgt + "_w2";
-          descs.push_back(MakeRawDesc(ra.key_b, w2));
-          blk_adapters[i][tgt].push_back(std::move(ra));
-        }
-      }
-    }
-
+    adapters.register_for_block(p, kAdapterTargets, {}, descs, blk_adapters[i], i, true);
     streamer.add_block(p, descs);
+  }
+  adapters.finalize_vram(vram_, pinned_, ctx_.stream_compute());
+  set_adapted_layers_count(total_txtfusion_matched + adapters.matched_count());
+  if (!adapters.empty()) {
+    std::cout << "[betterdiff] Krea-2 DiT adapted layers across 28 blocks: "
+              << adapters.matched_count() << " (" << adapters.file_count() << " adapter file(s))\n";
   }
 
   // Reserve generous workspace for [S_max, 6144], [S_max, 16384], [S_max, 6144] attention, + TeaCache.
@@ -946,8 +909,9 @@ void Krea2Pipeline::run_stage2_denoise(formats::ModelTensorStore& store,
   __half* d_mg = vram_.alloc_typed<__half>(static_cast<size_t>(S_max) * mlp_hidden, 256);
   __half* d_mu = vram_.alloc_typed<__half>(static_cast<size_t>(S_max) * mlp_hidden, 256);
   __half* d_ma = vram_.alloc_typed<__half>(static_cast<size_t>(S_max) * mlp_hidden, 256);
-  __half* d_ad_tmp = vram_.alloc_typed<__half>(static_cast<size_t>(S_max) * 256, 256);
-  float* d_ad_w1 = vram_.alloc_typed<float>(256, 256);
+  __half* d_ad_tmp =
+      adapters.empty() ? nullptr
+                       : vram_.alloc_typed<__half>(static_cast<size_t>(S_max) * adapters.max_rank(), 256);
 
   float* d_sigma_in = vram_.alloc_typed<float>(1, 256);
   float* d_temb_f32 = vram_.alloc_typed<float>(256, 256);
@@ -977,8 +941,8 @@ void Krea2Pipeline::run_stage2_denoise(formats::ModelTensorStore& store,
         pos[idx + 2] = px;
       }
     }
-    BD_CUDA_CHECK(cudaMemcpyAsync(dst, pos.data(), pos.size() * sizeof(int32_t),
-                                  cudaMemcpyHostToDevice, ctx_.stream_compute()));
+    UploadPinnedBytesAsync(pinned_, dst, pos.data(), pos.size() * sizeof(int32_t),
+                           ctx_.stream_compute());
   };
   upload_pos_ids(pos_txtlen, d_pos_ids_pos);
   if (use_cfg) upload_pos_ids(neg_txtlen, d_pos_ids_neg);
@@ -989,8 +953,8 @@ void Krea2Pipeline::run_stage2_denoise(formats::ModelTensorStore& store,
     std::normal_distribution<float> dist(0.0f, 1.0f);
     std::vector<float> h_noise(lat_numel);
     for (float& v : h_noise) v = dist(rng);
-    BD_CUDA_CHECK(cudaMemcpyAsync(d_lat, h_noise.data(), lat_numel * sizeof(float),
-                                  cudaMemcpyHostToDevice, ctx_.stream_compute()));
+    UploadPinnedBytesAsync(pinned_, d_lat, h_noise.data(), lat_numel * sizeof(float),
+                           ctx_.stream_compute());
   }
 
   // Exact ModelSamplingFlux (shift = 1.15f) sigma schedule from u = 1.0 down to 0.0
@@ -1007,45 +971,13 @@ void Krea2Pipeline::run_stage2_denoise(formats::ModelTensorStore& store,
   auto apply_adapters = [&](int blk_idx, const cuda::ActiveBlockView& view, const std::string& tgt,
                             const __half* d_in, __half* d_out, __half* d_lokr_scratch, int rows,
                             int N_out, int K_in) {
-    auto it = blk_adapters[blk_idx].find(tgt);
-    if (it == blk_adapters[blk_idx].end()) return;
-    for (const auto& ra : it->second) {
-      if (!ra.is_lokr) {
-        const auto* da = view.desc(ra.key_a);
-        const auto* db = view.desc(ra.key_b);
-        if (!da || !db) continue;
-        // d_ad_tmp[rows, rank] = d_in[rows, K_in] @ A[rank, K_in]^T
-        cuda::launch_fused_quant_gemm_f16(d_in, view.ptr(ra.key_a), da->dtype, nullptr,
-                                          formats::WeightDType::F32, d_ad_tmp, rows, ra.rank, K_in,
-                                          ctx_.stream_compute());
-        // d_out[rows, N_out] += scale * d_ad_tmp[rows, rank] @ B[N_out, rank]^T
-        cuda::launch_fused_quant_gemm_f16(d_ad_tmp, view.ptr(ra.key_b), db->dtype, nullptr,
-                                          formats::WeightDType::F32, d_out, rows, N_out, ra.rank,
-                                          ctx_.stream_compute(), cuda::GemmActivation::NONE, true,
-                                          ra.scale);
-      } else {
-        const auto* dw2 = view.desc(ra.key_b);
-        if (!dw2 || ra.p * ra.r != N_out || ra.q * ra.s != K_in) continue;
-        BD_CUDA_CHECK(cudaMemcpyAsync(d_ad_w1, ra.lokr_w1_f32.data(),
-                                      ra.lokr_w1_f32.size() * sizeof(float), cudaMemcpyHostToDevice,
-                                      ctx_.stream_compute()));
-        const int64_t total_z = static_cast<int64_t>(rows) * ra.p * ra.s;
-        LokrLeftContractF16Kernel<<<static_cast<int>((total_z + 255) / 256), 256, 0,
-                                    ctx_.stream_compute()>>>(d_in, d_ad_w1, d_lokr_scratch, rows,
-                                                             ra.p, ra.q, ra.s);
-        BD_CUDA_CHECK(cudaGetLastError());
-        cuda::launch_fused_quant_gemm_f16(d_lokr_scratch, view.ptr(ra.key_b), dw2->dtype, nullptr,
-                                          formats::WeightDType::F32, d_out, rows * ra.p, ra.r, ra.s,
-                                          ctx_.stream_compute(), cuda::GemmActivation::NONE, true,
-                                          ra.strength);
-      }
-    }
+    adapters.apply_streamed(view, blk_adapters[blk_idx], tgt, d_in, d_out, d_ad_tmp,
+                            d_lokr_scratch, rows, N_out, K_in, ctx_.stream_compute());
   };
 
   auto compute_t_emb_f32 = [&](float sigma_val) {
     const float t_scaled = sigma_val * 1000.0f;
-    BD_CUDA_CHECK(cudaMemcpyAsync(d_sigma_in, &t_scaled, sizeof(float), cudaMemcpyHostToDevice,
-                                  ctx_.stream_compute()));
+    UploadPinnedBytesAsync(pinned_, d_sigma_in, &t_scaled, sizeof(float), ctx_.stream_compute());
     cuda::launch_timestep_embedding_f32(d_sigma_in, d_temb_f32, 1, 256, 10000.0f,
                                         ctx_.stream_compute());
     cuda::launch_fp32_to_fp16(d_temb_f32, d_temb_f16, 256, ctx_.stream_compute());
@@ -1277,17 +1209,15 @@ void Krea2Pipeline::run_stage2_denoise(formats::ModelTensorStore& store,
 
   teacache_skips_out = teacache.skipped_steps();
   pcie_bytes_out = streamer.total_pcie_streamed_bytes();
-  for (auto& ad : adapters) {
-    if (ad.store) ad.store->close_all();
-  }
+  adapters.close_all();
 }
 
 void Krea2Pipeline::run_stage3_tiled_vae(formats::ModelTensorStore& /*store*/,
                                          const GenerationRequest& req,
                                          const std::vector<float>& host_latents, int lat_c,
                                          int lat_h, int lat_w, std::vector<uint8_t>& rgb8_out) {
-  const std::string vae_file =
-      FindKreaCompanion(req.vae_path, req.model_path, formats::ModelArch::COMPONENT_VAE, "wan");
+  const std::string vae_file = FindCompanionBySubtype(
+      req.vae_path, req.model_path, formats::ModelArch::COMPONENT_VAE, "wan-3d-16ch", "wan");
   std::vector<std::vector<uint8_t>> frames;
   DecodeWan21VaeLatents(ctx_, vram_, pinned_, vae_file, host_latents, lat_c, lat_h, lat_w,
                         /*num_frames=*/1, frames);

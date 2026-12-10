@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>BetterDiffusion v3.0 Studio — Hardware-Native C++20/CUDA</title>
+  <title>BetterDiffusion v4.0 Studio — Hardware-Native C++20/CUDA</title>
   <style>
     :root {
       --bg-root: #090c12;
@@ -911,7 +911,7 @@
           </svg>
         </div>
         <span>BetterDiffusion</span>
-        <span class="brand-ver">v3.0</span>
+        <span class="brand-ver">v4.0</span>
       </div>
 
       <div class="studio-switcher" role="tablist" aria-label="Studio Mode">
@@ -1004,6 +1004,19 @@
             <div class="field-group" id="compQwenGroup">
               <div class="field-label"><span id="qwenLabel">Qwen2.5-VL</span><span class="field-hint" id="qwenStatusHint"></span></div>
               <select id="qwenVlSelect"><option value="">Bundled / Auto</option></select>
+            </div>
+            <div class="field-group is-hidden" id="kreaTemplateGroup" style="grid-column: 1 / -1; border-top: 1px solid var(--border-subtle); padding-top: 8px; margin-top: 2px;">
+              <div class="field-label">
+                <span>Encoder Prompt Mode</span>
+                <span class="field-hint">Swap system wrapper or bypass completely</span>
+              </div>
+              <select id="kreaPromptModeSelect">
+                <option value="default">Default Krea-2 Descriptive Wrapper</option>
+                <option value="direct">Direct Neutral (Strict Prompt Adherence)</option>
+                <option value="raw">Raw User Prompt (Bypass System Wrapper)</option>
+                <option value="custom">Custom System Prompt...</option>
+              </select>
+              <textarea id="kreaSysPromptInput" class="is-hidden" placeholder="Enter custom Qwen3 system prompt..." style="min-height:56px; margin-top:4px;"></textarea>
             </div>
           </div>
         </details>
@@ -1409,6 +1422,19 @@
             { label: "FLUX.2 Standard (20s)", steps: 20, cfg: 3.5, sampler: "FlowMatch Euler", w: 1024, h: 1024 }
           ]
         },
+        "Chroma": {
+          media: "image", label: "Chroma", badgeClass: "flux", baseRes: 1024, dimStep: 16,
+          samplers: ["FlowMatch Euler"],
+          defaultSampler: "FlowMatch Euler", defaultSteps: 24, defaultCfg: 4.0,
+          cfgLabel: "CFG Scale", defaultClipSkip: 1, showClipSkip: false, showPred: false, showZtsnr: false,
+          showNegative: true, showHires: true, showLora: true,
+          companions: ["vae", "t5"],
+          resPresets: [[1024,1024,"1:1 1024"],[1152,896,"4:3"],[896,1152,"3:4"],[1280,768,"5:3"],[768,1280,"3:5"],[768,768,"1:1 768"]],
+          presets: [
+            { label: "Chroma1-HD Quality (24s · CFG 4.0 · 1024)", steps: 24, cfg: 4.0, sampler: "FlowMatch Euler", w: 1024, h: 1024 },
+            { label: "Chroma1-HD Draft (16s · CFG 4.0 · 768)", steps: 16, cfg: 4.0, sampler: "FlowMatch Euler", w: 768, h: 768 }
+          ]
+        },
         "SD3.5": {
           media: "image", label: "SD 3.5", badgeClass: "flux", baseRes: 1024, dimStep: 64,
           samplers: ["FlowMatch Euler", "DPM++ 2M Karras", "Euler"],
@@ -1473,7 +1499,8 @@
           width: 1024, height: 1024, steps: 22, cfg: 7.0, sampler: "DPM++ 2M Karras",
           quant: "auto", seed: -1, clipSkip: 2, pred: "auto", ztsnr: false,
           teacache: false, cfgZero: false, hires: false, hiresScale: 1.5, hiresSteps: 12, hiresDenoise: 0.5,
-          livePreview: true, denoise: 0.75, showNegOverride: null
+          livePreview: true, denoise: 0.75, showNegOverride: null,
+          kreaPromptMode: "default", kreaSysPrompt: ""
         },
         video: {
           model: "", mode: "t2v",
@@ -1605,6 +1632,10 @@
         s.hiresDenoise = parseFloat($("hiresDenoiseNum").value) || 0.5;
         s.livePreview = $("livePreviewToggle").checked;
         s.denoise = parseFloat($("denoiseNum").value) || 0.75;
+        if (studio === "image") {
+          s.kreaPromptMode = $("kreaPromptModeSelect").value || "default";
+          s.kreaSysPrompt = $("kreaSysPromptInput").value || "";
+        }
         if (studio === "video") {
           s.frames = parseInt($("framesSelect").value, 10) || 17;
           s.fps = parseInt($("fpsNum").value, 10) || 16;
@@ -1633,6 +1664,11 @@
         $("hiresDenoiseNum").value = s.hiresDenoise || 0.5;
         $("livePreviewToggle").checked = s.livePreview !== false;
         $("denoiseRange").value = $("denoiseNum").value = s.denoise || 0.75;
+        if (studio === "image") {
+          $("kreaPromptModeSelect").value = s.kreaPromptMode || "default";
+          $("kreaSysPromptInput").value = s.kreaSysPrompt || "";
+          $("kreaSysPromptInput").classList.toggle("is-hidden", $("kreaPromptModeSelect").value !== "custom");
+        }
         if (studio === "video") {
           $("framesSelect").value = String(s.frames || 17);
           $("fpsNum").value = String(s.fps || 16);
@@ -1641,8 +1677,23 @@
         }
       }
 
-      // Smart companion matching & dropdown population
-      function populateCompanionSelects(models) {
+      // Strict subtype-aware companion matching & dropdown population
+      function getExpectedCompanionKinds(m) {
+        if (!m) return { vae: "", t5: "", qwen: "" };
+        if (m.arch === "Wan2.1") return { vae: "wan-3d-16ch", t5: "umt5-xxl", qwen: "" };
+        if (m.arch === "Krea-2") return { vae: "wan-3d-16ch", t5: "", qwen: "qwen3-4b" };
+        if (m.arch === "Chroma" || m.arch === "FLUX.1" || m.arch === "FLUX.2" || m.arch === "SD3.5" || m.arch === "Qwen-Image") {
+          return {
+            vae: "flux-16ch",
+            t5: "t5-xxl",
+            qwen: "qwen2.5-vl"
+          };
+        }
+        return { vae: "kl-4ch", t5: "", qwen: "" };
+      }
+
+      function populateCompanionSelects(models, activeModelMeta) {
+        const exp = getExpectedCompanionKinds(activeModelMeta || getSelectedModelMeta());
         const fill = (id, list, filterFn) => {
           const sel = $(id), prev = sel.value;
           sel.innerHTML = '<option value="">Bundled / Auto</option>';
@@ -1654,15 +1705,16 @@
             sel.appendChild(opt);
           });
         };
-        fill("vaeSelect", models.vaes, () => true);
-        fill("t5Select", models.encoders, e => e.arch === "T5-XXL");
-        fill("clipLSelect", models.encoders, e => e.arch === "CLIP");
-        fill("clipGSelect", models.encoders, e => e.arch === "CLIP");
-        fill("qwenVlSelect", models.encoders, e => e.arch === "Qwen2.5-VL");
+        fill("vaeSelect", models.vaes, v => !exp.vae || !v.vae_kind || v.vae_kind === exp.vae);
+        fill("t5Select", models.encoders, e => e.arch === "T5-XXL" && (!exp.t5 || !e.encoder_kind || e.encoder_kind === exp.t5));
+        fill("clipLSelect", models.encoders, e => e.arch === "CLIP" && (!e.encoder_kind || e.encoder_kind === "clip-l"));
+        fill("clipGSelect", models.encoders, e => e.arch === "CLIP" && (!e.encoder_kind || e.encoder_kind === "clip-g"));
+        fill("qwenVlSelect", models.encoders, e => e.arch === "Qwen2.5-VL" && (!exp.qwen || !e.encoder_kind || e.encoder_kind === exp.qwen));
       }
 
       function autoMatchCompanions(m, prof) {
         if (!m) return;
+        populateCompanionSelects(catalog, m);
         const defs = catalog.defaults || {};
         const pickBest = (selEl, keywords, avoidKeywords = []) => {
           if (selEl.value) return selEl.value;
@@ -1679,22 +1731,13 @@
           return "";
         };
 
-        // Reset selects only if previous auto-pick conflicts with studio arch
-        const resetIfIncompatible = (selEl, mustNotContain) => {
-          const val = (selEl.value || "").toLowerCase();
-          if (val && mustNotContain.some(k => val.includes(k))) selEl.value = "";
-        };
         if (m.arch === "Wan2.1") {
-          resetIfIncompatible($("vaeSelect"), ["sdxl", "flux", "ae.s"]);
-          resetIfIncompatible($("t5Select"), ["clip", "umt5_nope"]);
           if (!m.has_vae && !defs.vae) pickBest($("vaeSelect"), ["wan"]);
           if (!m.has_t5 && !defs.t5) pickBest($("t5Select"), ["umt5", "t5"]);
         } else if (m.arch === "Krea-2") {
-          resetIfIncompatible($("vaeSelect"), ["sdxl", "flux", "ae.s"]);
           if (!m.has_vae && !defs.vae) pickBest($("vaeSelect"), ["wan"]);
           if (!defs.qwen_vl) pickBest($("qwenVlSelect"), ["qwen3", "qwen"]);
         } else {
-          resetIfIncompatible($("vaeSelect"), ["wan"]);
           if (prof.companions.includes("vae") && !m.has_vae && !defs.vae && m.arch !== "SD1.5" && m.arch !== "SDXL") {
             pickBest($("vaeSelect"), ["ae", m.arch.toLowerCase()], ["wan"]);
           }
@@ -1705,7 +1748,7 @@
             pickBest($("clipGSelect"), ["clip_g", "clipg", "clip-g"]);
           }
           if (prof.companions.includes("t5") && !m.has_t5 && !defs.t5) {
-            pickBest($("t5Select"), ["t5", "t5xxl"], ["umt5"]);
+            pickBest($("t5Select"), ["t5-v1", "t5_v1", "t5xxl", "t5"], ["umt5"]);
           }
           if (prof.companions.includes("qwen") && !defs.qwen_vl) {
             pickBest($("qwenVlSelect"), ["qwen"]);
@@ -1724,8 +1767,13 @@
         Object.entries(map).forEach(([k, el]) => {
           el.classList.toggle("is-hidden", !prof.companions.includes(k));
         });
+        const isKrea = !!(m && m.arch === "Krea-2");
+        $("kreaTemplateGroup").classList.toggle("is-hidden", !isKrea);
+        if (isKrea) {
+          $("kreaSysPromptInput").classList.toggle("is-hidden", $("kreaPromptModeSelect").value !== "custom");
+        }
         $("t5Label").textContent = (activeStudio === "video" || (m && m.arch === "Wan2.1")) ? "UMT5-XXL" : "T5-XXL";
-        $("qwenLabel").textContent = (m && m.arch === "Krea-2") ? "Qwen3-VL-4B" : "Qwen2.5-VL";
+        $("qwenLabel").textContent = isKrea ? "Qwen3-4B Encoder" : "Qwen2.5-VL";
 
         if (!m) {
           $("companionStatusPill").classList.add("is-hidden");
@@ -1734,7 +1782,7 @@
 
         const defs = catalog.defaults || {};
         const missing = [];
-        const check = (key, label, bundled, selEl, defVal, hintEl) => {
+        const check = (key, label, bundled, selEl, defVal, hintEl, missDetail) => {
           if (!prof.companions.includes(key)) return;
           if (bundled) {
             hintEl.textContent = "Bundled";
@@ -1745,16 +1793,20 @@
           } else if (m.arch === "SD1.5" || m.arch === "SDXL") {
             hintEl.textContent = "Optional";
           } else {
-            hintEl.textContent = "Needed";
+            const hasOpts = selEl.options && selEl.options.length > 1;
+            hintEl.textContent = hasOpts ? "Needed" : (missDetail || "Missing");
             missing.push(label);
           }
         };
 
-        check("vae", "VAE", m.has_vae, $("vaeSelect"), defs.vae, $("vaeStatusHint"));
-        check("t5", m.arch === "Wan2.1" ? "UMT5" : "T5", m.has_t5, $("t5Select"), defs.t5, $("t5StatusHint"));
-        check("clipL", "CLIP-L", m.has_clip_l, $("clipLSelect"), defs.clip_l, $("clipLStatusHint"));
-        check("clipG", "CLIP-G", m.has_clip_g, $("clipGSelect"), defs.clip_g, $("clipGStatusHint"));
-        check("qwen", "Qwen-VL", false, $("qwenVlSelect"), defs.qwen_vl, $("qwenStatusHint"));
+        const exp = getExpectedCompanionKinds(m);
+        const vaeHint = exp.vae === "flux-16ch" ? "Need ae.safetensors" : (exp.vae === "wan-3d-16ch" ? "Need wan_2.1_vae" : "Missing");
+        const t5Hint = exp.t5 === "t5-xxl" ? "Need t5-v1_1-xxl (.gguf)" : (exp.t5 === "umt5-xxl" ? "Need umt5-xxl (.gguf)" : "Missing");
+        check("vae", exp.vae === "flux-16ch" ? "VAE (ae.safetensors)" : "VAE", m.has_vae, $("vaeSelect"), defs.vae, $("vaeStatusHint"), vaeHint);
+        check("t5", m.arch === "Wan2.1" ? "UMT5-XXL" : "T5-XXL", m.has_t5, $("t5Select"), defs.t5, $("t5StatusHint"), t5Hint);
+        check("clipL", "CLIP-L", m.has_clip_l, $("clipLSelect"), defs.clip_l, $("clipLStatusHint"), "Need clip_l");
+        check("clipG", "CLIP-G", m.has_clip_g, $("clipGSelect"), defs.clip_g, $("clipGStatusHint"), "Need clip_g");
+        check("qwen", isKrea ? "Qwen3-4B Encoder" : "Qwen-VL", false, $("qwenVlSelect"), defs.qwen_vl, $("qwenStatusHint"), "Need Qwen3-4B in encoders/");
 
         const pill = $("companionStatusPill");
         pill.classList.remove("is-hidden", "pill-ok", "pill-warn");
@@ -2110,9 +2162,14 @@
         $(id).addEventListener("change", () => refreshCompanionStatus(getSelectedModelMeta(), getActiveProfile()));
       });
 
+      $("kreaPromptModeSelect").addEventListener("change", () => {
+        $("kreaSysPromptInput").classList.toggle("is-hidden", $("kreaPromptModeSelect").value !== "custom");
+        persistState();
+      });
+
       ["posPrompt","negPrompt","samplerSelect","quantSelect","seedInput","clipSkipSelect","predSelect",
        "ztsnrToggle","teaCacheToggle","cfgZeroToggle","livePreviewToggle","shiftNum",
-       "hiresScaleNum","hiresStepsNum","hiresDenoiseNum"].forEach(id => {
+       "hiresScaleNum","hiresStepsNum","hiresDenoiseNum","kreaSysPromptInput"].forEach(id => {
         $(id).addEventListener("change", persistState);
       });
 
@@ -2263,7 +2320,8 @@
           const opt = document.createElement("option");
           opt.value = l.path;
           const tagPart = l.tag ? ` ${l.tag}` : "";
-          opt.textContent = `${l.filename}${tagPart}${l.size_mb ? " (" + formatMB(l.size_mb) + ")" : ""}`;
+          const archPart = l.target_arch ? ` [${l.target_arch}]` : "";
+          opt.textContent = `${l.filename}${archPart}${tagPart}${l.size_mb ? " (" + formatMB(l.size_mb) + ")" : ""}`;
           if (l.path === prev) opt.selected = true;
           sel.appendChild(opt);
         });
@@ -2458,17 +2516,32 @@
         const prof = getActiveProfile();
         const loraRows = prof.showLora
           ? Array.from(document.querySelectorAll(".lora-row"))
-              .map(r => ({ path: r.querySelector(".lora-sel").value, strength: parseFloat(r.querySelector(".lora-str").value) || 1.0 }))
+              .map(r => {
+                const sv = parseFloat(r.querySelector(".lora-str").value);
+                return { path: r.querySelector(".lora-sel").value, strength: Number.isFinite(sv) ? sv : 1.0 };
+              })
               .filter(x => x.path !== "")
           : [];
 
+          const t5_path = prof.companions.includes("t5") ? $("t5Select").value : "";
+          const qwen_vl_path = prof.companions.includes("qwen") ? $("qwenVlSelect").value : "";
+          let system_prompt = "";
+          let raw_prompt = false;
+          if ($("kreaTemplateGroup") && !$("kreaTemplateGroup").classList.contains("is-hidden")) {
+            const pm = $("kreaPromptModeSelect").value || "default";
+            if (pm === "raw") raw_prompt = true;
+            else if (pm === "direct") system_prompt = "Generate the exact image described by the user:";
+            else if (pm === "custom") system_prompt = ($("kreaSysPromptInput").value || "").trim();
+          }
         const payload = {
           model: s.model,
           vae_path: $("vaeSelect").value,
           clip_l_path: prof.companions.includes("clipL") ? $("clipLSelect").value : "",
           clip_g_path: prof.companions.includes("clipG") ? $("clipGSelect").value : "",
-          t5_path: prof.companions.includes("t5") ? $("t5Select").value : "",
-          qwen_vl_path: prof.companions.includes("qwen") ? $("qwenVlSelect").value : "",
+          t5_path,
+          qwen_vl_path,
+          system_prompt,
+          raw_prompt,
           prompt: s.prompt,
           negative_prompt: prof.showNegative || s.showNegOverride ? s.negPrompt : "",
           sampler_name: s.sampler,
@@ -2532,6 +2605,7 @@
               `S1: ${(m.stage1_ms || 0).toFixed(0)}ms${m.prompt_cache_hit ? " (cached)" : ""}`,
               `S2: ${(m.stage2_ms || 0).toFixed(0)}ms`,
               `S3: ${(m.stage3_ms || 0).toFixed(0)}ms`,
+              m.adapted_layers > 0 ? `Adapters: ${m.adapted_layers}` : null,
               m.teacache_skips > 0 ? `TeaCache skips: ${m.teacache_skips}` : null
             ].filter(Boolean).join("  ·  ");
 

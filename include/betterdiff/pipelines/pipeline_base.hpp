@@ -99,6 +99,10 @@ struct GenerationRequest {
   int fps = 16;
   float flow_shift = 5.0f;
   std::string out_video_path;
+
+  // Swappable Text Encoder / Prompt Conditioning Controls (Krea-2 / Qwen-Image)
+  std::string system_prompt;
+  bool raw_prompt = false;
 };
 
 struct StepProgress {
@@ -134,6 +138,7 @@ struct GenerationResult {
   uint64_t pcie_streamed_bytes = 0;
   std::string video_mp4_path;
   int video_frame_count = 0;
+  size_t adapted_layers_count = 0;
 };
 
 // Host-side cached prompt conditioning (and optional VAE-encoded init latents) produced by Stage 1.
@@ -167,7 +172,7 @@ class PromptEmbeddingCache {
 class PipelineBase {
  public:
   PipelineBase(cuda::CudaContext& ctx, core::VramArena& vram, core::PinnedHostArena& pinned);
-  virtual ~PipelineBase() = default;
+  virtual ~PipelineBase();
 
   virtual formats::ModelArch arch() const noexcept = 0;
 
@@ -248,14 +253,18 @@ class PipelineBase {
     last_video_frame_count_ = frame_count;
   }
 
+  void set_adapted_layers_count(size_t count) { last_adapted_layers_count_ = count; }
+
   cuda::CudaContext& ctx_;
   core::VramArena& vram_;
   core::PinnedHostArena& pinned_;
   PromptEmbeddingCache prompt_cache_;
   uint8_t* preview_pinned_buf_ = nullptr;
   size_t preview_pinned_cap_ = 0;
+  cudaEvent_t preview_event_ = nullptr;
   std::string last_video_mp4_path_;
   int last_video_frame_count_ = 0;
+  size_t last_adapted_layers_count_ = 0;
 };
 
 // Factory that instantiates the appropriate hardware-native pipeline from ModelArch.

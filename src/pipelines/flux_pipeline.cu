@@ -5,6 +5,7 @@
 #include "betterdiff/cuda/kernels_norms_acts.cuh"
 #include "betterdiff/cuda/kernels_quant.cuh"
 #include "betterdiff/cuda/kernels_vae.cuh"
+#include "betterdiff/pipelines/pipeline_utils.cuh"
 
 #include <algorithm>
 #include <chrono>
@@ -106,10 +107,12 @@ CachedConditioning FluxPipeline::run_stage1_encode(formats::ModelTensorStore& st
 
   // 1. Stream CLIP-L to obtain 768-dim pooled vector, then immediately wipe VRAM!
   {
+    const std::string clip_file = FindCompanionBySubtype(
+        req.clip_l_path, req.model_path, formats::ModelArch::COMPONENT_CLIP, "clip-l", "clip_l");
     formats::ModelTensorStore ext_clip;
     formats::ModelTensorStore* clip_src = &store;
-    if (!req.clip_l_path.empty()) {
-      ext_clip.add_file(req.clip_l_path);
+    if (!clip_file.empty()) {
+      ext_clip.add_file(clip_file);
       clip_src = &ext_clip;
     }
     ClipEncoderConfig ccfg;
@@ -129,11 +132,18 @@ CachedConditioning FluxPipeline::run_stage1_encode(formats::ModelTensorStore& st
 
   // 2. Stream T5-XXL (256 tokens for schnell / 512 tokens for dev) inside reclaimed VramArena!
   {
+    const std::string t5_file = FindCompanionBySubtype(
+        req.t5_path, req.model_path, formats::ModelArch::COMPONENT_T5, "t5-xxl", "t5");
     formats::ModelTensorStore ext_t5;
     formats::ModelTensorStore* t5_src = &store;
-    if (!req.t5_path.empty()) {
-      ext_t5.add_file(req.t5_path);
+    if (!t5_file.empty()) {
+      ext_t5.add_file(t5_file);
       t5_src = &ext_t5;
+      if (!t5_tokenizer_.is_loaded()) {
+        for (const auto& g : ext_t5.gguf_files()) {
+          if (t5_tokenizer_.load_from_gguf(*g)) break;
+        }
+      }
     }
     const size_t t5_seq = 256;
     const auto t5_ids = t5_tokenizer_.encode(req.prompt, t5_seq, true);
@@ -185,47 +195,61 @@ void FluxPipeline::run_stage2_denoise(formats::ModelTensorStore& store,
   const int num_heads = D / head_dim;
   const float attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
 
-  // Register all 19 Double-Stream MMDiT blocks and 38 Single-Stream DiT blocks with PingPongStreamer!
+  // Register all Double-Stream MMDiT blocks and Single-Stream DiT blocks with Scaled FP8 + LoRA
+  RuntimeAdapterManager adapters;
+  adapters.add_adapters_from_request(req);
+  const std::vector<std::string> kDblTargets = {"img_attn.qkv", "img_attn.proj", "img_mlp.0",
+                                                "img_mlp.2",    "txt_attn.qkv",  "txt_attn.proj",
+                                                "txt_mlp.0",    "txt_mlp.2"};
+  const std::vector<std::string> kSglTargets = {"linear1", "linear2"};
+  std::vector<std::unordered_map<std::string, std::vector<RuntimeAdapterManager::AdapterOp>>>
+      dbl_adapters(32), sgl_adapters(64);
+
   cuda::PingPongStreamer streamer(ctx_, vram_, pinned_);
   int n_double = 0;
   for (int i = 0; i < 32; ++i) {
     const std::string bp = fp + "double_blocks." + std::to_string(i);
+    const std::string short_bp = "double_blocks." + std::to_string(i);
     const auto* iqkv_w =
         store.find_any({bp + ".img_attn.qkv.weight", bp + ".img_attn_qkv.weight"});
     if (iqkv_w == nullptr) break;
     ++n_double;
 
     std::vector<cuda::StreamTensorDesc> descs = {
-        FluxDesc("img_mod_w", store.find(bp + ".img_mod.lin.weight")),
+        MakeScaledLinearDesc("img_mod_w", store, short_bp + ".img_mod.lin"),
         FluxDesc("img_mod_b", store.find(bp + ".img_mod.lin.bias")),
-        FluxDesc("img_qkv_w", iqkv_w),
+        iqkv_w == store.find(bp + ".img_attn_qkv.weight")
+            ? MakeScaledLinearDesc("img_qkv_w", store, short_bp + ".img_attn_qkv")
+            : MakeScaledLinearDesc("img_qkv_w", store, short_bp + ".img_attn.qkv"),
         FluxDesc("img_qkv_b", store.find(bp + ".img_attn.qkv.bias")),
         FluxDesc("img_qn_w", store.find_any({bp + ".img_attn.norm.query_norm.scale",
                                              bp + ".img_attn.norm.query_norm.weight"})),
         FluxDesc("img_kn_w", store.find_any({bp + ".img_attn.norm.key_norm.scale",
                                              bp + ".img_attn.norm.key_norm.weight"})),
-        FluxDesc("img_proj_w", store.find(bp + ".img_attn.proj.weight")),
+        MakeScaledLinearDesc("img_proj_w", store, short_bp + ".img_attn.proj"),
         FluxDesc("img_proj_b", store.find(bp + ".img_attn.proj.bias")),
-        FluxDesc("img_mlp0_w", store.find(bp + ".img_mlp.0.weight")),
+        MakeScaledLinearDesc("img_mlp0_w", store, short_bp + ".img_mlp.0"),
         FluxDesc("img_mlp0_b", store.find(bp + ".img_mlp.0.bias")),
-        FluxDesc("img_mlp2_w", store.find(bp + ".img_mlp.2.weight")),
+        MakeScaledLinearDesc("img_mlp2_w", store, short_bp + ".img_mlp.2"),
         FluxDesc("img_mlp2_b", store.find(bp + ".img_mlp.2.bias")),
 
-        FluxDesc("txt_mod_w", store.find(bp + ".txt_mod.lin.weight")),
+        MakeScaledLinearDesc("txt_mod_w", store, short_bp + ".txt_mod.lin"),
         FluxDesc("txt_mod_b", store.find(bp + ".txt_mod.lin.bias")),
-        FluxDesc("txt_qkv_w", store.find(bp + ".txt_attn.qkv.weight")),
+        MakeScaledLinearDesc("txt_qkv_w", store, short_bp + ".txt_attn.qkv"),
         FluxDesc("txt_qkv_b", store.find(bp + ".txt_attn.qkv.bias")),
         FluxDesc("txt_qn_w", store.find_any({bp + ".txt_attn.norm.query_norm.scale",
                                              bp + ".txt_attn.norm.query_norm.weight"})),
         FluxDesc("txt_kn_w", store.find_any({bp + ".txt_attn.norm.key_norm.scale",
                                              bp + ".txt_attn.norm.key_norm.weight"})),
-        FluxDesc("txt_proj_w", store.find(bp + ".txt_attn.proj.weight")),
+        MakeScaledLinearDesc("txt_proj_w", store, short_bp + ".txt_attn.proj"),
         FluxDesc("txt_proj_b", store.find(bp + ".txt_attn.proj.bias")),
-        FluxDesc("txt_mlp0_w", store.find(bp + ".txt_mlp.0.weight")),
+        MakeScaledLinearDesc("txt_mlp0_w", store, short_bp + ".txt_mlp.0"),
         FluxDesc("txt_mlp0_b", store.find(bp + ".txt_mlp.0.bias")),
-        FluxDesc("txt_mlp2_w", store.find(bp + ".txt_mlp.2.weight")),
+        MakeScaledLinearDesc("txt_mlp2_w", store, short_bp + ".txt_mlp.2"),
         FluxDesc("txt_mlp2_b", store.find(bp + ".txt_mlp.2.bias")),
     };
+    adapters.register_for_block(short_bp, kDblTargets, {"lora_unet_" + short_bp}, descs,
+                                dbl_adapters[i], i, true);
     streamer.add_block("flux_double_" + std::to_string(i), descs);
   }
 
@@ -233,25 +257,29 @@ void FluxPipeline::run_stage2_denoise(formats::ModelTensorStore& store,
   int single_mlp_dim = D * 4;
   for (int i = 0; i < 64; ++i) {
     const std::string sp = fp + "single_blocks." + std::to_string(i);
+    const std::string short_sp = "single_blocks." + std::to_string(i);
     const auto* lin1_w = store.find(sp + ".linear1.weight");
     if (lin1_w == nullptr) break;
     ++n_single;
     single_mlp_dim = static_cast<int>(lin1_w->shape[0]) - 3 * D;
 
     std::vector<cuda::StreamTensorDesc> descs = {
-        FluxDesc("mod_w", store.find(sp + ".modulation.lin.weight")),
+        MakeScaledLinearDesc("mod_w", store, short_sp + ".modulation.lin"),
         FluxDesc("mod_b", store.find(sp + ".modulation.lin.bias")),
-        FluxDesc("lin1_w", lin1_w),
+        MakeScaledLinearDesc("lin1_w", store, short_sp + ".linear1"),
         FluxDesc("lin1_b", store.find(sp + ".linear1.bias")),
-        FluxDesc("lin2_w", store.find(sp + ".linear2.weight")),
+        MakeScaledLinearDesc("lin2_w", store, short_sp + ".linear2"),
         FluxDesc("lin2_b", store.find(sp + ".linear2.bias")),
         FluxDesc("qn_w", store.find_any({sp + ".norm.query_norm.scale",
                                          sp + ".norm.query_norm.weight"})),
         FluxDesc("kn_w", store.find_any(
                              {sp + ".norm.key_norm.scale", sp + ".norm.key_norm.weight"})),
     };
+    adapters.register_for_block(short_sp, kSglTargets, {"lora_unet_" + short_sp}, descs,
+                                sgl_adapters[i], 100 + i, true);
     streamer.add_block("flux_single_" + std::to_string(i), descs);
   }
+  set_adapted_layers_count(adapters.matched_count());
 
   // Upload tiny input/output embedders (~25 MB)
   auto upload_raw = [&](const formats::TensorInfo* ti) -> void* {
@@ -304,7 +332,12 @@ void FluxPipeline::run_stage2_denoise(formats::ModelTensorStore& store,
   void* d_fl_mod_b = upload_raw(fl_mod_b);
   void* d_fl_lin_w = upload_raw(fl_lin_w);
   void* d_fl_lin_b = upload_raw(fl_lin_b);
+  adapters.finalize_vram(vram_, pinned_, ctx_.stream_compute());
   BD_CUDA_CHECK(cudaStreamSynchronize(ctx_.stream_compute()));
+
+  const auto img_in_desc = MakeScaledLinearDesc("img_in", store, "img_in");
+  const auto txt_in_desc = MakeScaledLinearDesc("txt_in", store, "txt_in");
+  const auto fl_lin_desc = MakeScaledLinearDesc("fl_lin", store, "final_layer.linear");
 
   // Reserve Stage 2 activation scratchpad (~220 MB even at 1024x1024!) and prepare PingPongStreamer!
   const size_t ws_reserve =
@@ -324,37 +357,33 @@ void FluxPipeline::run_stage2_denoise(formats::ModelTensorStore& store,
       pos_ids[idx * 3 + 2] = px;
     }
   }
-  int32_t* d_pos_ids = vram_.alloc_typed<int32_t>(pos_ids.size(), 256);
-  BD_CUDA_CHECK(cudaMemcpyAsync(d_pos_ids, pos_ids.data(), pos_ids.size() * sizeof(int32_t),
-                                cudaMemcpyHostToDevice, ctx_.stream_compute()));
+  int32_t* d_pos_ids = AllocAndUploadPinnedAsync(vram_, pinned_, pos_ids.data(), pos_ids.size(),
+                                                 ctx_.stream_compute());
 
   // Project T5 text embeddings once through txt_in [txt_tokens, ctx_dim] -> [txt_tokens, D]!
   __half* d_t5_raw = vram_.alloc_typed<__half>(cond.cond_context_fp16.size(), 256);
-  BD_CUDA_CHECK(cudaMemcpyAsync(d_t5_raw, cond.cond_context_fp16.data(),
-                                cond.cond_context_fp16.size() * sizeof(uint16_t),
-                                cudaMemcpyHostToDevice, ctx_.stream_compute()));
+  UploadPinnedBytesAsync(pinned_, d_t5_raw, cond.cond_context_fp16.data(),
+                         cond.cond_context_fp16.size() * sizeof(uint16_t), ctx_.stream_compute());
   __half* d_txt_base = vram_.alloc_typed<__half>(static_cast<size_t>(txt_tokens * D), 256);
   cuda::launch_fused_quant_gemm_f16(
       d_t5_raw, d_txt_in_w, txt_in_w->dtype, d_txt_in_b,
       txt_in_b ? txt_in_b->dtype : formats::WeightDType::F32, d_txt_base, txt_tokens, D,
-      cond.context_dim, ctx_.stream_compute());
+      cond.context_dim, ctx_.stream_compute(), cuda::GemmActivation::NONE, false,
+      txt_in_desc.weight_scale);
 
   float* d_vec_cond = nullptr;
   if (!cond.cond_pooled_fp32.empty()) {
-    d_vec_cond = vram_.alloc_typed<float>(cond.cond_pooled_fp32.size(), 256);
-    BD_CUDA_CHECK(cudaMemcpyAsync(d_vec_cond, cond.cond_pooled_fp32.data(),
-                                  cond.cond_pooled_fp32.size() * sizeof(float),
-                                  cudaMemcpyHostToDevice, ctx_.stream_compute()));
+    d_vec_cond = AllocAndUploadPinnedAsync(vram_, pinned_, cond.cond_pooled_fp32.data(),
+                                           cond.cond_pooled_fp32.size(), ctx_.stream_compute());
   }
 
   // Initial FlowMatch noise x_0 ~ N(0, I)
   std::vector<float> init_noise(lat_numel);
   fill_deterministic_randn(init_noise, req.seed);
-  float* d_x_lat = vram_.alloc_typed<float>(lat_numel, 256);
+  float* d_x_lat = AllocAndUploadPinnedAsync(vram_, pinned_, init_noise.data(), lat_numel,
+                                             ctx_.stream_compute());
   float* d_vel = vram_.alloc_typed<float>(lat_numel, 256);
   float* d_denoised_est = vram_.alloc_typed<float>(lat_numel, 256);
-  BD_CUDA_CHECK(cudaMemcpyAsync(d_x_lat, init_noise.data(), lat_numel * sizeof(float),
-                                cudaMemcpyHostToDevice, ctx_.stream_compute()));
 
   const std::vector<float> sigmas = build_flowmatch_sigmas(req.steps, img_tokens, true);
 
@@ -377,8 +406,7 @@ void FluxPipeline::run_stage2_denoise(formats::ModelTensorStore& store,
     // Compute conditioning vector `vec [1, D]` = time_in(t*1000) + vector_in(clip_pool) + guidance_in(cfg*1000)
     float t_scaled = sigma * 1000.0f;
     float* d_t_scalar = vram_.alloc_typed<float>(1, 256);
-    BD_CUDA_CHECK(cudaMemcpyAsync(d_t_scalar, &t_scaled, sizeof(float), cudaMemcpyHostToDevice,
-                                  ctx_.stream_compute()));
+    UploadPinnedBytesAsync(pinned_, d_t_scalar, &t_scaled, sizeof(float), ctx_.stream_compute());
     float* d_sin256 = vram_.alloc_typed<float>(256, 256);
     float* d_vec = vram_.alloc_typed<float>(static_cast<size_t>(D), 256);
     float* d_mlp_mid = vram_.alloc_typed<float>(static_cast<size_t>(D), 256);
@@ -407,8 +435,7 @@ void FluxPipeline::run_stage2_denoise(formats::ModelTensorStore& store,
 
     if (d_gin0_w != nullptr && d_gin2_w != nullptr) {
       float g_scaled = std::max(1.0f, req.cfg_scale) * 1000.0f;
-      BD_CUDA_CHECK(cudaMemcpyAsync(d_t_scalar, &g_scaled, sizeof(float), cudaMemcpyHostToDevice,
-                                    ctx_.stream_compute()));
+      UploadPinnedBytesAsync(pinned_, d_t_scalar, &g_scaled, sizeof(float), ctx_.stream_compute());
       cuda::launch_timestep_embedding_f32(d_t_scalar, d_sin256, 1, 256, 10000.0f,
                                           ctx_.stream_compute());
       cuda::launch_fused_quant_gemm_f32(
@@ -439,7 +466,7 @@ void FluxPipeline::run_stage2_denoise(formats::ModelTensorStore& store,
       cuda::launch_fused_quant_gemm_f16(
           d_patches, d_img_in_w, img_in_w->dtype, d_img_in_b,
           img_in_b ? img_in_b->dtype : formats::WeightDType::F32, d_img, img_tokens, D, patch_dim,
-          ctx_.stream_compute());
+          ctx_.stream_compute(), cuda::GemmActivation::NONE, false, img_in_desc.weight_scale);
       BD_CUDA_CHECK(cudaMemcpyAsync(d_txt, d_txt_base, txt_tokens * D * sizeof(__half),
                                     cudaMemcpyDeviceToDevice, ctx_.stream_compute()));
 
@@ -460,6 +487,10 @@ void FluxPipeline::run_stage2_denoise(formats::ModelTensorStore& store,
       __half* d_mlp_buf =
           vram_.alloc_typed<__half>(static_cast<size_t>(joint_tokens * single_mlp_dim), 256);
       __half* d_proj_out = vram_.alloc_typed<__half>(static_cast<size_t>(joint_tokens * D), 256);
+      __half* d_ad_tmp =
+          adapters.empty() ? nullptr
+                           : vram_.alloc_typed<__half>(
+                                 static_cast<size_t>(joint_tokens) * adapters.max_rank(), 256);
 
       // 1. Execute Double-Stream MMDiT Blocks
       for (int bi = 0; bi < n_double; ++bi) {
@@ -471,11 +502,13 @@ void FluxPipeline::run_stage2_denoise(formats::ModelTensorStore& store,
         cuda::launch_fused_quant_gemm_f32(
             d_vec_silu, view.ptr("img_mod_w"), view.desc("img_mod_w")->dtype, view.ptr("img_mod_b"),
             imb ? imb->dtype : formats::WeightDType::F32, d_mod_img, 1, 6 * D, D,
-            ctx_.stream_compute());
+            ctx_.stream_compute(), cuda::GemmActivation::NONE, false,
+            view.desc("img_mod_w")->weight_scale);
         cuda::launch_fused_quant_gemm_f32(
             d_vec_silu, view.ptr("txt_mod_w"), view.desc("txt_mod_w")->dtype, view.ptr("txt_mod_b"),
             tmb ? tmb->dtype : formats::WeightDType::F32, d_mod_txt, 1, 6 * D, D,
-            ctx_.stream_compute());
+            ctx_.stream_compute(), cuda::GemmActivation::NONE, false,
+            view.desc("txt_mod_w")->weight_scale);
 
         // Text QKV -> head rows [0 .. txt_tokens-1] of d_joint_{q,k,v}
         cuda::launch_fused_layernorm_adaln_f16(d_txt, nullptr, nullptr, d_mod_txt + D, d_mod_txt,
@@ -485,7 +518,10 @@ void FluxPipeline::run_stage2_denoise(formats::ModelTensorStore& store,
         cuda::launch_fused_quant_gemm_f16(
             d_norm_buf, view.ptr("txt_qkv_w"), view.desc("txt_qkv_w")->dtype, view.ptr("txt_qkv_b"),
             tqkvb ? tqkvb->dtype : formats::WeightDType::F32, d_qkv_wide, txt_tokens, 3 * D, D,
-            ctx_.stream_compute());
+            ctx_.stream_compute(), cuda::GemmActivation::NONE, false,
+            view.desc("txt_qkv_w")->weight_scale);
+        adapters.apply_streamed(view, dbl_adapters[bi], "txt_attn.qkv", d_norm_buf, d_qkv_wide,
+                                d_ad_tmp, d_mlp_buf, txt_tokens, 3 * D, D, ctx_.stream_compute());
         SliceColsF16(d_qkv_wide, d_joint_q, txt_tokens, 3 * D, 0, D, ctx_.stream_compute());
         SliceColsF16(d_qkv_wide, d_joint_k, txt_tokens, 3 * D, D, D, ctx_.stream_compute());
         SliceColsF16(d_qkv_wide, d_joint_v, txt_tokens, 3 * D, 2 * D, D, ctx_.stream_compute());
@@ -511,7 +547,10 @@ void FluxPipeline::run_stage2_denoise(formats::ModelTensorStore& store,
         cuda::launch_fused_quant_gemm_f16(
             d_norm_buf, view.ptr("img_qkv_w"), view.desc("img_qkv_w")->dtype, view.ptr("img_qkv_b"),
             iqkvb ? iqkvb->dtype : formats::WeightDType::F32, d_qkv_wide, img_tokens, 3 * D, D,
-            ctx_.stream_compute());
+            ctx_.stream_compute(), cuda::GemmActivation::NONE, false,
+            view.desc("img_qkv_w")->weight_scale);
+        adapters.apply_streamed(view, dbl_adapters[bi], "img_attn.qkv", d_norm_buf, d_qkv_wide,
+                                d_ad_tmp, d_mlp_buf, img_tokens, 3 * D, D, ctx_.stream_compute());
         __half* d_iq = d_joint_q + txt_tokens * D;
         __half* d_ik = d_joint_k + txt_tokens * D;
         __half* d_iv = d_joint_v + txt_tokens * D;
@@ -546,7 +585,10 @@ void FluxPipeline::run_stage2_denoise(formats::ModelTensorStore& store,
         cuda::launch_fused_quant_gemm_f16(
             d_joint_attn, view.ptr("txt_proj_w"), view.desc("txt_proj_w")->dtype,
             view.ptr("txt_proj_b"), tpb ? tpb->dtype : formats::WeightDType::F32, d_proj_out,
-            txt_tokens, D, D, ctx_.stream_compute());
+            txt_tokens, D, D, ctx_.stream_compute(), cuda::GemmActivation::NONE, false,
+            view.desc("txt_proj_w")->weight_scale);
+        adapters.apply_streamed(view, dbl_adapters[bi], "txt_attn.proj", d_joint_attn, d_proj_out,
+                                d_ad_tmp, d_mlp_buf, txt_tokens, D, D, ctx_.stream_compute());
         cuda::launch_adaln_gated_add_f16(d_txt, d_proj_out, d_mod_txt + 2 * D, d_txt, 1, txt_tokens,
                                          D, ctx_.stream_compute());
 
@@ -559,11 +601,19 @@ void FluxPipeline::run_stage2_denoise(formats::ModelTensorStore& store,
         cuda::launch_fused_quant_gemm_f16(
             d_norm_buf, view.ptr("txt_mlp0_w"), view.desc("txt_mlp0_w")->dtype,
             view.ptr("txt_mlp0_b"), tm0b ? tm0b->dtype : formats::WeightDType::F32, d_mlp_buf,
-            txt_tokens, mlp_d, D, ctx_.stream_compute(), cuda::GemmActivation::GELU_TANH);
+            txt_tokens, mlp_d, D, ctx_.stream_compute(), cuda::GemmActivation::NONE, false,
+            view.desc("txt_mlp0_w")->weight_scale);
+        adapters.apply_streamed(view, dbl_adapters[bi], "txt_mlp.0", d_norm_buf, d_mlp_buf,
+                                d_ad_tmp, d_qkv_wide, txt_tokens, mlp_d, D, ctx_.stream_compute());
+        cuda::launch_gelu_f16(d_mlp_buf, d_mlp_buf, static_cast<int64_t>(txt_tokens) * mlp_d,
+                              false, ctx_.stream_compute());
         cuda::launch_fused_quant_gemm_f16(
             d_mlp_buf, view.ptr("txt_mlp2_w"), view.desc("txt_mlp2_w")->dtype,
             view.ptr("txt_mlp2_b"), tm2b ? tm2b->dtype : formats::WeightDType::F32, d_proj_out,
-            txt_tokens, D, mlp_d, ctx_.stream_compute());
+            txt_tokens, D, mlp_d, ctx_.stream_compute(), cuda::GemmActivation::NONE, false,
+            view.desc("txt_mlp2_w")->weight_scale);
+        adapters.apply_streamed(view, dbl_adapters[bi], "txt_mlp.2", d_mlp_buf, d_proj_out,
+                                d_ad_tmp, d_qkv_wide, txt_tokens, D, mlp_d, ctx_.stream_compute());
         cuda::launch_adaln_gated_add_f16(d_txt, d_proj_out, d_mod_txt + 5 * D, d_txt, 1, txt_tokens,
                                          D, ctx_.stream_compute());
 
@@ -572,7 +622,11 @@ void FluxPipeline::run_stage2_denoise(formats::ModelTensorStore& store,
         cuda::launch_fused_quant_gemm_f16(
             d_joint_attn + txt_tokens * D, view.ptr("img_proj_w"), view.desc("img_proj_w")->dtype,
             view.ptr("img_proj_b"), ipb ? ipb->dtype : formats::WeightDType::F32, d_proj_out,
-            img_tokens, D, D, ctx_.stream_compute());
+            img_tokens, D, D, ctx_.stream_compute(), cuda::GemmActivation::NONE, false,
+            view.desc("img_proj_w")->weight_scale);
+        adapters.apply_streamed(view, dbl_adapters[bi], "img_attn.proj",
+                                d_joint_attn + txt_tokens * D, d_proj_out, d_ad_tmp, d_mlp_buf,
+                                img_tokens, D, D, ctx_.stream_compute());
         cuda::launch_adaln_gated_add_f16(d_img, d_proj_out, d_mod_img + 2 * D, d_img, 1, img_tokens,
                                          D, ctx_.stream_compute());
 
@@ -585,11 +639,19 @@ void FluxPipeline::run_stage2_denoise(formats::ModelTensorStore& store,
         cuda::launch_fused_quant_gemm_f16(
             d_norm_buf, view.ptr("img_mlp0_w"), view.desc("img_mlp0_w")->dtype,
             view.ptr("img_mlp0_b"), im0b ? im0b->dtype : formats::WeightDType::F32, d_mlp_buf,
-            img_tokens, imlp_d, D, ctx_.stream_compute(), cuda::GemmActivation::GELU_TANH);
+            img_tokens, imlp_d, D, ctx_.stream_compute(), cuda::GemmActivation::NONE, false,
+            view.desc("img_mlp0_w")->weight_scale);
+        adapters.apply_streamed(view, dbl_adapters[bi], "img_mlp.0", d_norm_buf, d_mlp_buf,
+                                d_ad_tmp, d_qkv_wide, img_tokens, imlp_d, D, ctx_.stream_compute());
+        cuda::launch_gelu_f16(d_mlp_buf, d_mlp_buf, static_cast<int64_t>(img_tokens) * imlp_d,
+                              false, ctx_.stream_compute());
         cuda::launch_fused_quant_gemm_f16(
             d_mlp_buf, view.ptr("img_mlp2_w"), view.desc("img_mlp2_w")->dtype,
             view.ptr("img_mlp2_b"), im2b ? im2b->dtype : formats::WeightDType::F32, d_proj_out,
-            img_tokens, D, imlp_d, ctx_.stream_compute());
+            img_tokens, D, imlp_d, ctx_.stream_compute(), cuda::GemmActivation::NONE, false,
+            view.desc("img_mlp2_w")->weight_scale);
+        adapters.apply_streamed(view, dbl_adapters[bi], "img_mlp.2", d_mlp_buf, d_proj_out,
+                                d_ad_tmp, d_qkv_wide, img_tokens, D, imlp_d, ctx_.stream_compute());
         cuda::launch_adaln_gated_add_f16(d_img, d_proj_out, d_mod_img + 5 * D, d_img, 1, img_tokens,
                                          D, ctx_.stream_compute());
 
@@ -614,7 +676,8 @@ void FluxPipeline::run_stage2_denoise(formats::ModelTensorStore& store,
         cuda::launch_fused_quant_gemm_f32(
             d_vec_silu, view.ptr("mod_w"), view.desc("mod_w")->dtype, view.ptr("mod_b"),
             mb ? mb->dtype : formats::WeightDType::F32, d_mod_img, 1, 3 * D, D,
-            ctx_.stream_compute());
+            ctx_.stream_compute(), cuda::GemmActivation::NONE, false,
+            view.desc("mod_w")->weight_scale);
 
         cuda::launch_fused_layernorm_adaln_f16(d_joint_seq, nullptr, nullptr, d_mod_img + D,
                                                d_mod_img, d_norm_buf, 1, joint_tokens, D, 1e-6f,
@@ -625,7 +688,11 @@ void FluxPipeline::run_stage2_denoise(formats::ModelTensorStore& store,
         cuda::launch_fused_quant_gemm_f16(
             d_norm_buf, view.ptr("lin1_w"), view.desc("lin1_w")->dtype, view.ptr("lin1_b"),
             l1b ? l1b->dtype : formats::WeightDType::F32, d_qkv_wide, joint_tokens,
-            3 * D + single_mlp_dim, D, ctx_.stream_compute());
+            3 * D + single_mlp_dim, D, ctx_.stream_compute(), cuda::GemmActivation::NONE, false,
+            view.desc("lin1_w")->weight_scale);
+        adapters.apply_streamed(view, sgl_adapters[si], "linear1", d_norm_buf, d_qkv_wide, d_ad_tmp,
+                                d_mlp_buf, joint_tokens, 3 * D + single_mlp_dim, D,
+                                ctx_.stream_compute());
 
         const int wide_stride = 3 * D + single_mlp_dim;
         SliceColsF16(d_qkv_wide, d_joint_q, joint_tokens, wide_stride, 0, D, ctx_.stream_compute());
@@ -670,7 +737,10 @@ void FluxPipeline::run_stage2_denoise(formats::ModelTensorStore& store,
         cuda::launch_fused_quant_gemm_f16(
             d_qkv_wide, view.ptr("lin2_w"), view.desc("lin2_w")->dtype, view.ptr("lin2_b"),
             l2b ? l2b->dtype : formats::WeightDType::F32, d_proj_out, joint_tokens, D, cat_cols,
-            ctx_.stream_compute());
+            ctx_.stream_compute(), cuda::GemmActivation::NONE, false,
+            view.desc("lin2_w")->weight_scale);
+        adapters.apply_streamed(view, sgl_adapters[si], "linear2", d_qkv_wide, d_proj_out, d_ad_tmp,
+                                d_mlp_buf, joint_tokens, D, cat_cols, ctx_.stream_compute());
         cuda::launch_adaln_gated_add_f16(d_joint_seq, d_proj_out, d_mod_img + 2 * D, d_joint_seq, 1,
                                          joint_tokens, D, ctx_.stream_compute());
 
@@ -689,7 +759,7 @@ void FluxPipeline::run_stage2_denoise(formats::ModelTensorStore& store,
       cuda::launch_fused_quant_gemm_f16(
           d_norm_buf, d_fl_lin_w, fl_lin_w->dtype, d_fl_lin_b,
           fl_lin_b ? fl_lin_b->dtype : formats::WeightDType::F32, d_patches, img_tokens, patch_dim,
-          D, ctx_.stream_compute());
+          D, ctx_.stream_compute(), cuda::GemmActivation::NONE, false, fl_lin_desc.weight_scale);
 
       cuda::launch_unpatchify_2x2_f16_to_f32(d_patches, d_vel, 1, lat_c, lat_h, lat_w,
                                              ctx_.stream_compute());
@@ -726,6 +796,7 @@ void FluxPipeline::run_stage2_denoise(formats::ModelTensorStore& store,
   BD_CUDA_CHECK(cudaMemcpyAsync(host_latents_out.data(), d_x_lat, lat_numel * sizeof(float),
                                 cudaMemcpyDeviceToHost, ctx_.stream_compute()));
   BD_CUDA_CHECK(cudaStreamSynchronize(ctx_.stream_compute()));
+  adapters.close_all();
 }
 
 void FluxPipeline::run_stage3_tiled_vae(formats::ModelTensorStore& store,
@@ -733,9 +804,11 @@ void FluxPipeline::run_stage3_tiled_vae(formats::ModelTensorStore& store,
                                         const std::vector<float>& host_latents, int lat_c,
                                         int lat_h, int lat_w, std::vector<uint8_t>& rgb8_out) {
   // FLUX 16-channel VAE constants: scale_factor = 0.3611, shift_factor = 0.1159, no post_quant_conv
-  if (!req.vae_path.empty()) {
+  const std::string vae_file = FindCompanionBySubtype(
+      req.vae_path, req.model_path, formats::ModelArch::COMPONENT_VAE, "flux-16ch", "ae");
+  if (!vae_file.empty()) {
     formats::ModelTensorStore ext_vae;
-    ext_vae.add_file(req.vae_path);
+    ext_vae.add_file(vae_file);
     execute_kl_vae_decoder_gpu(ext_vae, host_latents, lat_c, lat_h, lat_w, 0.3611f, 0.1159f, false,
                                rgb8_out);
     ext_vae.close_all();

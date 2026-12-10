@@ -191,9 +191,106 @@ __global__ void TemporalShuffle2xF16Kernel(const __half* __restrict__ in, __half
   out[idx] = in[in_idx];
 }
 
-// Per-frame 1-head self-attention for Wan VAE mid block.
-// qkv is NCHW [1, 3*C, T, HW]; out is [1, C, T, HW].
-// 1 warp per (t, q_pos).
+// Extracts single frame `t_idx` from NCDHW [1, C, T, HW] -> NCHW [1, C, HW].
+__global__ void ExtractNcdhwFrameF16Kernel(const __half* __restrict__ src_ncdhw,
+                                           __half* __restrict__ dst_nchw, int C, int T, int HW,
+                                           int t_idx) {
+  const int64_t total = static_cast<int64_t>(C) * HW;
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) return;
+  const int hw = static_cast<int>(idx % HW);
+  const int c = static_cast<int>(idx / HW);
+  dst_nchw[idx] = src_ncdhw[(static_cast<int64_t>(c) * T + t_idx) * HW + hw];
+}
+
+// Per-frame 1-head self-attention for Wan VAE mid block (shared-memory K/V tiled, 8 warps/CTA).
+// qkv is NCHW [1, 3*C, T, HW]; out is [1, C, T, HW]. Supports C <= 512 cleanly in 32KB SMEM.
+__global__ void WanVaeMidAttnTiledF16Kernel(const __half* __restrict__ qkv,
+                                            __half* __restrict__ out, int C, int T, int HW,
+                                            float scale) {
+  __shared__ __half s_K[16][512];
+  __shared__ __half s_V[16][512];
+
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int q_pos = static_cast<int>(blockIdx.x) * 8 + warp;
+  const int t = static_cast<int>(blockIdx.y);
+  if (t >= T) return;
+
+  float q_reg[16] = {0.0f};
+  float o_reg[16] = {0.0f};
+  if (q_pos < HW) {
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      const int c = lane + i * 32;
+      if (c < C) {
+        q_reg[i] = __half2float(qkv[(static_cast<int64_t>(c) * T + t) * HW + q_pos]) * scale;
+      }
+    }
+  }
+
+  float m_prev = -1e30f;
+  float l_prev = 0.0f;
+  const int kv_sub = threadIdx.x & 15;
+  const int c_start = threadIdx.x >> 4;
+
+  for (int kv_base = 0; kv_base < HW; kv_base += 16) {
+    const int tile_len = min(16, HW - kv_base);
+    if (kv_sub < tile_len) {
+      const int kv = kv_base + kv_sub;
+      for (int c = c_start; c < C; c += 16) {
+        s_K[kv_sub][c] = qkv[(static_cast<int64_t>(C + c) * T + t) * HW + kv];
+        s_V[kv_sub][c] = qkv[(static_cast<int64_t>(2 * C + c) * T + t) * HW + kv];
+      }
+    }
+    __syncthreads();
+
+    if (q_pos < HW) {
+      for (int k = 0; k < tile_len; ++k) {
+        float dot = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+          const int c = lane + i * 32;
+          if (c < C) {
+            dot += q_reg[i] * __half2float(s_K[k][c]);
+          }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+          dot += __shfl_down_sync(0xFFFFFFFFu, dot, off);
+        }
+        const float s = __shfl_sync(0xFFFFFFFFu, dot, 0);
+        const float m_new = fmaxf(m_prev, s);
+        const float alpha = (m_prev <= -1e29f) ? 0.0f : __expf(m_prev - m_new);
+        const float p = __expf(s - m_new);
+        l_prev = alpha * l_prev + p;
+        m_prev = m_new;
+
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+          const int c = lane + i * 32;
+          if (c < C) {
+            o_reg[i] = o_reg[i] * alpha + p * __half2float(s_V[k][c]);
+          }
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  if (q_pos < HW) {
+    const float inv_l = (l_prev > 1e-20f) ? (1.0f / l_prev) : 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      const int c = lane + i * 32;
+      if (c < C) {
+        out[(static_cast<int64_t>(c) * T + t) * HW + q_pos] = __float2half(o_reg[i] * inv_l);
+      }
+    }
+  }
+}
+
+// Per-frame 1-head self-attention fallback for C > 512.
 __global__ void WanVaeMidAttnF16Kernel(const __half* __restrict__ qkv, __half* __restrict__ out,
                                        int C, int T, int HW, float scale) {
   const int t = blockIdx.y;
@@ -276,6 +373,42 @@ __global__ void BuildRopePosIds3dKernel(int32_t* __restrict__ pos_ids, int T_lat
 
 }  // namespace
 
+void launch_extract_conv3d_slice_f16(const void* d_weight, formats::WeightDType weight_dtype,
+                                     __half* d_weight_slice_f16, int C_out, int C_in, int kT,
+                                     int kH, int kW, int dt, cudaStream_t stream) {
+  const int64_t w_slice_elems = static_cast<int64_t>(C_out) * C_in * kH * kW;
+  const int w_blocks = static_cast<int>((w_slice_elems + 255) / 256);
+  if (weight_dtype == formats::WeightDType::BF16) {
+    ExtractConv3dSliceKernel<uint16_t><<<w_blocks, 256, 0, stream>>>(
+        static_cast<const uint16_t*>(d_weight), d_weight_slice_f16, C_out, C_in, kT, kH, kW, dt);
+  } else if (weight_dtype == formats::WeightDType::F32) {
+    ExtractConv3dSliceKernel<float><<<w_blocks, 256, 0, stream>>>(
+        static_cast<const float*>(d_weight), d_weight_slice_f16, C_out, C_in, kT, kH, kW, dt);
+  } else {
+    ExtractConv3dSliceKernel<__half><<<w_blocks, 256, 0, stream>>>(
+        static_cast<const __half*>(d_weight), d_weight_slice_f16, C_out, C_in, kT, kH, kW, dt);
+  }
+  BD_CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_extract_ncdhw_frame_f16(const __half* d_ncdhw, __half* d_nchw_frame, int C, int T,
+                                    int HW, int t_idx, cudaStream_t stream) {
+  const int64_t total = static_cast<int64_t>(C) * HW;
+  if (total <= 0) return;
+  ExtractNcdhwFrameF16Kernel<<<static_cast<int>((total + 255) / 256), 256, 0, stream>>>(
+      d_ncdhw, d_nchw_frame, C, T, HW, t_idx);
+  BD_CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_insert_ncdhw_frame_f16(const __half* d_nchw_frame, __half* d_ncdhw, int C, int T,
+                                   int HW, int t_idx, cudaStream_t stream) {
+  const int64_t total = static_cast<int64_t>(C) * HW;
+  if (total <= 0) return;
+  ScatterAccumNchwToNcdhwKernel<<<static_cast<int>((total + 255) / 256), 256, 0, stream>>>(
+      d_nchw_frame, d_ncdhw, C, T, HW, t_idx, /*overwrite=*/true);
+  BD_CUDA_CHECK(cudaGetLastError());
+}
+
 void launch_causal_conv3d_f16(const __half* d_in, const void* d_weight,
                               formats::WeightDType weight_dtype, const void* d_bias,
                               formats::WeightDType bias_dtype, const __half* d_cache_in,
@@ -283,56 +416,70 @@ void launch_causal_conv3d_f16(const __half* d_in, const void* d_weight,
                               __half* d_weight_slice_f16, __half* d_tmp_frame_f16, int C_in,
                               int T_in, int H, int W, int C_out, int kT, int kH, int kW,
                               int stride_t, int stride_hw, int pad_t, int pad_hw,
-                              cudaStream_t stream) {
+                              cudaStream_t stream, bool cache_is_zero) {
   const int HW_in = H * W;
   const int H_out = (H + 2 * pad_hw - kH) / stride_hw + 1;
   const int W_out = (W + 2 * pad_hw - kW) / stride_hw + 1;
   const int HW_out = H_out * W_out;
   const int T_out = std::max(1, (T_in + pad_t - kT) / stride_t + 1);
-  // Wait: if caller calls us per-chunk with explicit causal cache:
-  // Full virtual length fed into this conv = pad_t + T_in (e.g. kT=3, stride_t=1 -> pad_t=2 => T_out = T_in).
 
-  const int64_t w_slice_elems = static_cast<int64_t>(C_out) * C_in * kH * kW;
   const int64_t in_frame_elems = static_cast<int64_t>(C_in) * HW_in;
   const int64_t out_frame_elems = static_cast<int64_t>(C_out) * HW_out;
   __half* d_in_frame = d_tmp_frame_f16;
   __half* d_out_frame = d_tmp_frame_f16 + in_frame_elems;
+  const bool no_history = (d_cache_in == nullptr || cache_len <= 0 || cache_is_zero);
 
+  bool wrote_out = false;
   for (int dt = 0; dt < kT; ++dt) {
-    // Extract [C_out, C_in, kH, kW] slice from [C_out, C_in, kT, kH, kW]
-    const int w_blocks = static_cast<int>((w_slice_elems + 255) / 256);
-    if (weight_dtype == formats::WeightDType::BF16) {
-      ExtractConv3dSliceKernel<uint16_t><<<w_blocks, 256, 0, stream>>>(
-          static_cast<const uint16_t*>(d_weight), d_weight_slice_f16, C_out, C_in, kT, kH, kW, dt);
-    } else if (weight_dtype == formats::WeightDType::F32) {
-      ExtractConv3dSliceKernel<float><<<w_blocks, 256, 0, stream>>>(
-          static_cast<const float*>(d_weight), d_weight_slice_f16, C_out, C_in, kT, kH, kW, dt);
-    } else {
-      ExtractConv3dSliceKernel<__half><<<w_blocks, 256, 0, stream>>>(
-          static_cast<const __half*>(d_weight), d_weight_slice_f16, C_out, C_in, kT, kH, kW, dt);
+    // Skip temporal kernel slices whose inputs across all output frames are identically zero.
+    bool any_nonzero_frame = false;
+    for (int t_out = 0; t_out < T_out; ++t_out) {
+      const int tv = t_out * stride_t + dt - pad_t;
+      if ((tv >= 0 && tv < T_in) || (tv < 0 && !no_history && (cache_len + tv) >= 0)) {
+        any_nonzero_frame = true;
+        break;
+      }
     }
+    if (!any_nonzero_frame) continue;
+
+    launch_extract_conv3d_slice_f16(d_weight, weight_dtype, d_weight_slice_f16, C_out, C_in, kT, kH,
+                                    kW, dt, stream);
+
+    const void* pass_bias = (!wrote_out) ? d_bias : nullptr;
+    const bool overwrite = !wrote_out;
+    wrote_out = true;
 
     for (int t_out = 0; t_out < T_out; ++t_out) {
       const int t_virtual = t_out * stride_t + dt - pad_t;
-      const int g_blocks = static_cast<int>((in_frame_elems + 255) / 256);
-      GatherTemporalFrameKernel<<<g_blocks, 256, 0, stream>>>(
-          d_in, d_cache_in, cache_len, C_in, T_in, HW_in, t_virtual, d_in_frame);
+      const __half* frame_ptr = nullptr;
+      if (T_in == 1 && t_virtual == 0) {
+        // Fast path: [1, C_in, 1, HW_in] is layout-identical to [1, C_in, HW_in] NCHW.
+        frame_ptr = d_in;
+      } else {
+        const int g_blocks = static_cast<int>((in_frame_elems + 255) / 256);
+        GatherTemporalFrameKernel<<<g_blocks, 256, 0, stream>>>(
+            d_in, d_cache_in, cache_len, C_in, T_in, HW_in, t_virtual, d_in_frame);
+        frame_ptr = d_in_frame;
+      }
 
-      // Apply bias only on dt == 0 pass
-      const void* pass_bias = (dt == 0) ? d_bias : nullptr;
-      launch_conv2d_nchw_f16(d_in_frame, d_weight_slice_f16, formats::WeightDType::F16, pass_bias,
+      launch_conv2d_nchw_f16(frame_ptr, d_weight_slice_f16, formats::WeightDType::F16, pass_bias,
                              bias_dtype, d_out_frame, 1, C_in, H, W, C_out, kH, kW, stride_hw,
                              pad_hw, stream);
 
-      const int s_blocks = static_cast<int>((out_frame_elems + 255) / 256);
-      ScatterAccumNchwToNcdhwKernel<<<s_blocks, 256, 0, stream>>>(
-          d_out_frame, d_out, C_out, T_out, HW_out, t_out, /*overwrite=*/(dt == 0));
+      if (T_out == 1 && t_out == 0 && overwrite) {
+        BD_CUDA_CHECK(cudaMemcpyAsync(d_out, d_out_frame, out_frame_elems * sizeof(__half),
+                                      cudaMemcpyDeviceToDevice, stream));
+      } else {
+        const int s_blocks = static_cast<int>((out_frame_elems + 255) / 256);
+        ScatterAccumNchwToNcdhwKernel<<<s_blocks, 256, 0, stream>>>(
+            d_out_frame, d_out, C_out, T_out, HW_out, t_out, overwrite);
+      }
     }
   }
 
   if (d_cache_out != nullptr && cache_len > 0) {
-    launch_update_causal_cache_f16(d_in, d_cache_in, cache_len, d_cache_out, cache_len, C_in, T_in,
-                                   HW_in, stream);
+    launch_update_causal_cache_f16(d_in, no_history ? nullptr : d_cache_in, cache_len, d_cache_out,
+                                   cache_len, C_in, T_in, HW_in, stream);
   }
   BD_CUDA_CHECK(cudaGetLastError());
 }
@@ -379,9 +526,15 @@ void launch_update_causal_cache_f16(const __half* d_in, const __half* d_prev_cac
 void launch_wan_vae_mid_attn_f16(const __half* d_qkv_nchw_3c, __half* d_out_nchw, int C, int T,
                                   int HW, cudaStream_t stream) {
   if (HW <= 0 || T <= 0 || C <= 0) return;
-  dim3 grid(static_cast<unsigned>(HW), static_cast<unsigned>(T), 1);
   const float scale = rsqrtf(static_cast<float>(C));
-  WanVaeMidAttnF16Kernel<<<grid, 32, 0, stream>>>(d_qkv_nchw_3c, d_out_nchw, C, T, HW, scale);
+  if (C <= 512) {
+    dim3 grid(static_cast<unsigned>((HW + 7) / 8), static_cast<unsigned>(T), 1);
+    WanVaeMidAttnTiledF16Kernel<<<grid, 256, 0, stream>>>(d_qkv_nchw_3c, d_out_nchw, C, T, HW,
+                                                          scale);
+  } else {
+    dim3 grid(static_cast<unsigned>(HW), static_cast<unsigned>(T), 1);
+    WanVaeMidAttnF16Kernel<<<grid, 32, 0, stream>>>(d_qkv_nchw_3c, d_out_nchw, C, T, HW, scale);
+  }
   BD_CUDA_CHECK(cudaGetLastError());
 }
 

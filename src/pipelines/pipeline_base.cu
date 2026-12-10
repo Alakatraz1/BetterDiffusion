@@ -6,6 +6,7 @@
 #include "betterdiff/cuda/kernels_norms_acts.cuh"
 #include "betterdiff/cuda/kernels_quant.cuh"
 #include "betterdiff/cuda/kernels_vae.cuh"
+#include "betterdiff/pipelines/chroma_pipeline.hpp"
 #include "betterdiff/pipelines/flux_pipeline.hpp"
 #include "betterdiff/pipelines/krea2_pipeline.hpp"
 #include "betterdiff/pipelines/qwen_image_pipeline.hpp"
@@ -140,6 +141,13 @@ PipelineBase::PipelineBase(cuda::CudaContext& ctx, core::VramArena& vram,
                            core::PinnedHostArena& pinned)
     : ctx_(ctx), vram_(vram), pinned_(pinned) {}
 
+PipelineBase::~PipelineBase() {
+  if (preview_event_ != nullptr) {
+    cudaEventDestroy(preview_event_);
+    preview_event_ = nullptr;
+  }
+}
+
 namespace {
 
 double ElapsedMs(std::chrono::steady_clock::time_point t0,
@@ -177,7 +185,7 @@ float* UploadVecAsFp32(core::VramArena& vram, core::PinnedHostArena& pinned,
   return d_f32;
 }
 
-// Uploads arbitrary tensor raw bytes directly to VramArena.
+// Uploads arbitrary tensor raw bytes directly to VramArena (batched async — caller syncs once).
 void* UploadTensorRaw(core::VramArena& vram, core::PinnedHostArena& pinned,
                       cuda::CudaContext& ctx, const formats::TensorInfo* ti) {
   if (ti == nullptr) return nullptr;
@@ -186,7 +194,6 @@ void* UploadTensorRaw(core::VramArena& vram, core::PinnedHostArena& pinned,
   void* d_raw = vram.alloc(ti->byte_size, 256);
   BD_CUDA_CHECK(cudaMemcpyAsync(d_raw, h_stage, ti->byte_size, cudaMemcpyHostToDevice,
                                 ctx.stream_compute()));
-  BD_CUDA_CHECK(cudaStreamSynchronize(ctx.stream_compute()));
   core::TelemetryMonitor::instance().record_pcie_transfer(ti->byte_size);
   return d_raw;
 }
@@ -262,6 +269,105 @@ __global__ void VaeMidSelfAttentionF16Kernel(const __half* __restrict__ Q,
       o_row[d] = __float2half(o_reg[i] * inv_l);
     }
   }
+}
+
+// Exact O(N) Tiled Multi-Warp Online-Softmax Self-Attention for 1-Head KL-VAE Mid-Block (D <= 512).
+// Row-major Q, K, V, O [S, D]. 8 warps/CTA cooperatively cache 16-row K/V tiles in 32KB SMEM.
+__global__ void VaeMidSelfAttentionTiledF16Kernel(const __half* __restrict__ Q,
+                                                  const __half* __restrict__ K,
+                                                  const __half* __restrict__ V,
+                                                  __half* __restrict__ O, int S, int D,
+                                                  float scale) {
+  __shared__ __half s_K[16][512];
+  __shared__ __half s_V[16][512];
+
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int q_idx = static_cast<int>(blockIdx.x) * 8 + warp;
+
+  float q_reg[16] = {0.0f};
+  float o_reg[16] = {0.0f};
+  if (q_idx < S) {
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      const int d = lane + i * 32;
+      if (d < D) {
+        q_reg[i] = __half2float(Q[static_cast<int64_t>(q_idx) * D + d]) * scale;
+      }
+    }
+  }
+
+  float m_prev = -1e30f;
+  float l_prev = 0.0f;
+
+  for (int kv_base = 0; kv_base < S; kv_base += 16) {
+    const int tile_len = min(16, S - kv_base);
+    for (int row = warp; row < tile_len; row += 8) {
+      const int kv = kv_base + row;
+      const __half* k_src = K + static_cast<int64_t>(kv) * D;
+      const __half* v_src = V + static_cast<int64_t>(kv) * D;
+      for (int d = lane; d < D; d += 32) {
+        s_K[row][d] = k_src[d];
+        s_V[row][d] = v_src[d];
+      }
+    }
+    __syncthreads();
+
+    if (q_idx < S) {
+      for (int k = 0; k < tile_len; ++k) {
+        float dot = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+          const int d = lane + i * 32;
+          if (d < D) {
+            dot += q_reg[i] * __half2float(s_K[k][d]);
+          }
+        }
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+          dot += __shfl_down_sync(0xFFFFFFFFu, dot, offset);
+        }
+        const float s = __shfl_sync(0xFFFFFFFFu, dot, 0);
+        const float m_new = fmaxf(m_prev, s);
+        const float alpha = (m_prev <= -1e29f) ? 0.0f : __expf(m_prev - m_new);
+        const float p = __expf(s - m_new);
+        l_prev = alpha * l_prev + p;
+        m_prev = m_new;
+
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+          const int d = lane + i * 32;
+          if (d < D) {
+            o_reg[i] = o_reg[i] * alpha + p * __half2float(s_V[k][d]);
+          }
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  if (q_idx < S) {
+    const float inv_l = (l_prev > 1e-20f) ? (1.0f / l_prev) : 0.0f;
+    __half* o_row = O + static_cast<int64_t>(q_idx) * D;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      const int d = lane + i * 32;
+      if (d < D) {
+        o_row[d] = __float2half(o_reg[i] * inv_l);
+      }
+    }
+  }
+}
+
+void LaunchVaeMidSelfAttentionF16(const __half* Q, const __half* K, const __half* V, __half* O,
+                                  int S, int D, float scale, cudaStream_t stream) {
+  if (S <= 0 || D <= 0) return;
+  if (D <= 512) {
+    VaeMidSelfAttentionTiledF16Kernel<<<(S + 7) / 8, 256, 0, stream>>>(Q, K, V, O, S, D, scale);
+  } else {
+    VaeMidSelfAttentionF16Kernel<<<S, 32, 0, stream>>>(Q, K, V, O, S, D, scale);
+  }
+  BD_CUDA_CHECK(cudaGetLastError());
 }
 
 float ScaleFactorForArch(formats::ModelArch a) noexcept {
@@ -347,6 +453,7 @@ GenerationResult PipelineBase::execute(formats::ModelTensorStore& store,
   GenerationResult res;
   last_video_mp4_path_.clear();
   last_video_frame_count_ = 0;
+  last_adapted_layers_count_ = 0;
   res.width = (req.width / 16) * 16;
   res.height = (req.height / 16) * 16;
   if (res.width < 64) res.width = 64;
@@ -422,8 +529,10 @@ GenerationResult PipelineBase::execute(formats::ModelTensorStore& store,
     const auto t_s1_start = std::chrono::steady_clock::now();
     std::ostringstream key_ss;
     key_ss << eff_req.model_path << "|" << eff_req.clip_l_path << "|" << eff_req.clip_g_path << "|"
-           << eff_req.t5_path << "|" << eff_req.prompt << "|" << eff_req.negative_prompt << "|"
-           << eff_req.clip_skip << "|" << (eff_req.cfg_scale > 1.001f ? 1 : 0);
+           << eff_req.t5_path << "|" << eff_req.qwen_vl_path << "|" << eff_req.system_prompt << "|"
+           << (eff_req.raw_prompt ? 1 : 0) << "|" << eff_req.prompt << "|"
+           << eff_req.negative_prompt << "|" << eff_req.clip_skip << "|"
+           << (eff_req.cfg_scale > 1.001f ? 1 : 0);
     const std::string cache_key = key_ss.str();
 
     CachedConditioning cond;
@@ -517,6 +626,7 @@ GenerationResult PipelineBase::execute(formats::ModelTensorStore& store,
     res.total_ms = ElapsedMs(t_total_start, t_s3_end);
     res.video_mp4_path = last_video_mp4_path_;
     res.video_frame_count = last_video_frame_count_;
+    res.adapted_layers_count = last_adapted_layers_count_;
     res.success = !res.rgb8.empty();
   } catch (const std::exception& ex) {
     vram_.reset_stage();
@@ -1586,6 +1696,7 @@ void PipelineBase::execute_kl_vae_decoder_gpu(formats::ModelTensorStore& store,
   float* d_nout_b = UploadVecAsFp32(vram_, pinned_, ctx_, nout_b);
   void* d_cout_w = UploadTensorRaw(vram_, pinned_, ctx_, cout_w);
   void* d_cout_b = UploadTensorRaw(vram_, pinned_, ctx_, cout_b);
+  BD_CUDA_CHECK(cudaStreamSynchronize(ctx_.stream_compute()));
   const int final_ch = up_stages[3].out_ch;
 
   // Unscale latents: z = z / scale_factor + shift_factor
@@ -1687,8 +1798,8 @@ void PipelineBase::execute_kl_vae_decoder_gpu(formats::ModelTensorStore& store,
           ctx_.stream_compute());
 
       const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(mid_ch));
-      VaeMidSelfAttentionF16Kernel<<<S, 32, 0, ctx_.stream_compute()>>>(
-          h_q, h_k, h_v, h_attn, S, mid_ch, inv_sqrt_d);
+      LaunchVaeMidSelfAttentionF16(h_q, h_k, h_v, h_attn, S, mid_ch, inv_sqrt_d,
+                                   ctx_.stream_compute());
 
       cuda::launch_fused_quant_gemm_f16(
           h_attn, d_ma_ow, ma_ow->dtype, d_ma_ob,
@@ -1872,6 +1983,7 @@ void PipelineBase::execute_kl_vae_encoder_gpu(formats::ModelTensorStore& store, 
   void* d_cout_b = UploadTensorRaw(vram_, pinned_, ctx_, cout_b_ti);
   void* d_qc_w = UploadTensorRaw(vram_, pinned_, ctx_, qc_w_ti);
   void* d_qc_b = UploadTensorRaw(vram_, pinned_, ctx_, qc_b_ti);
+  BD_CUDA_CHECK(cudaStreamSynchronize(ctx_.stream_compute()));
 
   const int z_twice_ch = static_cast<int>(cout_w_ti->shape[0]);
   lat_c = z_twice_ch / 2;
@@ -1965,8 +2077,9 @@ void PipelineBase::execute_kl_vae_encoder_gpu(formats::ModelTensorStore& store, 
           h_blc, d_ma_vw, ma_vw->dtype, d_ma_vb,
           ma_vb ? ma_vb->dtype : formats::WeightDType::F32, h_v, S, mid_ch, mid_ch,
           ctx_.stream_compute());
-      VaeMidSelfAttentionF16Kernel<<<S, 32, 0, ctx_.stream_compute()>>>(
-          h_q, h_k, h_v, h_attn, S, mid_ch, 1.0f / std::sqrt(static_cast<float>(mid_ch)));
+      LaunchVaeMidSelfAttentionF16(h_q, h_k, h_v, h_attn, S, mid_ch,
+                                   1.0f / std::sqrt(static_cast<float>(mid_ch)),
+                                   ctx_.stream_compute());
       cuda::launch_fused_quant_gemm_f16(
           h_attn, d_ma_ow, ma_ow->dtype, d_ma_ob,
           ma_ob ? ma_ob->dtype : formats::WeightDType::F32, h_proj, S, mid_ch, mid_ch,
@@ -2220,9 +2333,11 @@ void PipelineBase::emit_live_preview(const float* d_latents, int lat_c, int lat_
   uint8_t* d_rgb = vram_.alloc_typed<uint8_t>(rgb_bytes, 256);
   cuda::launch_latent_preview_rgb8(d_latents, d_rgb, lat_c, lat_h, lat_w, is_flux_16ch,
                                    ctx_.stream_compute());
-  cudaEvent_t ev = ctx_.create_fast_event();
-  BD_CUDA_CHECK(cudaEventRecord(ev, ctx_.stream_compute()));
-  BD_CUDA_CHECK(cudaStreamWaitEvent(ctx_.stream_d2h(), ev, 0));
+  if (preview_event_ == nullptr) {
+    BD_CUDA_CHECK(cudaEventCreateWithFlags(&preview_event_, cudaEventDisableTiming));
+  }
+  BD_CUDA_CHECK(cudaEventRecord(preview_event_, ctx_.stream_compute()));
+  BD_CUDA_CHECK(cudaStreamWaitEvent(ctx_.stream_d2h(), preview_event_, 0));
 
   prog.preview_w = lat_w;
   prog.preview_h = lat_h;
@@ -2249,6 +2364,8 @@ std::unique_ptr<PipelineBase> CreatePipelineForArch(formats::ModelArch arch,
       return std::make_unique<WanPipeline>(ctx, vram, pinned);
     case formats::ModelArch::KREA_2:
       return std::make_unique<Krea2Pipeline>(ctx, vram, pinned);
+    case formats::ModelArch::CHROMA:
+      return std::make_unique<ChromaPipeline>(ctx, vram, pinned);
     case formats::ModelArch::SDXL:
     case formats::ModelArch::SD1_5:
     default:

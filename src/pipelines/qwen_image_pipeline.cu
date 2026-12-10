@@ -5,6 +5,7 @@
 #include "betterdiff/cuda/kernels_norms_acts.cuh"
 #include "betterdiff/cuda/kernels_quant.cuh"
 #include "betterdiff/cuda/kernels_vae.cuh"
+#include "betterdiff/pipelines/pipeline_utils.cuh"
 
 #include <algorithm>
 #include <chrono>
@@ -19,14 +20,15 @@ namespace betterdiff::pipelines {
 
 namespace {
 
-cuda::StreamTensorDesc QwenDesc(const std::string& key, const formats::TensorInfo* ti) {
-  cuda::StreamTensorDesc d;
-  d.key = key;
-  if (ti != nullptr) {
-    d.dtype = ti->dtype;
-    d.shape = ti->shape;
-    d.mmap_src = ti->data;
-    d.byte_size = ti->byte_size;
+cuda::StreamTensorDesc QwenDesc(const std::string& key, const formats::TensorInfo* ti,
+                                  const formats::ModelTensorStore* store = nullptr) {
+  cuda::StreamTensorDesc d = MakeRawStreamDesc(key, ti);
+  if (ti != nullptr && store != nullptr && ti->dtype == formats::WeightDType::FP8_E4M3) {
+    const std::string stem = StripWeightSuffix(ti->name);
+    if (const auto* sc = store->find_any({stem + ".scale_weight", stem + ".weight_scale",
+                                          ti->name + "_scale", stem + ".scale"})) {
+      d.weight_scale = ReadTensorScalarF32(sc);
+    }
   }
   return d;
 }
@@ -292,38 +294,38 @@ void QwenImagePipeline::run_stage2_denoise(formats::ModelTensorStore& store,
     ++n_blocks;
 
     std::vector<cuda::StreamTensorDesc> descs = {
-        QwenDesc("img_mod_w", store.find(bp + ".img_mod.1.weight")),
+        QwenDesc("img_mod_w", store.find(bp + ".img_mod.1.weight"), &store),
         QwenDesc("img_mod_b", store.find(bp + ".img_mod.1.bias")),
-        QwenDesc("iq_w", iq_w),
+        QwenDesc("iq_w", iq_w, &store),
         QwenDesc("iq_b", store.find(bp + ".attn.to_q.bias")),
-        QwenDesc("ik_w", store.find(bp + ".attn.to_k.weight")),
+        QwenDesc("ik_w", store.find(bp + ".attn.to_k.weight"), &store),
         QwenDesc("ik_b", store.find(bp + ".attn.to_k.bias")),
-        QwenDesc("iv_w", store.find(bp + ".attn.to_v.weight")),
+        QwenDesc("iv_w", store.find(bp + ".attn.to_v.weight"), &store),
         QwenDesc("iv_b", store.find(bp + ".attn.to_v.bias")),
         QwenDesc("iqn_w", store.find(bp + ".attn.norm_q.weight")),
         QwenDesc("ikn_w", store.find(bp + ".attn.norm_k.weight")),
-        QwenDesc("io_w", store.find(bp + ".attn.to_out.0.weight")),
+        QwenDesc("io_w", store.find(bp + ".attn.to_out.0.weight"), &store),
         QwenDesc("io_b", store.find(bp + ".attn.to_out.0.bias")),
-        QwenDesc("imlp0_w", store.find(bp + ".img_mlp.net.0.proj.weight")),
+        QwenDesc("imlp0_w", store.find(bp + ".img_mlp.net.0.proj.weight"), &store),
         QwenDesc("imlp0_b", store.find(bp + ".img_mlp.net.0.proj.bias")),
-        QwenDesc("imlp2_w", store.find(bp + ".img_mlp.net.2.weight")),
+        QwenDesc("imlp2_w", store.find(bp + ".img_mlp.net.2.weight"), &store),
         QwenDesc("imlp2_b", store.find(bp + ".img_mlp.net.2.bias")),
 
-        QwenDesc("txt_mod_w", store.find(bp + ".txt_mod.1.weight")),
+        QwenDesc("txt_mod_w", store.find(bp + ".txt_mod.1.weight"), &store),
         QwenDesc("txt_mod_b", store.find(bp + ".txt_mod.1.bias")),
-        QwenDesc("tq_w", store.find(bp + ".attn.add_q_proj.weight")),
+        QwenDesc("tq_w", store.find(bp + ".attn.add_q_proj.weight"), &store),
         QwenDesc("tq_b", store.find(bp + ".attn.add_q_proj.bias")),
-        QwenDesc("tk_w", store.find(bp + ".attn.add_k_proj.weight")),
+        QwenDesc("tk_w", store.find(bp + ".attn.add_k_proj.weight"), &store),
         QwenDesc("tk_b", store.find(bp + ".attn.add_k_proj.bias")),
-        QwenDesc("tv_w", store.find(bp + ".attn.add_v_proj.weight")),
+        QwenDesc("tv_w", store.find(bp + ".attn.add_v_proj.weight"), &store),
         QwenDesc("tv_b", store.find(bp + ".attn.add_v_proj.bias")),
         QwenDesc("tqn_w", store.find(bp + ".attn.norm_added_q.weight")),
         QwenDesc("tkn_w", store.find(bp + ".attn.norm_added_k.weight")),
-        QwenDesc("to_w", store.find(bp + ".attn.to_add_out.weight")),
+        QwenDesc("to_w", store.find(bp + ".attn.to_add_out.weight"), &store),
         QwenDesc("to_b", store.find(bp + ".attn.to_add_out.bias")),
-        QwenDesc("tmlp0_w", store.find(bp + ".txt_mlp.net.0.proj.weight")),
+        QwenDesc("tmlp0_w", store.find(bp + ".txt_mlp.net.0.proj.weight"), &store),
         QwenDesc("tmlp0_b", store.find(bp + ".txt_mlp.net.0.proj.bias")),
-        QwenDesc("tmlp2_w", store.find(bp + ".txt_mlp.net.2.weight")),
+        QwenDesc("tmlp2_w", store.find(bp + ".txt_mlp.net.2.weight"), &store),
         QwenDesc("tmlp2_b", store.find(bp + ".txt_mlp.net.2.bias")),
     };
     streamer.add_block("qwen_dit_" + std::to_string(i), descs);
@@ -426,6 +428,7 @@ void QwenImagePipeline::run_stage2_denoise(formats::ModelTensorStore& store,
   teacache.reset(req.steps, lat_numel, vram_);
 
   const size_t step_mark = vram_.mark();
+  float* h_t_pin = pinned_.alloc_typed<float>(1, 16);
 
   for (int step = 0; step < req.steps; ++step) {
     if (core::LifecycleManager::instance().is_abort_requested()) break;
@@ -435,9 +438,9 @@ void QwenImagePipeline::run_stage2_denoise(formats::ModelTensorStore& store,
     const float sigma = sigmas[step];
     const float sigma_next = sigmas[step + 1];
 
-    float t_scaled = sigma * 1000.0f;
+    *h_t_pin = sigma * 1000.0f;
     float* d_t = vram_.alloc_typed<float>(1, 256);
-    BD_CUDA_CHECK(cudaMemcpyAsync(d_t, &t_scaled, sizeof(float), cudaMemcpyHostToDevice,
+    BD_CUDA_CHECK(cudaMemcpyAsync(d_t, h_t_pin, sizeof(float), cudaMemcpyHostToDevice,
                                   ctx_.stream_compute()));
     float* d_sin = vram_.alloc_typed<float>(256, 256);
     float* d_temb = vram_.alloc_typed<float>(static_cast<size_t>(D), 256);

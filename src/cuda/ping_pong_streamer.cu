@@ -279,10 +279,13 @@ PingPongStreamer::PingPongStreamer(CudaContext& ctx, core::VramArena& vram,
   for (int i = 0; i < 2; ++i) {
     BD_CUDA_CHECK(cudaEventCreateWithFlags(&slot_ready_events_[i], cudaEventDisableTiming));
     BD_CUDA_CHECK(cudaEventCreateWithFlags(&slot_free_events_[i], cudaEventDisableTiming));
+    BD_CUDA_CHECK(cudaEventCreateWithFlags(&bounce_dma_done_[i], cudaEventDisableTiming));
   }
 }
 
 PingPongStreamer::~PingPongStreamer() {
+  stop_stage_worker();
+  close_bdq_mmap();
   for (int i = 0; i < 2; ++i) {
     if (slot_ready_events_[i] != nullptr) {
       cudaEventDestroy(slot_ready_events_[i]);
@@ -292,10 +295,130 @@ PingPongStreamer::~PingPongStreamer() {
       cudaEventDestroy(slot_free_events_[i]);
       slot_free_events_[i] = nullptr;
     }
+    if (bounce_dma_done_[i] != nullptr) {
+      cudaEventDestroy(bounce_dma_done_[i]);
+      bounce_dma_done_[i] = nullptr;
+    }
   }
 }
 
+void PingPongStreamer::close_bdq_mmap() noexcept {
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
+  if (bdq_base_ != nullptr && bdq_len_ > 0) {
+    munmap(const_cast<uint8_t*>(bdq_base_), bdq_len_);
+  }
+  if (bdq_fd_ >= 0) {
+    close(bdq_fd_);
+  }
+#endif
+  bdq_fd_ = -1;
+  bdq_base_ = nullptr;
+  bdq_len_ = 0;
+}
+
+void PingPongStreamer::start_stage_worker() {
+  if (!stage_worker_.joinable()) {
+    stage_stop_ = false;
+    stage_worker_ = std::thread(&PingPongStreamer::stage_worker_loop, this);
+  }
+}
+
+void PingPongStreamer::stop_stage_worker() {
+  if (stage_worker_.joinable()) {
+    {
+      std::lock_guard<std::mutex> lk(stage_mu_);
+      stage_stop_ = true;
+      stage_req_block_[0] = -1;
+      stage_req_block_[1] = -1;
+    }
+    stage_cv_.notify_all();
+    stage_worker_.join();
+  }
+}
+
+void PingPongStreamer::drain_stage_worker() {
+  std::unique_lock<std::mutex> lk(stage_mu_);
+  stage_req_block_[0] = -1;
+  stage_req_block_[1] = -1;
+  stage_cv_.wait(lk, [this] { return !stage_slot_busy_[0] && !stage_slot_busy_[1]; });
+  staged_bounce_block_[0] = -1;
+  staged_bounce_block_[1] = -1;
+}
+
+void PingPongStreamer::stage_worker_loop() {
+  for (;;) {
+    int slot = -1;
+    size_t bidx = 0;
+    {
+      std::unique_lock<std::mutex> lk(stage_mu_);
+      stage_cv_.wait(lk, [this] {
+        return stage_stop_ || stage_req_block_[0] >= 0 || stage_req_block_[1] >= 0;
+      });
+      if (stage_stop_) return;
+      slot = (stage_req_block_[0] >= 0) ? 0 : 1;
+      bidx = static_cast<size_t>(stage_req_block_[slot]);
+      stage_req_block_[slot] = -1;
+      stage_slot_busy_[slot] = true;
+    }
+
+    if (bidx < blocks_.size() && bounce_host_slots_[slot] != nullptr) {
+      BD_CUDA_CHECK(cudaEventSynchronize(bounce_dma_done_[slot]));
+      stage_block_to_host(blocks_[bidx], bounce_host_slots_[slot], bdq_base_,
+                          h_nvfp4_swz_tmp_[slot]);
+    }
+
+    {
+      std::lock_guard<std::mutex> lk(stage_mu_);
+      if (bidx < blocks_.size()) {
+        staged_bounce_block_[slot] = static_cast<int64_t>(bidx);
+      }
+      stage_slot_busy_[slot] = false;
+    }
+    stage_cv_.notify_all();
+  }
+}
+
+void PingPongStreamer::request_bg_stage(size_t block_idx, int slot) {
+  if (block_idx >= blocks_.size() || blocks_[block_idx].pinned_host_ptr != nullptr ||
+      bounce_host_slots_[slot] == nullptr) {
+    return;
+  }
+  start_stage_worker();
+  {
+    std::lock_guard<std::mutex> lk(stage_mu_);
+    if (staged_bounce_block_[slot] == static_cast<int64_t>(block_idx) && !stage_slot_busy_[slot]) {
+      return;
+    }
+    stage_req_block_[slot] = static_cast<int64_t>(block_idx);
+  }
+  stage_cv_.notify_one();
+}
+
+void PingPongStreamer::ensure_bounce_staged(size_t block_idx, int slot) {
+  {
+    std::unique_lock<std::mutex> lk(stage_mu_);
+    // Cancel pending request on this slot if it is for a different block.
+    if (stage_req_block_[slot] >= 0 &&
+        stage_req_block_[slot] != static_cast<int64_t>(block_idx)) {
+      stage_req_block_[slot] = -1;
+    }
+    stage_cv_.wait(lk, [this, slot] {
+      return !stage_slot_busy_[slot] && stage_req_block_[slot] < 0;
+    });
+    if (staged_bounce_block_[slot] == static_cast<int64_t>(block_idx)) {
+      return;
+    }
+  }
+  BD_CUDA_CHECK(cudaEventSynchronize(bounce_dma_done_[slot]));
+  stage_block_to_host(blocks_[block_idx], bounce_host_slots_[slot], bdq_base_,
+                      h_nvfp4_swz_tmp_[slot]);
+  std::lock_guard<std::mutex> lk(stage_mu_);
+  staged_bounce_block_[slot] = static_cast<int64_t>(block_idx);
+}
+
 void PingPongStreamer::clear() {
+  drain_stage_worker();
+  close_bdq_mmap();
   blocks_.clear();
   resident_count_ = 0;
   max_streamed_block_bytes_ = 0;
@@ -303,8 +426,14 @@ void PingPongStreamer::clear() {
   vram_slots_[1] = nullptr;
   bounce_host_slots_[0] = nullptr;
   bounce_host_slots_[1] = nullptr;
+  d_nvfp4_swz_tmp_ = nullptr;
+  h_nvfp4_swz_tmp_[0] = nullptr;
+  h_nvfp4_swz_tmp_[1] = nullptr;
+  max_nvfp4_swz_bytes_ = 0;
   slot_loaded_block_[0] = -1;
   slot_loaded_block_[1] = -1;
+  staged_bounce_block_[0] = -1;
+  staged_bounce_block_[1] = -1;
   slot_has_inflight_compute_[0] = false;
   slot_has_inflight_compute_[1] = false;
   total_streamed_bytes_ = 0;
@@ -330,8 +459,46 @@ size_t PingPongStreamer::add_block(const std::string& name,
   return blocks_.size() - 1;
 }
 
+size_t PingPongStreamer::block_nvfp4_swz_bytes(const StreamBlockPack& block) {
+  size_t total = 0;
+  for (const auto& td : block.tensors) {
+    if (td.dtype == formats::WeightDType::NVFP4 && td.nvfp4_scale_src != nullptr &&
+        td.nvfp4_out_rows > 0 && td.nvfp4_in_cols >= 16) {
+      const int64_t rb = (td.nvfp4_out_rows + 127) / 128;
+      const int64_t n_cb4 = ((td.nvfp4_in_cols >> 4) + 3) / 4;
+      total += Align256(static_cast<size_t>(rb) * static_cast<size_t>(n_cb4) * 512ULL);
+    }
+  }
+  return total;
+}
+
+void PingPongStreamer::stage_nvfp4_scales_to_vram(const StreamBlockPack& block,
+                                                   const uint8_t* h_swz_src, uint8_t* vram_dst,
+                                                   size_t swz_bytes) {
+  if (swz_bytes == 0 || h_swz_src == nullptr || d_nvfp4_swz_tmp_ == nullptr) return;
+  BD_CUDA_CHECK(cudaMemcpyAsync(d_nvfp4_swz_tmp_, h_swz_src, swz_bytes, cudaMemcpyHostToDevice,
+                                ctx_.stream_h2d()));
+  size_t off = 0;
+  for (const auto& td : block.tensors) {
+    if (td.dtype == formats::WeightDType::NVFP4 && td.nvfp4_scale_src != nullptr &&
+        td.nvfp4_out_rows > 0 && td.nvfp4_in_cols >= 16) {
+      const size_t q_bytes =
+          static_cast<size_t>(td.nvfp4_out_rows) * static_cast<size_t>(td.nvfp4_in_cols >> 1);
+      const int64_t num_cb = td.nvfp4_in_cols >> 4;
+      const int64_t rb = (td.nvfp4_out_rows + 127) / 128;
+      const int64_t n_cb4 = (num_cb + 3) / 4;
+      const size_t sb = Align256(static_cast<size_t>(rb) * static_cast<size_t>(n_cb4) * 512ULL);
+      launch_unswizzle_nvfp4_scales_gpu(d_nvfp4_swz_tmp_ + off,
+                                        vram_dst + td.offset_in_block + q_bytes,
+                                        td.nvfp4_out_rows, num_cb, ctx_.stream_h2d());
+      off += sb;
+    }
+  }
+}
+
 void PingPongStreamer::stage_block_to_host(StreamBlockPack& block, uint8_t* dst_host,
-                                           const uint8_t* bdq_mmap) {
+                                           const uint8_t* bdq_mmap, uint8_t* dst_swz_host) {
+  size_t swz_off = 0;
   for (const auto& td : block.tensors) {
     if (td.byte_size == 0) {
       continue;
@@ -340,9 +507,17 @@ void PingPongStreamer::stage_block_to_host(StreamBlockPack& block, uint8_t* dst_
       const size_t q_bytes =
           static_cast<size_t>(td.nvfp4_out_rows) * static_cast<size_t>(td.nvfp4_in_cols >> 1);
       std::memcpy(dst_host + td.offset_in_block, td.mmap_src, q_bytes);
-      UnswizzleNvfp4BlockScalesCpu(static_cast<const uint8_t*>(td.nvfp4_scale_src),
-                                   dst_host + td.offset_in_block + q_bytes, td.nvfp4_out_rows,
-                                   td.nvfp4_in_cols >> 4);
+      if (dst_swz_host != nullptr && td.nvfp4_out_rows > 0 && td.nvfp4_in_cols >= 16) {
+        const int64_t rb = (td.nvfp4_out_rows + 127) / 128;
+        const int64_t n_cb4 = ((td.nvfp4_in_cols >> 4) + 3) / 4;
+        const size_t raw_swz = static_cast<size_t>(rb) * static_cast<size_t>(n_cb4) * 512ULL;
+        std::memcpy(dst_swz_host + swz_off, td.nvfp4_scale_src, raw_swz);
+        swz_off += Align256(raw_swz);
+      } else {
+        UnswizzleNvfp4BlockScalesCpu(static_cast<const uint8_t*>(td.nvfp4_scale_src),
+                                     dst_host + td.offset_in_block + q_bytes, td.nvfp4_out_rows,
+                                     td.nvfp4_in_cols >> 4);
+      }
     } else if (td.has_lora()) {
       if (td.mmap_src == nullptr) continue;
       ApplyHostLoraFusion(td, dst_host + td.offset_in_block);
@@ -359,9 +534,19 @@ void PingPongStreamer::stage_block_to_host(StreamBlockPack& block, uint8_t* dst_
 
 size_t PingPongStreamer::prepare(size_t workspace_reserve_bytes, bool force_ping_pong,
                                  QuantMode quant_mode, const std::string& cache_key) {
+  drain_stage_worker();
+  close_bdq_mmap();
+  d_nvfp4_swz_tmp_ = nullptr;
+  h_nvfp4_swz_tmp_[0] = nullptr;
+  h_nvfp4_swz_tmp_[1] = nullptr;
   vram_.ensure_initialized();
   if (blocks_.empty()) {
     return vram_.available_bytes();
+  }
+
+  max_nvfp4_swz_bytes_ = 0;
+  for (const auto& b : blocks_) {
+    max_nvfp4_swz_bytes_ = std::max(max_nvfp4_swz_bytes_, block_nvfp4_swz_bytes(b));
   }
 
   size_t total_all_blocks = 0;
@@ -369,6 +554,7 @@ size_t PingPongStreamer::prepare(size_t workspace_reserve_bytes, bool force_ping
     total_all_blocks += Align256(b.total_aligned_bytes);
   }
   const size_t avail_vram = vram_.available_bytes();
+  const size_t eff_workspace_reserve = workspace_reserve_bytes + Align256(max_nvfp4_swz_bytes_);
 
   // Decide target auto-quantization mode (AUTO keeps FP16 when it already fits cleanly,
   // upgrades to near-lossless FP8_E4M3 when FP16 spills VRAM, or Q4_K if FP8 still spills).
@@ -433,19 +619,7 @@ size_t PingPongStreamer::prepare(size_t workspace_reserve_bytes, bool force_ping
     bdq_path = ss.str();
   }
 
-  // RAII mmap helper for .bdq cache hits
-  struct MappedBdq {
-    int fd = -1;
-    const uint8_t* base = nullptr;
-    size_t len = 0;
-    ~MappedBdq() {
-#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
-      if (base != nullptr && len > 0) munmap(const_cast<uint8_t*>(base), len);
-      if (fd >= 0) close(fd);
-#endif
-    }
-  } bdq_map;
-
+  // Mmap any existing .bdq cache into streamer member state so streamed blocks can also read from it.
   bool bdq_hit = false;
 #if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
   if (!bdq_path.empty() && fs::exists(bdq_path)) {
@@ -461,16 +635,16 @@ size_t PingPongStreamer::prepare(size_t workspace_reserve_bytes, bool force_ping
         if (static_cast<size_t>(st.st_size) >= need_hdr) {
           void* m = mmap(nullptr, static_cast<size_t>(st.st_size), PROT_READ, MAP_PRIVATE, fd, 0);
           if (m != MAP_FAILED) {
-            bdq_map.fd = fd;
-            bdq_map.base = static_cast<const uint8_t*>(m);
-            bdq_map.len = static_cast<size_t>(st.st_size);
-            const auto* recs = reinterpret_cast<const BdqTensorRec*>(bdq_map.base + sizeof(BdqHeader));
+            bdq_fd_ = fd;
+            bdq_base_ = static_cast<const uint8_t*>(m);
+            bdq_len_ = static_cast<size_t>(st.st_size);
+            const auto* recs = reinterpret_cast<const BdqTensorRec*>(bdq_base_ + sizeof(BdqHeader));
             size_t tidx = 0;
             bool ok = true;
             for (auto& b : blocks_) {
               for (auto& td : b.tensors) {
                 const auto& r = recs[tidx++];
-                if (r.file_offset + r.byte_size > bdq_map.len) {
+                if (r.file_offset + r.byte_size > bdq_len_) {
                   ok = false;
                   break;
                 }
@@ -488,9 +662,7 @@ size_t PingPongStreamer::prepare(size_t workspace_reserve_bytes, bool force_ping
       }
       if (!bdq_hit) {
         close(fd);
-        bdq_map.fd = -1;
-        bdq_map.base = nullptr;
-        bdq_map.len = 0;
+        close_bdq_mmap();
       }
     }
   }
@@ -539,23 +711,23 @@ size_t PingPongStreamer::prepare(size_t workspace_reserve_bytes, bool force_ping
     max_any_block = std::max(max_any_block, b.total_aligned_bytes);
   }
 
-  if (avail_vram < workspace_reserve_bytes + 2 * max_any_block &&
-      avail_vram < workspace_reserve_bytes + total_all_blocks) {
+  if (avail_vram < eff_workspace_reserve + 2 * max_any_block &&
+      avail_vram < eff_workspace_reserve + total_all_blocks) {
     throw std::runtime_error(
         "VramArena budget too small for workspace (" +
-        std::to_string(workspace_reserve_bytes / (1024 * 1024)) + " MB) + ping-pong slots (" +
+        std::to_string(eff_workspace_reserve / (1024 * 1024)) + " MB) + ping-pong slots (" +
         std::to_string((2 * max_any_block) / (1024 * 1024)) + " MB) in " +
         std::to_string(avail_vram / (1024 * 1024)) + " MB available VRAM");
   }
 
   // Determine how many blocks can be pinned permanently in VRAM.
-  if (!force_ping_pong && total_all_blocks + workspace_reserve_bytes <= avail_vram) {
+  if (!force_ping_pong && total_all_blocks + eff_workspace_reserve <= avail_vram) {
     resident_count_ = blocks_.size();
   } else {
     // Reserve workspace + 2 ping-pong slots first, then fill remaining VRAM with resident blocks.
     const size_t budget_for_resident =
-        (avail_vram > workspace_reserve_bytes + 2 * max_any_block)
-            ? (avail_vram - workspace_reserve_bytes - 2 * max_any_block)
+        (avail_vram > eff_workspace_reserve + 2 * max_any_block)
+            ? (avail_vram - eff_workspace_reserve - 2 * max_any_block)
             : 0;
     size_t accum = 0;
     resident_count_ = 0;
@@ -573,8 +745,16 @@ size_t PingPongStreamer::prepare(size_t workspace_reserve_bytes, bool force_ping
     }
   }
 
-  // Only populate .bdq cache if 100% resident on cache miss (zero bounce complication!)
-  const bool write_bdq = (!bdq_path.empty() && !bdq_hit && resident_count_ == blocks_.size());
+  if (max_nvfp4_swz_bytes_ > 0) {
+    d_nvfp4_swz_tmp_ = static_cast<uint8_t*>(vram_.alloc(Align256(max_nvfp4_swz_bytes_), 256));
+    h_nvfp4_swz_tmp_[0] =
+        static_cast<uint8_t*>(pinned_.alloc(Align256(max_nvfp4_swz_bytes_), 256, true));
+    h_nvfp4_swz_tmp_[1] =
+        static_cast<uint8_t*>(pinned_.alloc(Align256(max_nvfp4_swz_bytes_), 256, true));
+  }
+
+  // Populate .bdq cache across ALL blocks (both resident and streamed) on cache miss!
+  const bool write_bdq = (!bdq_path.empty() && !bdq_hit);
   std::string bdq_tmp = bdq_path + ".tmp";
   std::ofstream bdq_out;
   std::vector<BdqTensorRec> bdq_recs;
@@ -588,53 +768,54 @@ size_t PingPongStreamer::prepare(size_t workspace_reserve_bytes, bool force_ping
     }
   }
 
-  // Upload permanently resident blocks once using reusable pinned staging buffer.
+  auto write_bdq_block = [&](const StreamBlockPack& blk, const uint8_t* host_ptr) {
+    if (!write_bdq || !bdq_out.is_open()) return;
+    for (const auto& td : blk.tensors) {
+      BdqTensorRec r{};
+      r.dtype = static_cast<uint32_t>(td.dtype);
+      r.weight_scale = td.weight_scale;
+      r.byte_size = td.byte_size;
+      r.file_offset = bdq_data_cursor;
+      bdq_recs.push_back(r);
+      if (td.byte_size > 0) {
+        bdq_out.write(reinterpret_cast<const char*>(host_ptr + td.offset_in_block),
+                      static_cast<std::streamsize>(td.byte_size));
+        bdq_data_cursor += td.byte_size;
+      }
+    }
+  };
+
+  // Upload permanently resident blocks using double-buffered pinned staging (overlaps CPU prep + PCIe H2D).
   if (resident_count_ > 0) {
     size_t max_res_bytes = 0;
     for (size_t i = 0; i < resident_count_; ++i) {
       max_res_bytes = std::max(max_res_bytes, blocks_[i].total_aligned_bytes);
     }
-    auto* staging = static_cast<uint8_t*>(pinned_.alloc(max_res_bytes, 256, true));
+    uint8_t* res_staging[2] = {
+        static_cast<uint8_t*>(pinned_.alloc(max_res_bytes, 256, true)),
+        static_cast<uint8_t*>(pinned_.alloc(max_res_bytes, 256, true)),
+    };
     for (size_t i = 0; i < resident_count_; ++i) {
+      const int rs = static_cast<int>(i & 1ULL);
+      if (i >= 2) {
+        BD_CUDA_CHECK(cudaEventSynchronize(bounce_dma_done_[rs]));
+      }
       auto& blk = blocks_[i];
       blk.is_resident_vram = true;
       blk.resident_vram_ptr = static_cast<uint8_t*>(vram_.alloc(blk.total_aligned_bytes, 256));
-      stage_block_to_host(blk, staging, bdq_map.base);
-      BD_CUDA_CHECK(cudaMemcpyAsync(blk.resident_vram_ptr, staging, blk.total_aligned_bytes,
+      const size_t swz_bytes = block_nvfp4_swz_bytes(blk);
+      uint8_t* h_swz = (swz_bytes > 0) ? h_nvfp4_swz_tmp_[rs] : nullptr;
+      stage_block_to_host(blk, res_staging[rs], bdq_base_, h_swz);
+      BD_CUDA_CHECK(cudaMemcpyAsync(blk.resident_vram_ptr, res_staging[rs], blk.total_aligned_bytes,
                                     cudaMemcpyHostToDevice, ctx_.stream_h2d()));
-      BD_CUDA_CHECK(cudaStreamSynchronize(ctx_.stream_h2d()));
-      core::TelemetryMonitor::instance().record_pcie_transfer(blk.total_aligned_bytes);
-
-      if (write_bdq && bdq_out.is_open()) {
-        for (const auto& td : blk.tensors) {
-          BdqTensorRec r{};
-          r.dtype = static_cast<uint32_t>(td.dtype);
-          r.weight_scale = td.weight_scale;
-          r.byte_size = td.byte_size;
-          r.file_offset = bdq_data_cursor;
-          bdq_recs.push_back(r);
-          if (td.byte_size > 0) {
-            bdq_out.write(reinterpret_cast<const char*>(staging + td.offset_in_block),
-                          static_cast<std::streamsize>(td.byte_size));
-            bdq_data_cursor += td.byte_size;
-          }
-        }
+      if (swz_bytes > 0) {
+        stage_nvfp4_scales_to_vram(blk, h_swz, blk.resident_vram_ptr, swz_bytes);
       }
+      BD_CUDA_CHECK(cudaEventRecord(bounce_dma_done_[rs], ctx_.stream_h2d()));
+      core::TelemetryMonitor::instance().record_pcie_transfer(blk.total_aligned_bytes);
+      write_bdq_block(blk, res_staging[rs]);
     }
-  }
-
-  if (write_bdq && bdq_out.is_open()) {
-    BdqHeader hdr{};
-    std::memcpy(hdr.magic, "BDQ1", 4);
-    hdr.mode = static_cast<uint32_t>(eff_q);
-    hdr.n_tensors = bdq_recs.size();
-    bdq_out.seekp(0);
-    bdq_out.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
-    bdq_out.write(reinterpret_cast<const char*>(bdq_recs.data()),
-                  static_cast<std::streamsize>(bdq_recs.size() * sizeof(BdqTensorRec)));
-    bdq_out.close();
-    std::error_code ec;
-    fs::rename(bdq_tmp, bdq_path, ec);
+    BD_CUDA_CHECK(cudaStreamSynchronize(ctx_.stream_h2d()));
   }
 
   // Configure double-buffered Ping-Pong slots for remaining streamed blocks.
@@ -652,6 +833,7 @@ size_t PingPongStreamer::prepare(size_t workspace_reserve_bytes, bool force_ping
     const size_t host_pin_limit = (QueryAvailableSystemRamBytes() * 65ULL) / 100ULL;
     size_t pinned_accum = 0;
     bool need_bounce = false;
+    uint8_t* bdq_scratch = nullptr;
 
     for (size_t i = resident_count_; i < blocks_.size(); ++i) {
       auto& blk = blocks_[i];
@@ -659,11 +841,20 @@ size_t PingPongStreamer::prepare(size_t workspace_reserve_bytes, bool force_ping
       if (pinned_accum + blk.total_aligned_bytes <= host_pin_limit) {
         blk.pinned_host_ptr =
             static_cast<uint8_t*>(pinned_.alloc(blk.total_aligned_bytes, 256, true));
-        stage_block_to_host(blk, blk.pinned_host_ptr, bdq_map.base);
+        // Unswizzle NVFP4 scales once on CPU for pinned blocks so per-step H2D is pure raw DMA.
+        stage_block_to_host(blk, blk.pinned_host_ptr, bdq_base_, nullptr);
         pinned_accum += blk.total_aligned_bytes;
+        write_bdq_block(blk, blk.pinned_host_ptr);
       } else {
         blk.pinned_host_ptr = nullptr;
         need_bounce = true;
+        if (write_bdq && bdq_out.is_open()) {
+          if (bdq_scratch == nullptr) {
+            bdq_scratch = static_cast<uint8_t*>(pinned_.alloc(max_streamed_block_bytes_, 256, true));
+          }
+          stage_block_to_host(blk, bdq_scratch, bdq_base_, nullptr);
+          write_bdq_block(blk, bdq_scratch);
+        }
       }
     }
 
@@ -675,8 +866,24 @@ size_t PingPongStreamer::prepare(size_t workspace_reserve_bytes, bool force_ping
     }
   }
 
+  if (write_bdq && bdq_out.is_open()) {
+    BdqHeader hdr{};
+    std::memcpy(hdr.magic, "BDQ1", 4);
+    hdr.mode = static_cast<uint32_t>(eff_q);
+    hdr.n_tensors = bdq_recs.size();
+    bdq_out.seekp(0);
+    bdq_out.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+    bdq_out.write(reinterpret_cast<const char*>(bdq_recs.data()),
+                  static_cast<std::streamsize>(bdq_recs.size() * sizeof(BdqTensorRec)));
+    bdq_out.close();
+    std::error_code ec;
+    fs::rename(bdq_tmp, bdq_path, ec);
+  }
+
   slot_loaded_block_[0] = -1;
   slot_loaded_block_[1] = -1;
+  staged_bounce_block_[0] = -1;
+  staged_bounce_block_[1] = -1;
   slot_has_inflight_compute_[0] = false;
   slot_has_inflight_compute_[1] = false;
   return vram_.available_bytes();
@@ -709,15 +916,30 @@ void PingPongStreamer::issue_prefetch_async(size_t block_idx) {
 
   auto& blk = blocks_[block_idx];
   const uint8_t* src_host = blk.pinned_host_ptr;
+  bool used_bounce = false;
+  size_t swz_bytes = 0;
   if (src_host == nullptr) {
-    // Wait for prior H2D bounce use before refilling host bounce slot from mmap.
-    BD_CUDA_CHECK(cudaStreamSynchronize(ctx_.stream_h2d()));
-    stage_block_to_host(blk, bounce_host_slots_[slot]);
+    ensure_bounce_staged(block_idx, slot);
     src_host = bounce_host_slots_[slot];
+    used_bounce = true;
+    swz_bytes = block_nvfp4_swz_bytes(blk);
   }
 
   BD_CUDA_CHECK(cudaMemcpyAsync(vram_slots_[slot], src_host, blk.total_aligned_bytes,
                                 cudaMemcpyHostToDevice, ctx_.stream_h2d()));
+  if (used_bounce && swz_bytes > 0) {
+    stage_nvfp4_scales_to_vram(blk, h_nvfp4_swz_tmp_[slot], vram_slots_[slot], swz_bytes);
+  }
+  if (used_bounce) {
+    BD_CUDA_CHECK(cudaEventRecord(bounce_dma_done_[slot], ctx_.stream_h2d()));
+    {
+      std::lock_guard<std::mutex> lk(stage_mu_);
+      staged_bounce_block_[slot] = -1;
+    }
+    if (block_idx + 2 < blocks_.size()) {
+      request_bg_stage(block_idx + 2, slot);
+    }
+  }
   BD_CUDA_CHECK(cudaEventRecord(slot_ready_events_[slot], ctx_.stream_h2d()));
 
   slot_loaded_block_[slot] = static_cast<int64_t>(block_idx);

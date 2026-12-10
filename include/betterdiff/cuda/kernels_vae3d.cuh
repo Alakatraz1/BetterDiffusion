@@ -16,14 +16,24 @@ namespace betterdiff::cuda {
 // `d_scratch` must provide at least:
 //   (C_out * C_in * kH * kW * sizeof(__half)) + (T_out * C_out * H_out * W_out * sizeof(__half))
 // Or call with scratch allocated inside VramArena for zero cudaMalloc overhead.
+void launch_extract_conv3d_slice_f16(const void* d_weight, formats::WeightDType weight_dtype,
+                                     __half* d_weight_slice_f16, int C_out, int C_in, int kT,
+                                     int kH, int kW, int dt, cudaStream_t stream);
+
+void launch_extract_ncdhw_frame_f16(const __half* d_ncdhw, __half* d_nchw_frame, int C, int T,
+                                    int HW, int t_idx, cudaStream_t stream);
+
+void launch_insert_ncdhw_frame_f16(const __half* d_nchw_frame, __half* d_ncdhw, int C, int T,
+                                   int HW, int t_idx, cudaStream_t stream);
+
 void launch_causal_conv3d_f16(const __half* d_in, const void* d_weight,
-                               formats::WeightDType weight_dtype, const void* d_bias,
-                               formats::WeightDType bias_dtype, const __half* d_cache_in,
-                               __half* d_cache_out, int cache_len, __half* d_out,
-                               __half* d_weight_slice_f16, __half* d_tmp_frame_f16, int C_in,
-                               int T_in, int H, int W, int C_out, int kT, int kH, int kW,
-                               int stride_t, int stride_hw, int pad_t, int pad_hw,
-                               cudaStream_t stream);
+                              formats::WeightDType weight_dtype, const void* d_bias,
+                              formats::WeightDType bias_dtype, const __half* d_cache_in,
+                              __half* d_cache_out, int cache_len, __half* d_out,
+                              __half* d_weight_slice_f16, __half* d_tmp_frame_f16, int C_in,
+                              int T_in, int H, int W, int C_out, int kT, int kH, int kW,
+                              int stride_t, int stride_hw, int pad_t, int pad_hw,
+                              cudaStream_t stream, bool cache_is_zero = false);
 
 // Wan 2.1 VAE Channel-Wise RMS_norm (normalizes over channel axis dim=1 per (t, h, w)):
 //   y[c, t, h, w] = (x[c, t, h, w] / sqrt(mean_c(x^2) + eps)) * gamma[c] (+ bias[c])

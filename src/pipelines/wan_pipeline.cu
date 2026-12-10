@@ -6,6 +6,7 @@
 #include "betterdiff/cuda/kernels_quant.cuh"
 #include "betterdiff/cuda/kernels_vae.cuh"
 #include "betterdiff/cuda/kernels_vae3d.cuh"
+#include "betterdiff/pipelines/pipeline_utils.cuh"
 #include "betterdiff/server/video_encoder.hpp"
 
 #include <algorithm>
@@ -159,7 +160,6 @@ void* UploadRawArena(core::VramArena& vram, core::PinnedHostArena& pinned, cuda:
   std::memcpy(p_buf, ti->data, ti->byte_size);
   BD_CUDA_CHECK(cudaMemcpyAsync(d_ptr, p_buf, ti->byte_size, cudaMemcpyHostToDevice,
                                 ctx.stream_compute()));
-  BD_CUDA_CHECK(cudaStreamSynchronize(ctx.stream_compute()));
   return d_ptr;
 }
 
@@ -305,6 +305,7 @@ struct WanConv3dWeights {
   const formats::TensorInfo* w = nullptr;
   const formats::TensorInfo* b = nullptr;
   void* d_w = nullptr;
+  void* d_w_last_f16 = nullptr;
   void* d_b = nullptr;
   __half* d_cache = nullptr;
   int c_out = 0;
@@ -333,12 +334,12 @@ struct WanResampleWeights {
 
 WanConv3dWeights LoadConv3dW(const formats::ModelTensorStore& store, const std::string& w_key,
                              const std::string& b_key, core::VramArena& vram,
-                             core::PinnedHostArena& pinned, cuda::CudaContext& ctx) {
+                             core::PinnedHostArena& pinned, cuda::CudaContext& ctx,
+                             bool single_frame_fast = false) {
   WanConv3dWeights cw;
   cw.w = store.find(w_key);
   cw.b = store.find(b_key);
   if (cw.w == nullptr) throw std::runtime_error("Wan VAE missing tensor: " + w_key);
-  cw.d_w = UploadRawArena(vram, pinned, ctx, cw.w);
   cw.d_b = UploadRawArena(vram, pinned, ctx, cw.b);
   cw.c_out = static_cast<int>(cw.w->shape[0]);
   cw.c_in = static_cast<int>(cw.w->shape[1]);
@@ -351,18 +352,67 @@ WanConv3dWeights LoadConv3dW(const formats::ModelTensorStore& store, const std::
     cw.kh = static_cast<int>(cw.w->shape[2]);
     cw.kw = static_cast<int>(cw.w->shape[3]);
   }
+  // When T_lat == 1 with zero causal history, CausalConv3d(kt=3, pad_t=2) reduces exactly to 2D
+  // Conv on the final temporal slice dt = kt - 1, avoiding 3x conv work & 2/3 of weight VRAM.
+  if (single_frame_fast && cw.kt == 3 && cw.w->data != nullptr &&
+      (cw.w->dtype == formats::WeightDType::F32 || cw.w->dtype == formats::WeightDType::BF16 ||
+       cw.w->dtype == formats::WeightDType::F16)) {
+    const int64_t khw = static_cast<int64_t>(cw.kh) * cw.kw;
+    const int64_t slice_elems = static_cast<int64_t>(cw.c_out) * cw.c_in * khw;
+    const size_t slice_bytes = static_cast<size_t>(slice_elems) * sizeof(uint16_t);
+    auto* h_f16 = static_cast<uint16_t*>(pinned.alloc(slice_bytes, 256, true));
+    const int dt = cw.kt - 1;
+    const int64_t pairs = static_cast<int64_t>(cw.c_out) * cw.c_in;
+    if (cw.w->dtype == formats::WeightDType::F16) {
+      const auto* src = static_cast<const uint16_t*>(cw.w->data);
+      for (int64_t p = 0; p < pairs; ++p) {
+        std::memcpy(h_f16 + p * khw, src + (p * cw.kt + dt) * khw,
+                    static_cast<size_t>(khw) * sizeof(uint16_t));
+      }
+    } else if (cw.w->dtype == formats::WeightDType::BF16) {
+      const auto* src = static_cast<const uint16_t*>(cw.w->data);
+      for (int64_t p = 0; p < pairs; ++p) {
+        const uint16_t* row = src + (p * cw.kt + dt) * khw;
+        uint16_t* dst = h_f16 + p * khw;
+        for (int64_t k = 0; k < khw; ++k) {
+          uint32_t bits = static_cast<uint32_t>(row[k]) << 16;
+          float fv = 0.0f;
+          std::memcpy(&fv, &bits, 4);
+          dst[k] = cuda::FloatToFp16Bits(fv);
+        }
+      }
+    } else {
+      const auto* src = static_cast<const float*>(cw.w->data);
+      for (int64_t p = 0; p < pairs; ++p) {
+        const float* row = src + (p * cw.kt + dt) * khw;
+        uint16_t* dst = h_f16 + p * khw;
+        for (int64_t k = 0; k < khw; ++k) {
+          dst[k] = cuda::FloatToFp16Bits(row[k]);
+        }
+      }
+    }
+    cw.d_w_last_f16 = vram.alloc(slice_bytes, 256);
+    BD_CUDA_CHECK(cudaMemcpyAsync(cw.d_w_last_f16, h_f16, slice_bytes, cudaMemcpyHostToDevice,
+                                  ctx.stream_compute()));
+  } else {
+    cw.d_w = UploadRawArena(vram, pinned, ctx, cw.w);
+  }
   return cw;
 }
 
 void RunCausalConv3dBlock(const WanConv3dWeights& cw, const __half* d_in, int T_in, int H, int W,
                           __half* d_out, __half* d_w_slice, __half* d_tmp, bool update_cache,
-                          cudaStream_t stream) {
+                          cudaStream_t stream, bool cache_is_zero = false) {
   if (cw.kt == 1 && cw.kh == 1 && cw.kw == 1) {
-    // Pure pointwise 1x1x1 across all T_in frames (batch T_in into N=1 with spatial = T_in*H*W? No,
-    // N=T_in or reshape [1, C_in, T_in*H*W]! Both give identical 1x1 conv result!)
     cuda::launch_conv2d_nchw_f16(d_in, cw.d_w, cw.w->dtype, cw.d_b,
                                  cw.b ? cw.b->dtype : formats::WeightDType::F32, d_out, 1, cw.c_in,
                                  T_in * H, W, cw.c_out, 1, 1, 1, 0, stream);
+    return;
+  }
+  if (cw.d_w_last_f16 != nullptr && T_in == 1) {
+    cuda::launch_conv2d_nchw_f16(d_in, cw.d_w_last_f16, formats::WeightDType::F16, cw.d_b,
+                                 cw.b ? cw.b->dtype : formats::WeightDType::F32, d_out, 1, cw.c_in,
+                                 H, W, cw.c_out, cw.kh, cw.kw, 1, cw.kh / 2, stream);
     return;
   }
   const int pad_t = (cw.kt == 3) ? 2 : 0;
@@ -370,23 +420,25 @@ void RunCausalConv3dBlock(const WanConv3dWeights& cw, const __half* d_in, int T_
   cuda::launch_causal_conv3d_f16(
       d_in, cw.d_w, cw.w->dtype, cw.d_b, cw.b ? cw.b->dtype : formats::WeightDType::F32,
       cw.d_cache, update_cache ? cw.d_cache : nullptr, (cw.kt == 3) ? 2 : 0, d_out, d_w_slice,
-      d_tmp, cw.c_in, T_in, H, W, cw.c_out, cw.kt, cw.kh, cw.kw, 1, 1, pad_t, pad_hw, stream);
+      d_tmp, cw.c_in, T_in, H, W, cw.c_out, cw.kt, cw.kh, cw.kw, 1, 1, pad_t, pad_hw, stream,
+      cache_is_zero);
 }
 
 void RunWanResBlock3d(WanResBlock3dWeights& rb, const __half* d_in, int T_in, int H, int W,
                       __half* d_out, __half* d_a, __half* d_b, __half* d_w_slice, __half* d_tmp,
-                      cudaStream_t stream) {
+                      cudaStream_t stream, bool cache_is_zero = false) {
   const int THW = T_in * H * W;
   cuda::launch_channel_rmsnorm_3d_f16(d_in, rb.n0_g, nullptr, d_a, rb.c0.c_in, THW, 1e-12f, stream);
   cuda::launch_silu_f16(d_a, d_a, static_cast<int64_t>(rb.c0.c_in) * THW, stream);
-  RunCausalConv3dBlock(rb.c0, d_a, T_in, H, W, d_b, d_w_slice, d_tmp, true, stream);
+  RunCausalConv3dBlock(rb.c0, d_a, T_in, H, W, d_b, d_w_slice, d_tmp, true, stream, cache_is_zero);
 
   cuda::launch_channel_rmsnorm_3d_f16(d_b, rb.n1_g, nullptr, d_a, rb.c1.c_in, THW, 1e-12f, stream);
   cuda::launch_silu_f16(d_a, d_a, static_cast<int64_t>(rb.c1.c_in) * THW, stream);
-  RunCausalConv3dBlock(rb.c1, d_a, T_in, H, W, d_out, d_w_slice, d_tmp, true, stream);
+  RunCausalConv3dBlock(rb.c1, d_a, T_in, H, W, d_out, d_w_slice, d_tmp, true, stream, cache_is_zero);
 
   if (rb.has_skip) {
-    RunCausalConv3dBlock(rb.skip, d_in, T_in, H, W, d_a, d_w_slice, d_tmp, false, stream);
+    RunCausalConv3dBlock(rb.skip, d_in, T_in, H, W, d_a, d_w_slice, d_tmp, false, stream,
+                         cache_is_zero);
     cuda::launch_residual_add_f16(d_out, d_a, d_out, static_cast<int64_t>(rb.c1.c_out) * THW,
                                   stream);
   } else {
@@ -1015,9 +1067,12 @@ void WanPipeline::run_stage2_denoise(formats::ModelTensorStore& store,
     }
   };
 
+  float* h_t_pin = pinned_.alloc_typed<float>(2, 16);
+
   // Run conditional & unconditional sequentially (d_vel_dst fixed for CUDA graph -> memcpy to d_v_uncond)
   auto run_pass = [&](float t_model, __half* d_ctx_ptr, float* dst_buf) {
-    BD_CUDA_CHECK(cudaMemcpyAsync(d_t_scalar, &t_model, sizeof(float), cudaMemcpyHostToDevice,
+    h_t_pin[0] = t_model;
+    BD_CUDA_CHECK(cudaMemcpyAsync(d_t_scalar, &h_t_pin[0], sizeof(float), cudaMemcpyHostToDevice,
                                   ctx_.stream_compute()));
     BD_CUDA_CHECK(cudaMemcpyAsync(d_txt_active, d_ctx_ptr,
                                   static_cast<size_t>(txt_len) * D * sizeof(__half),
@@ -1044,7 +1099,8 @@ void WanPipeline::run_stage2_denoise(formats::ModelTensorStore& store,
     bool skipped = false;
     {
       cudaStream_t st = ctx_.stream_compute();
-      BD_CUDA_CHECK(cudaMemcpyAsync(d_t_scalar, &t_model, sizeof(float), cudaMemcpyHostToDevice, st));
+      h_t_pin[1] = t_model;
+      BD_CUDA_CHECK(cudaMemcpyAsync(d_t_scalar, &h_t_pin[1], sizeof(float), cudaMemcpyHostToDevice, st));
       cuda::launch_timestep_embedding_f32(d_t_scalar, d_t_sin, 1, 256, 10000.0f, st);
       cuda::launch_fp32_to_fp16(d_t_sin, d_t_sin_h, 256, st);
       cuda::launch_fused_quant_gemm_f16(d_t_sin_h, d_te0_w, te0_w->dtype, d_te0_b,
@@ -1159,6 +1215,7 @@ void DecodeWan21VaeLatents(cuda::CudaContext& ctx_, core::VramArena& vram_,
 
   const int num_frames = std::max(1, num_frames_in);
   const int T_lat = 1 + (num_frames - 1) / 4;
+  const bool single_frame_fast = (T_lat == 1);
   const size_t plane_lat = static_cast<size_t>(lat_h) * lat_w;
 
   // 1. Unnormalize latents on host
@@ -1174,27 +1231,32 @@ void DecodeWan21VaeLatents(cuda::CudaContext& ctx_, core::VramArena& vram_,
     }
   }
 
-  // Load Wan VAE decoder weights (~127 MB total) into Stage 3 VramArena
-  auto c_post = LoadConv3dW(vae_store, "conv2.weight", "conv2.bias", vram_, pinned_, ctx_);
-  auto dec_c1 = LoadConv3dW(vae_store, "decoder.conv1.weight", "decoder.conv1.bias", vram_, pinned_, ctx_);
+  // Load Wan VAE decoder weights (~36 MB FP16 slices on T=1, ~127 MB full 3D for video) into VramArena.
+  auto c_post =
+      LoadConv3dW(vae_store, "conv2.weight", "conv2.bias", vram_, pinned_, ctx_, single_frame_fast);
+  auto dec_c1 = LoadConv3dW(vae_store, "decoder.conv1.weight", "decoder.conv1.bias", vram_, pinned_,
+                            ctx_, single_frame_fast);
 
   auto load_res = [&](const std::string& p) -> WanResBlock3dWeights {
     WanResBlock3dWeights rb;
     rb.n0_g = UploadVecFp32Arena(vram_, pinned_, ctx_, vae_store.find(p + ".residual.0.gamma"));
-    rb.c0 = LoadConv3dW(vae_store, p + ".residual.2.weight", p + ".residual.2.bias", vram_, pinned_, ctx_);
+    rb.c0 = LoadConv3dW(vae_store, p + ".residual.2.weight", p + ".residual.2.bias", vram_, pinned_,
+                        ctx_, single_frame_fast);
     rb.n1_g = UploadVecFp32Arena(vram_, pinned_, ctx_, vae_store.find(p + ".residual.3.gamma"));
-    rb.c1 = LoadConv3dW(vae_store, p + ".residual.6.weight", p + ".residual.6.bias", vram_, pinned_, ctx_);
+    rb.c1 = LoadConv3dW(vae_store, p + ".residual.6.weight", p + ".residual.6.bias", vram_, pinned_,
+                        ctx_, single_frame_fast);
     if (vae_store.find(p + ".shortcut.weight") != nullptr) {
       rb.has_skip = true;
-      rb.skip = LoadConv3dW(vae_store, p + ".shortcut.weight", p + ".shortcut.bias", vram_, pinned_, ctx_);
+      rb.skip = LoadConv3dW(vae_store, p + ".shortcut.weight", p + ".shortcut.bias", vram_, pinned_,
+                            ctx_, single_frame_fast);
     }
     return rb;
   };
 
   WanResBlock3dWeights mid0 = load_res("decoder.middle.0");
   float* mid1_ng = UploadVecFp32Arena(vram_, pinned_, ctx_, vae_store.find("decoder.middle.1.norm.gamma"));
-  auto mid1_qkv = LoadConv3dW(vae_store, "decoder.middle.1.to_qkv.weight", "decoder.middle.1.to_qkv.bias", vram_, pinned_, ctx_);
-  auto mid1_prj = LoadConv3dW(vae_store, "decoder.middle.1.proj.weight", "decoder.middle.1.proj.bias", vram_, pinned_, ctx_);
+  auto mid1_qkv = LoadConv3dW(vae_store, "decoder.middle.1.to_qkv.weight", "decoder.middle.1.to_qkv.bias", vram_, pinned_, ctx_, single_frame_fast);
+  auto mid1_prj = LoadConv3dW(vae_store, "decoder.middle.1.proj.weight", "decoder.middle.1.proj.bias", vram_, pinned_, ctx_, single_frame_fast);
   WanResBlock3dWeights mid2 = load_res("decoder.middle.2");
 
   WanResBlock3dWeights u_rb[15];
@@ -1204,24 +1266,25 @@ void DecodeWan21VaeLatents(cuda::CudaContext& ctx_, core::VramArena& vram_,
     const std::string p = "decoder.upsamples." + std::to_string(i);
     if (vae_store.find(p + ".resample.1.weight") != nullptr) {
       is_resample[i] = true;
-      u_rs[i].spatial_conv = LoadConv3dW(vae_store, p + ".resample.1.weight", p + ".resample.1.bias", vram_, pinned_, ctx_);
-      if (vae_store.find(p + ".time_conv.weight") != nullptr) {
+      u_rs[i].spatial_conv = LoadConv3dW(vae_store, p + ".resample.1.weight", p + ".resample.1.bias", vram_, pinned_, ctx_, false);
+      if (!single_frame_fast && vae_store.find(p + ".time_conv.weight") != nullptr) {
         u_rs[i].has_time_conv = true;
-        u_rs[i].time_conv = LoadConv3dW(vae_store, p + ".time_conv.weight", p + ".time_conv.bias", vram_, pinned_, ctx_);
+        u_rs[i].time_conv = LoadConv3dW(vae_store, p + ".time_conv.weight", p + ".time_conv.bias", vram_, pinned_, ctx_, false);
       }
     } else {
       u_rb[i] = load_res(p);
     }
   }
   float* head_g = UploadVecFp32Arena(vram_, pinned_, ctx_, vae_store.find("decoder.head.0.gamma"));
-  auto head_c = LoadConv3dW(vae_store, "decoder.head.2.weight", "decoder.head.2.bias", vram_, pinned_, ctx_);
+  auto head_c = LoadConv3dW(vae_store, "decoder.head.2.weight", "decoder.head.2.bias", vram_,
+                            pinned_, ctx_, single_frame_fast);
+  BD_CUDA_CHECK(cudaStreamSynchronize(ctx_.stream_compute()));
   vae_store.close_all();
 
   const int full_h = lat_h * 8;
   const int full_w = lat_w * 8;
 
-  // Step 3a: Global Middle Block at full latent spatial res [384, lat_h, lat_w] (preserves full
-  // frame middle self-attention with < 80 MB workspace!).
+  // Step 3a: Global Middle Block at full latent spatial res [384, lat_h, lat_w]
   const size_t mid_frame_elems = static_cast<size_t>(384) * plane_lat;
   std::vector<std::vector<uint16_t>> host_mid_frames(
       static_cast<size_t>(T_lat), std::vector<uint16_t>(mid_frame_elems));
@@ -1229,7 +1292,7 @@ void DecodeWan21VaeLatents(cuda::CudaContext& ctx_, core::VramArena& vram_,
   const size_t s3_mid_mark = vram_.mark();
   {
     auto alloc_cache = [&](WanConv3dWeights& cw, int h, int w) {
-      if (cw.kt == 3) {
+      if (!single_frame_fast && cw.kt == 3) {
         cw.d_cache = vram_.alloc_typed<__half>(static_cast<size_t>(cw.c_in) * 2 * h * w, 256);
         BD_CUDA_CHECK(cudaMemsetAsync(cw.d_cache, 0,
                                       static_cast<size_t>(cw.c_in) * 2 * h * w * sizeof(__half),
@@ -1247,10 +1310,13 @@ void DecodeWan21VaeLatents(cuda::CudaContext& ctx_, core::VramArena& vram_,
     __half* d_b = vram_.alloc_typed<__half>(mid_frame_elems, 256);
     __half* d_c = vram_.alloc_typed<__half>(mid_frame_elems, 256);
     __half* d_qkv = vram_.alloc_typed<__half>(mid_frame_elems * 3, 256);
-    __half* d_w_slice = vram_.alloc_typed<__half>(static_cast<size_t>(384) * 384 * 9, 256);
+    __half* d_w_slice = single_frame_fast
+                            ? nullptr
+                            : vram_.alloc_typed<__half>(static_cast<size_t>(384) * 384 * 9, 256);
     __half* d_tmp = vram_.alloc_typed<__half>(mid_frame_elems * 2, 256);
 
     for (int t = 0; t < T_lat; ++t) {
+      const bool zcache_t = (t == 0);
       std::vector<uint16_t> h16(static_cast<size_t>(16) * plane_lat);
       for (int c = 0; c < 16; ++c) {
         const size_t sb = (static_cast<size_t>(c) * T_lat + t) * plane_lat;
@@ -1259,9 +1325,12 @@ void DecodeWan21VaeLatents(cuda::CudaContext& ctx_, core::VramArena& vram_,
       }
       BD_CUDA_CHECK(cudaMemcpyAsync(d_z, h16.data(), h16.size() * sizeof(__half),
                                     cudaMemcpyHostToDevice, ctx_.stream_compute()));
-      RunCausalConv3dBlock(c_post, d_z, 1, lat_h, lat_w, d_a, d_w_slice, d_tmp, false, ctx_.stream_compute());
-      RunCausalConv3dBlock(dec_c1, d_a, 1, lat_h, lat_w, d_b, d_w_slice, d_tmp, true, ctx_.stream_compute());
-      RunWanResBlock3d(mid0, d_b, 1, lat_h, lat_w, d_c, d_a, d_tmp, d_w_slice, d_qkv, ctx_.stream_compute());
+      RunCausalConv3dBlock(c_post, d_z, 1, lat_h, lat_w, d_a, d_w_slice, d_tmp, false,
+                           ctx_.stream_compute(), zcache_t);
+      RunCausalConv3dBlock(dec_c1, d_a, 1, lat_h, lat_w, d_b, d_w_slice, d_tmp, !single_frame_fast,
+                           ctx_.stream_compute(), zcache_t);
+      RunWanResBlock3d(mid0, d_b, 1, lat_h, lat_w, d_c, d_a, d_tmp, d_w_slice, d_qkv,
+                       ctx_.stream_compute(), zcache_t);
       cuda::launch_channel_rmsnorm_3d_f16(d_c, mid1_ng, nullptr, d_a, 384, static_cast<int>(plane_lat),
                                           1e-12f, ctx_.stream_compute());
       cuda::launch_conv2d_nchw_f16(d_a, mid1_qkv.d_w, mid1_qkv.w->dtype, mid1_qkv.d_b,
@@ -1272,7 +1341,8 @@ void DecodeWan21VaeLatents(cuda::CudaContext& ctx_, core::VramArena& vram_,
                                    mid1_prj.b->dtype, d_b, 1, 384, lat_h, lat_w, 384, 1, 1, 1, 0,
                                    ctx_.stream_compute());
       cuda::launch_residual_add_f16(d_c, d_b, d_a, static_cast<int64_t>(mid_frame_elems), ctx_.stream_compute());
-      RunWanResBlock3d(mid2, d_a, 1, lat_h, lat_w, d_c, d_b, d_qkv, d_w_slice, d_tmp, ctx_.stream_compute());
+      RunWanResBlock3d(mid2, d_a, 1, lat_h, lat_w, d_c, d_b, d_qkv, d_w_slice, d_tmp,
+                       ctx_.stream_compute(), zcache_t);
 
       BD_CUDA_CHECK(cudaMemcpyAsync(host_mid_frames[t].data(), d_c, mid_frame_elems * sizeof(__half),
                                     cudaMemcpyDeviceToHost, ctx_.stream_compute()));
@@ -1281,9 +1351,35 @@ void DecodeWan21VaeLatents(cuda::CudaContext& ctx_, core::VramArena& vram_,
   }
   vram_.rollback(s3_mid_mark);
 
-  // Step 3b: Stream upsamples.0..14 + head over spatial tiles with causal temporal caches!
-  const int tile_lat_w = (full_h * full_w <= 320 * 512) ? lat_w : std::min(lat_w, 40);
-  const int tile_lat_h = (full_h * full_w <= 320 * 512) ? lat_h : std::min(lat_h, 36);
+  // Step 3b: Dynamically size spatial tiles from available VRAM! For T_lat == 1, 768x768 fits in 1 tile!
+  const int t_cur_max = single_frame_fast ? 1 : 4;
+  auto estimate_tile_vram = [&](int th, int tw) -> size_t {
+    const size_t max_act = std::max<size_t>(
+        static_cast<size_t>(768) * (single_frame_fast ? 1 : 2) * (th * 2) * (tw * 2),
+        static_cast<size_t>(192) * t_cur_max * (th * 8) * (tw * 8));
+    size_t bytes = (max_act * 3ULL + static_cast<size_t>(64ULL * 1024 * 1024)) * sizeof(__half);
+    if (!single_frame_fast) {
+      bytes += static_cast<size_t>(768) * 384 * 9 * sizeof(__half) +
+               static_cast<size_t>(1400) * 2 * (th * 4) * (tw * 4) * sizeof(__half);
+    }
+    return bytes;
+  };
+
+  int tile_lat_w = lat_w;
+  int tile_lat_h = lat_h;
+  const size_t tile_budget = (vram_.available_bytes() * 82ULL) / 100ULL;
+  if (estimate_tile_vram(tile_lat_h, tile_lat_w) > tile_budget) {
+    tile_lat_w = std::min(lat_w, single_frame_fast ? 64 : 40);
+    tile_lat_h = std::min(lat_h, single_frame_fast ? 64 : 36);
+    while ((tile_lat_w > 32 || tile_lat_h > 32) &&
+           estimate_tile_vram(tile_lat_h, tile_lat_w) > tile_budget) {
+      if (tile_lat_h >= tile_lat_w && tile_lat_h > 32) {
+        tile_lat_h = std::max(32, tile_lat_h - 8);
+      } else {
+        tile_lat_w = std::max(32, tile_lat_w - 8);
+      }
+    }
+  }
   const int overlap_lat = (tile_lat_w == lat_w && tile_lat_h == lat_h) ? 0 : 8;
   const int step_lat_w = std::max(1, tile_lat_w - overlap_lat);
   const int step_lat_h = std::max(1, tile_lat_h - overlap_lat);
@@ -1306,10 +1402,10 @@ void DecodeWan21VaeLatents(cuda::CudaContext& ctx_, core::VramArena& vram_,
       const int cur_tw = std::min(tile_lat_w, lat_w - x_start);
 
       const size_t tile_mark = vram_.mark();
-      // Allocate causal 2-frame caches at exact spatial resolution of each upsample layer
+      // Allocate causal 2-frame caches at exact spatial resolution only for multi-frame video!
       int ch = cur_th, cw = cur_tw;
       auto zcache = [&](WanConv3dWeights& w, int h, int ww) {
-        if (w.kt == 3) {
+        if (!single_frame_fast && w.kt == 3) {
           const size_t sz = static_cast<size_t>(w.c_in) * 2 * h * ww;
           w.d_cache = vram_.alloc_typed<__half>(sz, 256);
           BD_CUDA_CHECK(cudaMemsetAsync(w.d_cache, 0, sz * sizeof(__half), ctx_.stream_compute()));
@@ -1329,18 +1425,20 @@ void DecodeWan21VaeLatents(cuda::CudaContext& ctx_, core::VramArena& vram_,
       }
       zcache(head_c, cur_th * 8, cur_tw * 8);
 
-      // Peak activation at output scale: upsamples.11 spatial upsample writes 192 * 4 * (8H)*(8W) into d_b
       const size_t max_act = std::max<size_t>(
-          static_cast<size_t>(768) * 2 * (cur_th * 2) * (cur_tw * 2),
-          static_cast<size_t>(192) * 4 * (cur_th * 8) * (cur_tw * 8));
+          static_cast<size_t>(768) * (single_frame_fast ? 1 : 2) * (cur_th * 2) * (cur_tw * 2),
+          static_cast<size_t>(192) * t_cur_max * (cur_th * 8) * (cur_tw * 8));
       __half* d_a = vram_.alloc_typed<__half>(max_act / 2, 256);
       __half* d_b = vram_.alloc_typed<__half>(max_act, 256);
       __half* d_res = vram_.alloc_typed<__half>(max_act / 2, 256);
       __half* d_tmp = vram_.alloc_typed<__half>(max_act, 256);
-      __half* d_w_slice = vram_.alloc_typed<__half>(static_cast<size_t>(768) * 384 * 9, 256);
+      __half* d_w_slice = single_frame_fast
+                              ? nullptr
+                              : vram_.alloc_typed<__half>(static_cast<size_t>(768) * 384 * 9, 256);
 
       int out_frame_cursor = 0;
       for (int t = 0; t < T_lat; ++t) {
+        const bool zcache_t = (t == 0);
         // Crop spatial tile [384, cur_th, cur_tw] from host_mid_frames[t]
         std::vector<uint16_t> tile_in(static_cast<size_t>(384) * cur_th * cur_tw);
         for (int c = 0; c < 384; ++c) {
@@ -1360,26 +1458,21 @@ void DecodeWan21VaeLatents(cuda::CudaContext& ctx_, core::VramArena& vram_,
         for (int i = 0; i < 15; ++i) {
           if (is_resample[i]) {
             if (u_rs[i].has_time_conv && t > 0) {
-              // Causal time_conv: [384, T_cur, H, W] -> [768, T_cur, H, W] -> shuffle [384, 2*T_cur, H, W]
               RunCausalConv3dBlock(u_rs[i].time_conv, d_a, T_cur, H_cur, W_cur, d_b, d_w_slice,
-                                   d_tmp, true, ctx_.stream_compute());
+                                   d_tmp, true, ctx_.stream_compute(), false);
               cuda::launch_temporal_shuffle_2x_f16(d_b, d_a, 384, T_cur, H_cur, W_cur,
                                                    ctx_.stream_compute());
               T_cur *= 2;
             } else if (u_rs[i].has_time_conv && t == 0) {
-              // Warm time_conv causal cache on frame t==0 even when skipping temporal upsample!
               const size_t HW_cur = static_cast<size_t>(H_cur) * W_cur;
               cuda::launch_update_causal_cache_f16(d_a, nullptr, 0, u_rs[i].time_conv.d_cache, 2,
                                                   u_rs[i].time_conv.c_in, 1, static_cast<int>(HW_cur),
                                                   ctx_.stream_compute());
             }
-            // Spatial 2x nearest upsample + NCHW batched Conv2d (T_cur frames as batch N=T_cur)
             cuda::launch_spatial_upsample_2x_3d_f16(d_a, d_b, u_rs[i].spatial_conv.c_in, T_cur,
                                                     H_cur, W_cur, ctx_.stream_compute());
             H_cur *= 2;
             W_cur *= 2;
-            // Convert NCDHW [1, C, T_cur, H, W] to batch [T_cur, C, H, W]? For T_cur==1 it's identical!
-            // For T_cur > 1, run spatial Conv2d per frame t_sub cleanly so channel order stays NCDHW!
             const int c_in = u_rs[i].spatial_conv.c_in;
             const int c_out = u_rs[i].spatial_conv.c_out;
             const int hw = H_cur * W_cur;
@@ -1389,32 +1482,21 @@ void DecodeWan21VaeLatents(cuda::CudaContext& ctx_, core::VramArena& vram_,
                   u_rs[i].spatial_conv.d_b, u_rs[i].spatial_conv.b->dtype, d_a, 1, c_in, H_cur,
                   W_cur, c_out, 3, 3, 1, 1, ctx_.stream_compute());
             } else {
-              // Per-frame Conv2d via tmp NCHW slices -> preserves exact NCDHW layout
               for (int tf = 0; tf < T_cur; ++tf) {
-                for (int c = 0; c < c_in; ++c) {
-                  BD_CUDA_CHECK(cudaMemcpyAsync(
-                      d_tmp + static_cast<size_t>(c) * hw,
-                      d_b + (static_cast<size_t>(c) * T_cur + tf) * hw,
-                      static_cast<size_t>(hw) * sizeof(__half), cudaMemcpyDeviceToDevice,
-                      ctx_.stream_compute()));
-                }
+                cuda::launch_extract_ncdhw_frame_f16(d_b, d_tmp, c_in, T_cur, hw, tf,
+                                                     ctx_.stream_compute());
                 cuda::launch_conv2d_nchw_f16(
                     d_tmp, u_rs[i].spatial_conv.d_w, u_rs[i].spatial_conv.w->dtype,
                     u_rs[i].spatial_conv.d_b, u_rs[i].spatial_conv.b->dtype, d_res, 1, c_in,
                     H_cur, W_cur, c_out, 3, 3, 1, 1, ctx_.stream_compute());
-                for (int c = 0; c < c_out; ++c) {
-                  BD_CUDA_CHECK(cudaMemcpyAsync(
-                      d_a + (static_cast<size_t>(c) * T_cur + tf) * hw,
-                      d_res + static_cast<size_t>(c) * hw,
-                      static_cast<size_t>(hw) * sizeof(__half), cudaMemcpyDeviceToDevice,
-                      ctx_.stream_compute()));
-                }
+                cuda::launch_insert_ncdhw_frame_f16(d_res, d_a, c_out, T_cur, hw, tf,
+                                                    ctx_.stream_compute());
               }
             }
           } else {
             RunWanResBlock3d(u_rb[i], d_a, T_cur, H_cur, W_cur, d_res, d_b, d_tmp, d_w_slice,
                              d_tmp + static_cast<size_t>(u_rb[i].c1.c_out) * T_cur * H_cur * W_cur,
-                             ctx_.stream_compute());
+                             ctx_.stream_compute(), zcache_t);
             BD_CUDA_CHECK(cudaMemcpyAsync(
                 d_a, d_res,
                 static_cast<size_t>(u_rb[i].c1.c_out) * T_cur * H_cur * W_cur * sizeof(__half),
@@ -1427,8 +1509,8 @@ void DecodeWan21VaeLatents(cuda::CudaContext& ctx_, core::VramArena& vram_,
         cuda::launch_channel_rmsnorm_3d_f16(d_a, head_g, nullptr, d_b, 96, THW_out, 1e-12f,
                                             ctx_.stream_compute());
         cuda::launch_silu_f16(d_b, d_b, static_cast<int64_t>(96) * THW_out, ctx_.stream_compute());
-        RunCausalConv3dBlock(head_c, d_b, T_cur, H_cur, W_cur, d_res, d_w_slice, d_tmp, true,
-                             ctx_.stream_compute());
+        RunCausalConv3dBlock(head_c, d_b, T_cur, H_cur, W_cur, d_res, d_w_slice, d_tmp,
+                             !single_frame_fast, ctx_.stream_compute(), zcache_t);
 
         std::vector<std::vector<float>> chunk_frames;
         NcdhwToHostRgbFrames(d_res, T_cur, H_cur, W_cur, chunk_frames, ctx_.stream_compute());
@@ -1459,8 +1541,8 @@ void WanPipeline::run_stage3_tiled_vae(formats::ModelTensorStore& store,
                                        const std::vector<float>& host_latents, int lat_c, int lat_h,
                                        int lat_w, std::vector<uint8_t>& rgb8_out) {
   (void)store;
-  const std::string vae_file =
-      FindCompanionFile(req.vae_path, req.model_path, formats::ModelArch::COMPONENT_VAE, "wan");
+  const std::string vae_file = FindCompanionBySubtype(
+      req.vae_path, req.model_path, formats::ModelArch::COMPONENT_VAE, "wan-3d-16ch", "wan");
   std::vector<std::vector<uint8_t>> all_frames_rgb8;
   DecodeWan21VaeLatents(ctx_, vram_, pinned_, vae_file, host_latents, lat_c, lat_h, lat_w,
                         req.num_frames, all_frames_rgb8);

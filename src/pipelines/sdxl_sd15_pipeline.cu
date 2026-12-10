@@ -5,6 +5,7 @@
 #include "betterdiff/cuda/kernels_norms_acts.cuh"
 #include "betterdiff/cuda/kernels_quant.cuh"
 #include "betterdiff/cuda/kernels_vae.cuh"
+#include "betterdiff/pipelines/pipeline_utils.cuh"
 
 #include <algorithm>
 #include <chrono>
@@ -80,34 +81,21 @@ std::string UnetToLoraKey(const std::string& tensor_name) {
   return "lora_unet_" + s;
 }
 
-std::string StripWeightSuffix(const std::string& name) {
-  if (name.size() > 7 && name.substr(name.size() - 7) == ".weight") {
-    return name.substr(0, name.size() - 7);
-  }
-  return name;
-}
-
-float ReadTensorScalarF32(const formats::TensorInfo* ti) {
-  if (ti == nullptr || ti->byte_size == 0) return 1.0f;
-  float v = 1.0f;
-  cuda::DequantizeRowCpu(ti->data, ti->dtype, &v, 1);
-  return std::isfinite(v) && v != 0.0f ? v : 1.0f;
+std::string UnetToDiffusersLoraKey(const std::string& tensor_name) {
+  std::string s = tensor_name;
+  const std::string prefix = "model.diffusion_model.";
+  if (s.rfind(prefix, 0) == 0) s = s.substr(prefix.size());
+  if (s.size() > 7 && s.substr(s.size() - 7) == ".weight") s = s.substr(0, s.size() - 7);
+  return "unet." + s;
 }
 
 using LoraStoreList = std::vector<std::pair<const formats::ModelTensorStore*, float>>;
 
 cuda::StreamTensorDesc MakeUnetDesc(const std::string& key, const formats::TensorInfo* ti,
                                     const formats::ModelTensorStore& main_store,
-                                    const LoraStoreList& loras) {
-  cuda::StreamTensorDesc d;
-  d.key = key;
+                                    const LoraStoreList& loras, int* adapted_counter = nullptr) {
+  cuda::StreamTensorDesc d = MakeRawStreamDesc(key, ti);
   if (ti == nullptr) return d;
-  d.dtype = ti->dtype;
-  d.src_dtype = ti->dtype;
-  d.shape = ti->shape;
-  d.mmap_src = ti->data;
-  d.byte_size = ti->byte_size;
-  d.src_byte_size = ti->byte_size;
 
   // Support ComfyUI-style Scaled FP8 checkpoints (<layer>.scale_weight / .weight_scale)
   if (ti->dtype == formats::WeightDType::FP8_E4M3) {
@@ -122,11 +110,16 @@ cuda::StreamTensorDesc MakeUnetDesc(const std::string& key, const formats::Tenso
   for (const auto& [lora_store, lora_strength] : loras) {
     if (lora_store == nullptr || std::fabs(lora_strength) <= 1e-5f) continue;
     const std::string base = UnetToLoraKey(ti->name);
-    const auto* down = lora_store->find_any({base + ".lora_down.weight", base + ".lora_A.weight"});
-    const auto* up = lora_store->find_any({base + ".lora_up.weight", base + ".lora_B.weight"});
+    const std::string diff_base = UnetToDiffusersLoraKey(ti->name);
+    const auto* down =
+        lora_store->find_any({base + ".lora_down.weight", base + ".lora_A.weight",
+                              diff_base + ".lora_down.weight", diff_base + ".lora_A.weight"});
+    const auto* up =
+        lora_store->find_any({base + ".lora_up.weight", base + ".lora_B.weight",
+                              diff_base + ".lora_up.weight", diff_base + ".lora_B.weight"});
     if (down != nullptr && up != nullptr && !down->shape.empty()) {
       float alpha = static_cast<float>(down->shape[0]);
-      if (const auto* alpha_ti = lora_store->find(base + ".alpha");
+      if (const auto* alpha_ti = lora_store->find_any({base + ".alpha", diff_base + ".alpha"});
           alpha_ti != nullptr && alpha_ti->byte_size >= 2) {
         cuda::DequantizeRowCpu(alpha_ti->data, alpha_ti->dtype, &alpha, 1);
       }
@@ -136,6 +129,9 @@ cuda::StreamTensorDesc MakeUnetDesc(const std::string& key, const formats::Tenso
       lp.scale = (alpha / static_cast<float>(down->shape[0])) * lora_strength;
       d.loras.push_back(lp);
     }
+  }
+  if (!d.loras.empty() && adapted_counter != nullptr) {
+    ++(*adapted_counter);
   }
   return d;
 }
@@ -374,6 +370,7 @@ void SdxlSd15Pipeline::run_stage2_denoise(formats::ModelTensorStore& store,
   // Discover all UNet input_blocks, middle_block, and output_blocks dynamically!
   cuda::PingPongStreamer streamer(ctx_, vram_, pinned_);
   std::vector<UnetBlockMeta> metas;
+  int adapted_layers = 0;
 
   auto populate_res_and_tf = [&](const std::string& res_p, const std::string& tf_p,
                                  UnetBlockMeta& m, std::vector<cuda::StreamTensorDesc>& descs) {
@@ -385,25 +382,25 @@ void SdxlSd15Pipeline::run_stage2_denoise(formats::ModelTensorStore& store,
       m.res_in_ch = static_cast<int>(r_in_cw->shape[1]);
       descs.push_back(MakeUnetDesc("res_in_nw", r_in_nw, store, no_loras));
       descs.push_back(MakeUnetDesc("res_in_nb", store.find(res_p + ".in_layers.0.bias"), store, no_loras));
-      descs.push_back(MakeUnetDesc("res_in_cw", r_in_cw, store, active_loras));
+      descs.push_back(MakeUnetDesc("res_in_cw", r_in_cw, store, active_loras, &adapted_layers));
       if (const auto* b = store.find(res_p + ".in_layers.2.bias")) {
         descs.push_back(MakeUnetDesc("res_in_cb", b, store, no_loras));
       }
       descs.push_back(
-          MakeUnetDesc("res_emb_w", store.find(res_p + ".emb_layers.1.weight"), store, active_loras));
+          MakeUnetDesc("res_emb_w", store.find(res_p + ".emb_layers.1.weight"), store, active_loras, &adapted_layers));
       if (const auto* b = store.find(res_p + ".emb_layers.1.bias")) {
         descs.push_back(MakeUnetDesc("res_emb_b", b, store, no_loras));
       }
       descs.push_back(MakeUnetDesc("res_out_nw", store.find(res_p + ".out_layers.0.weight"), store, no_loras));
       descs.push_back(MakeUnetDesc("res_out_nb", store.find(res_p + ".out_layers.0.bias"), store, no_loras));
       descs.push_back(
-          MakeUnetDesc("res_out_cw", store.find(res_p + ".out_layers.3.weight"), store, active_loras));
+          MakeUnetDesc("res_out_cw", store.find(res_p + ".out_layers.3.weight"), store, active_loras, &adapted_layers));
       if (const auto* b = store.find(res_p + ".out_layers.3.bias")) {
         descs.push_back(MakeUnetDesc("res_out_cb", b, store, no_loras));
       }
       if (const auto* sk = store.find(res_p + ".skip_connection.weight")) {
         m.has_skip_conv = true;
-        descs.push_back(MakeUnetDesc("res_skip_w", sk, store, active_loras));
+        descs.push_back(MakeUnetDesc("res_skip_w", sk, store, active_loras, &adapted_layers));
         if (const auto* b = store.find(res_p + ".skip_connection.bias")) {
           descs.push_back(MakeUnetDesc("res_skip_b", b, store, no_loras));
         }
@@ -692,7 +689,10 @@ void SdxlSd15Pipeline::run_stage2_denoise(formats::ModelTensorStore& store,
     cache_key = req.model_path + "|" + std::to_string(fsz);
   }
   streamer.prepare(workspace_reserve, req.force_ping_pong, req.quant_mode, cache_key);
-  for (auto& es : extra_lora_stores) es->close_all();
+  set_adapted_layers_count(adapted_layers);
+
+  float* h_t_pin = pinned_.alloc_typed<float>(static_cast<size_t>(B), 16);
+  float* h_lat_pin = pinned_.alloc_typed<float>(lat_numel, 256);
 
   const bool resident_graph_eligible =
       (streamer.num_streamed_blocks() == 0 && !req.force_ping_pong);
@@ -855,8 +855,8 @@ void SdxlSd15Pipeline::run_stage2_denoise(formats::ModelTensorStore& store,
 
     // Compute timestep (+ ADM) embedding [cur_B, time_emb_dim]
     float* d_t_in = vram_.alloc_typed<float>(static_cast<size_t>(cur_B), 256);
-    std::vector<float> h_t(static_cast<size_t>(cur_B), t_val);
-    BD_CUDA_CHECK(cudaMemcpyAsync(d_t_in, h_t.data(), cur_B * sizeof(float), cudaMemcpyHostToDevice,
+    for (int bi = 0; bi < cur_B; ++bi) h_t_pin[bi] = t_val;
+    BD_CUDA_CHECK(cudaMemcpyAsync(d_t_in, h_t_pin, cur_B * sizeof(float), cudaMemcpyHostToDevice,
                                   ctx_.stream_compute()));
     float* d_t_sin = vram_.alloc_typed<float>(static_cast<size_t>(cur_B * model_ch), 256);
     float* d_temb = vram_.alloc_typed<float>(static_cast<size_t>(cur_B * time_emb_dim), 256);
@@ -1296,8 +1296,8 @@ void SdxlSd15Pipeline::run_stage2_denoise(formats::ModelTensorStore& store,
       std::vector<float> z(lat_numel);
       fill_deterministic_randn(z, req.seed + 10000 + step);
       float* d_z = vram_.alloc_typed<float>(lat_numel, 256);
-      BD_CUDA_CHECK(cudaMemcpyAsync(d_z, z.data(), lat_numel * sizeof(float),
-                                    cudaMemcpyHostToDevice, ctx_.stream_compute()));
+      UploadPinnedBytesAsync(pinned_, d_z, z.data(), lat_numel * sizeof(float),
+                             ctx_.stream_compute());
       cuda::launch_axpby_f32(1.0f, d_x_lat, s_noise, d_z, d_x_lat, lat_numel,
                              ctx_.stream_compute());
       BD_CUDA_CHECK(cudaMemcpyAsync(d_old_denoised, d_denoised, lat_numel * sizeof(float),
@@ -1317,8 +1317,8 @@ void SdxlSd15Pipeline::run_stage2_denoise(formats::ModelTensorStore& store,
         std::vector<float> z(lat_numel);
         fill_deterministic_randn(z, req.seed + 10000 + step);
         float* d_z = vram_.alloc_typed<float>(lat_numel, 256);
-        BD_CUDA_CHECK(cudaMemcpyAsync(d_z, z.data(), lat_numel * sizeof(float),
-                                      cudaMemcpyHostToDevice, ctx_.stream_compute()));
+        UploadPinnedBytesAsync(pinned_, d_z, z.data(), lat_numel * sizeof(float),
+                               ctx_.stream_compute());
         cuda::launch_axpby_f32(1.0f, d_x_lat, sigma_up, d_z, d_x_lat, lat_numel,
                                ctx_.stream_compute());
       }
@@ -1327,8 +1327,8 @@ void SdxlSd15Pipeline::run_stage2_denoise(formats::ModelTensorStore& store,
         std::vector<float> z(lat_numel);
         fill_deterministic_randn(z, req.seed + step + 1000);
         float* d_z = vram_.alloc_typed<float>(lat_numel, 256);
-        BD_CUDA_CHECK(cudaMemcpyAsync(d_z, z.data(), lat_numel * sizeof(float),
-                                      cudaMemcpyHostToDevice, ctx_.stream_compute()));
+        UploadPinnedBytesAsync(pinned_, d_z, z.data(), lat_numel * sizeof(float),
+                               ctx_.stream_compute());
         cuda::launch_axpby_f32(1.0f, d_denoised, sigma_next, d_z, d_x_lat, lat_numel,
                                ctx_.stream_compute());
       } else {
@@ -1350,8 +1350,7 @@ void SdxlSd15Pipeline::run_stage2_denoise(formats::ModelTensorStore& store,
 
     // Inpainting mask preservation blend: keep unmasked regions pinned to noised init_latents!
     if (has_inpaint_mask) {
-      std::vector<float> cur_x(lat_numel);
-      BD_CUDA_CHECK(cudaMemcpyAsync(cur_x.data(), d_x_lat, lat_numel * sizeof(float),
+      BD_CUDA_CHECK(cudaMemcpyAsync(h_lat_pin, d_x_lat, lat_numel * sizeof(float),
                                     cudaMemcpyDeviceToHost, ctx_.stream_compute()));
       BD_CUDA_CHECK(cudaStreamSynchronize(ctx_.stream_compute()));
       std::vector<float> step_z(lat_numel);
@@ -1362,10 +1361,10 @@ void SdxlSd15Pipeline::run_stage2_denoise(formats::ModelTensorStore& store,
           const float m = host_lat_mask[p];
           const float target = cond.init_latents_fp32[c * hw + p] +
                                ((sigma_next > 0.0f) ? (sigma_next * step_z[c * hw + p]) : 0.0f);
-          cur_x[c * hw + p] = m * cur_x[c * hw + p] + (1.0f - m) * target;
+          h_lat_pin[c * hw + p] = m * h_lat_pin[c * hw + p] + (1.0f - m) * target;
         }
       }
-      BD_CUDA_CHECK(cudaMemcpyAsync(d_x_lat, cur_x.data(), lat_numel * sizeof(float),
+      BD_CUDA_CHECK(cudaMemcpyAsync(d_x_lat, h_lat_pin, lat_numel * sizeof(float),
                                     cudaMemcpyHostToDevice, ctx_.stream_compute()));
     }
 
@@ -1393,6 +1392,7 @@ void SdxlSd15Pipeline::run_stage2_denoise(formats::ModelTensorStore& store,
   BD_CUDA_CHECK(cudaMemcpyAsync(host_latents_out.data(), d_x_lat, lat_numel * sizeof(float),
                                 cudaMemcpyDeviceToHost, ctx_.stream_compute()));
   BD_CUDA_CHECK(cudaStreamSynchronize(ctx_.stream_compute()));
+  for (auto& es : extra_lora_stores) es->close_all();
 }
 
 void SdxlSd15Pipeline::run_stage3_tiled_vae(formats::ModelTensorStore& store,
@@ -1400,9 +1400,15 @@ void SdxlSd15Pipeline::run_stage3_tiled_vae(formats::ModelTensorStore& store,
                                             const std::vector<float>& host_latents, int lat_c,
                                             int lat_h, int lat_w, std::vector<uint8_t>& rgb8_out) {
   const float vae_scale = (arch_ == formats::ModelArch::SDXL) ? 0.13025f : 0.18215f;
-  if (!req.vae_path.empty()) {
+  std::string vae_file = req.vae_path;
+  if (vae_file.empty() && store.find("first_stage_model.decoder.conv_in.weight") == nullptr &&
+      store.find("decoder.conv_in.weight") == nullptr) {
+    vae_file = FindCompanionBySubtype("", req.model_path, formats::ModelArch::COMPONENT_VAE,
+                                      "kl-4ch");
+  }
+  if (!vae_file.empty()) {
     formats::ModelTensorStore ext_vae;
-    ext_vae.add_file(req.vae_path);
+    ext_vae.add_file(vae_file);
     execute_kl_vae_decoder_gpu(ext_vae, host_latents, lat_c, lat_h, lat_w, vae_scale, 0.0f, true,
                                rgb8_out);
     ext_vae.close_all();

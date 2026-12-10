@@ -17,6 +17,7 @@ enum class ModelArch {
   SD1_5,
   WAN_2_1,
   KREA_2,
+  CHROMA,
   COMPONENT_VAE,
   COMPONENT_CLIP,
   COMPONENT_T5,
@@ -37,6 +38,7 @@ struct ModelInspection {
   bool has_bundled_clip_g = false;
   bool has_bundled_t5 = false;
   bool is_flux_guidance_embed = false;  // FLUX.1-dev (true) vs FLUX.1-schnell (false)
+  bool is_scaled_fp8 = false;
   bool is_v_pred = false;
   bool is_ztsnr = false;
   bool is_wan_i2v = false;
@@ -45,6 +47,9 @@ struct ModelInspection {
   int dit_hidden_dim = 0;
   int num_double_blocks = 0;
   int num_single_blocks = 0;
+  std::string vae_kind;          // "kl-4ch" | "flux-16ch" | "wan-3d-16ch"
+  std::string encoder_kind;      // "clip-l" | "clip-g" | "t5-xxl" | "umt5-xxl" | "qwen2.5-vl" | "qwen3-4b"
+  std::string lora_target_arch;  // "Krea-2" | "Chroma" | "FLUX.1" | "SDXL" | "SD1.5" | "Wan2.1"
   std::string unsupported_reason;
 };
 

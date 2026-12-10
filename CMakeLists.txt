@@ -158,6 +158,7 @@ set(BETTERDIFF_CORE_SOURCES
     src/pipelines/qwen_image_pipeline.cu
     src/pipelines/wan_pipeline.cu
     src/pipelines/krea2_pipeline.cu
+    src/pipelines/chroma_pipeline.cu
     src/server/png_encoder.cpp
     src/server/video_encoder.cpp
     src/server/http_ws_server.cpp)

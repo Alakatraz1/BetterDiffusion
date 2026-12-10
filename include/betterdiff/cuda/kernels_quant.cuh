@@ -90,6 +90,9 @@ void UnswizzleNvfp4BlockScalesCpu(const uint8_t* swizzled, uint8_t* dst_row_majo
                                   int64_t num_col_blocks);
 void DequantizeNvfp4Cpu(const uint8_t* planar_nvfp4, float scale_2, float* dst, int64_t N,
                         int64_t K);
+void launch_unswizzle_nvfp4_scales_gpu(const uint8_t* d_swizzled, uint8_t* d_row_major,
+                                       int64_t num_rows, int64_t num_col_blocks,
+                                       cudaStream_t stream);
 
 // GPU Dequantize-to-FP16 / FP32 helper (when needed for small 1D vectors/biases/norms).
 void launch_dequantize_to_fp32(const void* d_src, formats::WeightDType src_dtype, float* d_dst,

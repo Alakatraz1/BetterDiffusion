@@ -509,6 +509,23 @@ __global__ void AxpbyF32Kernel(float alpha, const float* __restrict__ x, float b
   }
 }
 
+__global__ void LokrLeftContractF16Kernel(const __half* __restrict__ x, const float* __restrict__ w1,
+                                          __half* __restrict__ z, int M, int p, int q, int s) {
+  const int64_t total = static_cast<int64_t>(M) * p * s;
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) return;
+  const int v = static_cast<int>(idx % s);
+  const int64_t mp = idx / s;
+  const int i = static_cast<int>(mp % p);
+  const int m = static_cast<int>(mp / p);
+  const int64_t x_row = static_cast<int64_t>(m) * (q * s);
+  float acc = 0.0f;
+  for (int u = 0; u < q; ++u) {
+    acc += w1[i * q + u] * __half2float(x[x_row + u * s + v]);
+  }
+  z[idx] = __float2half(acc);
+}
+
 }  // namespace
 
 void launch_fused_layernorm_adaln_f32(const float* d_x, const float* d_weight, const float* d_bias,
@@ -732,6 +749,15 @@ void launch_axpby_f32(float alpha, const float* d_x, float beta, const float* d_
   if (n <= 0) return;
   AxpbyF32Kernel<<<static_cast<int>((n + 255) / 256), 256, 0, stream>>>(alpha, d_x, beta, d_y,
                                                                         d_out, n);
+  BD_CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_lokr_left_contract_f16(const __half* d_x, const float* d_w1, __half* d_z, int M, int p,
+                                   int q, int s, cudaStream_t stream) {
+  const int64_t total = static_cast<int64_t>(M) * p * s;
+  if (total <= 0) return;
+  LokrLeftContractF16Kernel<<<static_cast<int>((total + 255) / 256), 256, 0, stream>>>(
+      d_x, d_w1, d_z, M, p, q, s);
   BD_CUDA_CHECK(cudaGetLastError());
 }
 

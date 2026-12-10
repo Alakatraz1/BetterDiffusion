@@ -19,6 +19,7 @@ std::string ModelInspector::arch_to_string(ModelArch arch) {
     case ModelArch::SD1_5: return "SD1.5";
     case ModelArch::WAN_2_1: return "Wan2.1";
     case ModelArch::KREA_2: return "Krea-2";
+    case ModelArch::CHROMA: return "Chroma";
     case ModelArch::COMPONENT_VAE: return "VAE";
     case ModelArch::COMPONENT_CLIP: return "CLIP";
     case ModelArch::COMPONENT_T5: return "T5-XXL";
@@ -53,12 +54,25 @@ ModelInspection ModelInspector::inspect_tensors(const std::vector<TensorInfo>& t
   bool has_lora_keys = false;
   bool has_lokr_keys = false;
   bool has_krea2_dit = false;
+  bool has_chroma_dit = false;
   bool has_nvfp4 = false;
+  bool has_scaled_fp8 = false;
   bool has_vae_decoder = false;
+  bool has_wan_vae = false;
+  int vae_conv_in_ch = 0;
   bool has_t5_encoder = false;
+  bool has_t5_layer1_rel = false;
+  int64_t t5_vocab_rows = 0;
   bool has_qwen_vl = false;
+  bool has_qwen3_4b = false;
   bool has_clip_l = false;
   bool has_clip_g = false;
+  bool lora_has_krea2 = false;
+  bool lora_has_chroma = false;
+  bool lora_has_flux = false;
+  bool lora_has_wan = false;
+  bool lora_has_sdxl = false;
+  bool lora_has_unet = false;
   int max_double_idx = -1;
   int max_single_idx = -1;
 
@@ -84,6 +98,39 @@ ModelInspection ModelInspector::inspect_tensors(const std::vector<TensorInfo>& t
       if (n.find(".lokr_w1") != std::string::npos || n.find(".lokr_w2") != std::string::npos) {
         has_lokr_keys = true;
       }
+      if (n.find("txtfusion.") != std::string::npos || n.find("txtfusion_") != std::string::npos ||
+          n.find("attn.wq.") != std::string::npos || n.find("_attn_wq") != std::string::npos ||
+          n.find("mlp.gate.") != std::string::npos || n.find("_mlp_gate") != std::string::npos) {
+        lora_has_krea2 = true;
+      }
+      if (n.find("distilled_guidance_layer") != std::string::npos) {
+        lora_has_chroma = true;
+      }
+      if (n.find("double_blocks.") != std::string::npos ||
+          n.find("single_blocks.") != std::string::npos) {
+        lora_has_flux = true;
+      }
+      if (n.find("self_attn.q") != std::string::npos || n.find("cross_attn.q") != std::string::npos) {
+        lora_has_wan = true;
+      }
+      if (n.find("lora_unet") != std::string::npos || n.find("unet.") != std::string::npos) {
+        lora_has_unet = true;
+        if (n.find("label_emb") != std::string::npos || n.find("add_embedding") != std::string::npos ||
+            (n.find("attn2_to_k") != std::string::npos && t.shape.size() == 2 && t.shape[1] == 2048) ||
+            (n.find("attn2.to_k") != std::string::npos && t.shape.size() == 2 && t.shape[1] == 2048) ||
+            n.find("transformer_blocks_2") != std::string::npos) {
+          lora_has_sdxl = true;
+        }
+      }
+    }
+    if (n.find("distilled_guidance_layer.norms.0.") != std::string::npos ||
+        n.find("distilled_guidance_layer.in_proj.weight") != std::string::npos ||
+        n.find("distilled_guidance_layer.0.norms.0.") != std::string::npos) {
+      has_chroma_dit = true;
+    }
+    if (n == "scaled_fp8" ||
+        (n.size() > 13 && n.compare(n.size() - 13, 13, ".scale_weight") == 0)) {
+      has_scaled_fp8 = true;
     }
     if (n.find("blocks.0.attn.wq.weight") != std::string::npos ||
         n.find("txtfusion.refiner_blocks.") != std::string::npos ||
@@ -153,6 +200,17 @@ ModelInspection ModelInspector::inspect_tensors(const std::vector<TensorInfo>& t
         }
       }
     }
+    if (n.find("decoder.upsamples.0.") != std::string::npos ||
+        (n == "conv2.weight" && t.shape.size() >= 2 && t.shape[0] == 16)) {
+      has_vae_decoder = true;
+      has_wan_vae = true;
+    }
+    if ((n == "decoder.conv_in.weight" || n == "first_stage_model.decoder.conv_in.weight" ||
+         n == "vae.decoder.conv_in.weight") &&
+        t.shape.size() >= 2) {
+      has_vae_decoder = true;
+      vae_conv_in_ch = static_cast<int>(t.shape[1]);
+    }
     if (n.find("first_stage_model.decoder") != std::string::npos ||
         (n.rfind("decoder.", 0) == 0 && !has_unet_blocks)) {
       has_vae_decoder = true;
@@ -179,10 +237,26 @@ ModelInspection ModelInspector::inspect_tensors(const std::vector<TensorInfo>& t
         n.find("t5xxl") != std::string::npos) {
       has_t5_encoder = true;
     }
+    if (n.find("blk.1.attn_rel_b") != std::string::npos ||
+        n.find("encoder.block.1.layer.0.SelfAttention.relative_attention_bias") != std::string::npos) {
+      has_t5_layer1_rel = true;
+    }
+    if ((n == "shared.weight" || n == "token_embd.weight" || n == "encoder.embed_tokens.weight") &&
+        t.shape.size() >= 2) {
+      t5_vocab_rows = std::max(t5_vocab_rows, t.shape[0]);
+    }
     if (n.find("model.layers.0.self_attn.q_proj") != std::string::npos ||
+        n.find("language_model.model.layers.0.self_attn.q_proj") != std::string::npos ||
         n.find("visual.blocks.") != std::string::npos ||
-        n.find("blk.0.attn_q_norm.weight") != std::string::npos) {
+        n.find("blk.0.attn_q_norm.weight") != std::string::npos ||
+        n.find("model.layers.0.self_attn.q_norm.weight") != std::string::npos ||
+        n.find("language_model.model.layers.0.self_attn.q_norm.weight") != std::string::npos) {
       has_qwen_vl = true;
+    }
+    if (n.find("blk.0.attn_q_norm.weight") != std::string::npos ||
+        n.find("model.layers.0.self_attn.q_norm.weight") != std::string::npos ||
+        n.find("language_model.model.layers.0.self_attn.q_norm.weight") != std::string::npos) {
+      has_qwen3_4b = true;
     }
     if ((n == "img_in.weight" || n == "model.diffusion_model.img_in.weight") &&
         t.shape.size() == 2) {
@@ -207,10 +281,14 @@ ModelInspection ModelInspector::inspect_tensors(const std::vector<TensorInfo>& t
     if (lower.find("umt5") != std::string::npos && !has_wan_dit) {
       has_t5_encoder = true;
     }
-    if ((lower.find("qwen3") != std::string::npos || lower.find("qwen2.5") != std::string::npos ||
+    if ((lower.find("qwen3") != std::string::npos || lower.find("qwen_3") != std::string::npos ||
+         lower.find("qwen2.5") != std::string::npos ||
          lower.find("qwen-vl") != std::string::npos || lower.find("qwenvl") != std::string::npos) &&
         !has_qwen_dit && !has_krea2_dit) {
       has_qwen_vl = true;
+      if (lower.find("qwen3") != std::string::npos || lower.find("qwen_3") != std::string::npos) {
+        has_qwen3_4b = true;
+      }
     }
   }
 
@@ -230,11 +308,17 @@ ModelInspection ModelInspector::inspect_tensors(const std::vector<TensorInfo>& t
   info.has_bundled_clip_l = has_clip_l;
   info.has_bundled_clip_g = has_clip_g;
   info.has_bundled_t5 = has_t5_encoder;
+  info.is_scaled_fp8 = has_scaled_fp8;
   info.num_double_blocks = max_double_idx >= 0 ? (max_double_idx + 1) : 0;
   info.num_single_blocks = max_single_idx >= 0 ? (max_single_idx + 1) : 0;
 
   if (has_lora_keys) {
     info.arch = ModelArch::COMPONENT_LORA;
+    if (lora_has_krea2) info.lora_target_arch = "Krea-2";
+    else if (lora_has_chroma) info.lora_target_arch = "Chroma";
+    else if (lora_has_flux) info.lora_target_arch = "FLUX.1";
+    else if (lora_has_wan) info.lora_target_arch = "Wan2.1";
+    else if (lora_has_unet) info.lora_target_arch = lora_has_sdxl ? "SDXL" : "SD1.5";
   } else if (has_wan_dit) {
     info.arch = ModelArch::WAN_2_1;
   } else if (has_krea2_dit) {
@@ -242,6 +326,8 @@ ModelInspection ModelInspector::inspect_tensors(const std::vector<TensorInfo>& t
     if (has_nvfp4) {
       info.dominant_dtype = WeightDType::NVFP4;
     }
+  } else if (has_chroma_dit) {
+    info.arch = ModelArch::CHROMA;
   } else if (has_double_blocks && has_single_blocks) {
     info.arch = (has_flux2_modulation || info.dit_hidden_dim >= 4096) ? ModelArch::FLUX_2
                                                                       : ModelArch::FLUX_1;
@@ -253,12 +339,25 @@ ModelInspection ModelInspector::inspect_tensors(const std::vector<TensorInfo>& t
     info.arch = has_sdxl_adm ? ModelArch::SDXL : ModelArch::SD1_5;
   } else if (has_t5_encoder) {
     info.arch = ModelArch::COMPONENT_T5;
-  } else if (has_qwen_vl) {
+    const bool is_umt5 = has_t5_layer1_rel || (t5_vocab_rows >= 200000);
+    info.encoder_kind = is_umt5 ? "umt5-xxl" : "t5-xxl";
+    if (!info.filename.empty()) {
+      std::string lower = info.filename;
+      std::transform(lower.begin(), lower.end(), lower.begin(),
+                     [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+      if (lower.find("umt5") != std::string::npos) info.encoder_kind = "umt5-xxl";
+    }
+  } else if (has_qwen_vl || has_qwen3_4b) {
     info.arch = ModelArch::COMPONENT_QWEN_VL;
+    info.encoder_kind = has_qwen3_4b ? "qwen3-4b" : "qwen2.5-vl";
   } else if (has_clip_l || has_clip_g) {
     info.arch = ModelArch::COMPONENT_CLIP;
+    info.encoder_kind = has_clip_g ? "clip-g" : "clip-l";
   } else if (has_vae_decoder) {
     info.arch = ModelArch::COMPONENT_VAE;
+    if (has_wan_vae) info.vae_kind = "wan-3d-16ch";
+    else if (vae_conv_in_ch == 16) info.vae_kind = "flux-16ch";
+    else info.vae_kind = "kl-4ch";
   }
 
   if (info.arch == ModelArch::UNKNOWN) {
@@ -267,6 +366,11 @@ ModelInspection ModelInspector::inspect_tensors(const std::vector<TensorInfo>& t
     info.unsupported_reason = "Unrecognized tensor layout / unsupported model architecture.";
   } else if (info.arch == ModelArch::COMPONENT_LORA && has_lokr_keys) {
     info.display_tag = "[LoKr " + dtype_to_short_tag(info.dominant_dtype) + "]";
+  } else if (info.is_scaled_fp8 && info.dominant_dtype == WeightDType::FP8_E4M3) {
+    info.display_tag = "[" + arch_to_string(info.arch) + " FP8-Scaled]";
+  } else if (info.is_scaled_fp8) {
+    info.display_tag =
+        "[" + arch_to_string(info.arch) + " " + dtype_to_short_tag(info.dominant_dtype) + " FP8-Scaled]";
   } else {
     info.display_tag =
         "[" + arch_to_string(info.arch) + " " + dtype_to_short_tag(info.dominant_dtype) + "]";
@@ -310,6 +414,7 @@ ModelInspector::DirectoryCatalog ModelInspector::scan_directory(const std::strin
         case ModelArch::SD1_5:
         case ModelArch::WAN_2_1:
         case ModelArch::KREA_2:
+        case ModelArch::CHROMA:
           cat.checkpoints.push_back(std::move(mi));
           break;
         case ModelArch::COMPONENT_LORA:

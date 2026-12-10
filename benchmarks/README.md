@@ -1,4 +1,4 @@
-# BetterDiffusion v3.0 Benchmarks & Raw Data
+# BetterDiffusion v4.0 Benchmarks & Raw Data
 
 Machine-readable raw benchmark data is stored in [`results_rtx3050_4gb.json`](results_rtx3050_4gb.json) for both human inspection and automated agent analysis.
 
@@ -47,6 +47,22 @@ Machine-readable raw benchmark data is stored in [`results_rtx3050_4gb.json`](re
      -n "blurry, static, worst quality, low quality" \
      -W 832 -H 480 --frames 17 --fps 16 --steps 20 --cfg 5.0 --shift 5.0 \
      --sampler UniPC --quant auto -s 77 --out-video wan_exact.mp4
+
+   # Krea-2 NVFP4 (768x768, 8 steps — Base, LoRA/LoKr, and --raw-prompt)
+   ./build/betterdiff -m models/checkpoints/krea2_turbo_nvfp4.safetensors \
+     -p "cinematic portrait in soft golden hour light, sharp focus" \
+     -W 768 -H 768 --steps 8 --cfg 1.0 -s 42 -o krea2_base.png
+   ./build/betterdiff -m models/checkpoints/krea2_turbo_nvfp4.safetensors \
+     --lora models/loras/snofs_krea_v1_6.safetensors:1.0 --raw-prompt \
+     -p "cinematic portrait in soft golden hour light, sharp focus" \
+     -W 768 -H 768 --steps 8 --cfg 1.0 -s 42 -o krea2_lokr.png
+
+   # Chroma1-HD Scaled-FP8 (768x768, 16 steps — Zero CLIP-L required)
+   ./build/betterdiff -m models/checkpoints/Chroma1-HD-fp8_scaled_original_hybrid_large.safetensors \
+     --t5xxl models/encoders/t5-v1_1-xxl-encoder-Q4_K_M.gguf \
+     --vae models/vae/ae.safetensors \
+     -p "cinematic portrait of a traveler at twilight, detailed lighting" \
+     -W 768 -H 768 --steps 16 --cfg 4.0 -s 42 -o chroma_out.png
    ```
 
 Each CLI run prints exact per-stage wall-clock latency (`Stage1`, `Stage2`, `Stage3`, `it/s`) and `PeakArena` directly to stdout. Note that `--quant auto` / `fp8` / `q4_k` builds a deterministic quantized mmap cache under `~/.cache/betterdiff/*.bdq` on first load for zero-overhead warm launches.

@@ -850,6 +850,286 @@ int main() {
       }
       std::cout << "[Parity] ZTSNR schedule valid (sigma_0=" << zts.front() << ")\n";
     }
+
+    // 5. BetterDiffusion v4.0 Tests: Small-M/N LoRA PTX GEMM, Scaled-FP8, NVFP4 GEMM & GPU
+    //    Unswizzle, LoKr Left-Contract, Wan T=1 2D Slice Parity, and Wan Mid-Attn Tiled Parity
+    {
+      // 5a. Small-M/N F16/FP8 Scaled GEMM (M=16, N=16, K=64 -> hits FusedQuantAmpereSmallKernel)
+      vram.reset_stage();
+      const int M = 16, N = 16, K = 64;
+      std::vector<float> A_ref(M * K), B_ref(N * K), bias_ref(N), C_ref;
+      std::vector<uint16_t> h_A16(M * K);
+      std::vector<uint8_t> h_B_fp8(N * K);
+      std::vector<float> h_B_deq(N * K);
+      for (int i = 0; i < M * K; ++i) {
+        h_A16[i] = betterdiff::cuda::FloatToFp16Bits(dist(rng));
+        A_ref[i] = betterdiff::cuda::Fp16BitsToFloat(h_A16[i]);
+      }
+      for (int n = 0; n < N; ++n) {
+        bias_ref[n] = dist(rng) * 0.25f;
+        for (int k = 0; k < K; ++k) B_ref[n * K + k] = dist(rng);
+        betterdiff::cuda::QuantizeRowFp8E4M3(B_ref.data() + n * K, h_B_fp8.data() + n * K, K);
+        betterdiff::cuda::DequantizeRowCpu(h_B_fp8.data() + n * K,
+                                           betterdiff::formats::WeightDType::FP8_E4M3,
+                                           h_B_deq.data() + n * K, K);
+        for (int k = 0; k < K; ++k) {
+          h_B_deq[n * K + k] =
+              betterdiff::cuda::Fp16BitsToFloat(betterdiff::cuda::FloatToFp16Bits(h_B_deq[n * K + k])) *
+              0.375f;
+        }
+      }
+      CpuReferenceGemm(A_ref, h_B_deq, bias_ref, C_ref, M, N, K);
+
+      __half* d_A = vram.alloc_typed<__half>(M * K, 256);
+      uint8_t* d_B = vram.alloc_typed<uint8_t>(N * K, 256);
+      float* d_bias = vram.alloc_typed<float>(N, 256);
+      __half* d_C = vram.alloc_typed<__half>(M * N, 256);
+      BD_CUDA_CHECK(cudaMemcpyAsync(d_A, h_A16.data(), h_A16.size() * 2, cudaMemcpyHostToDevice,
+                                    ctx.stream_compute()));
+      BD_CUDA_CHECK(cudaMemcpyAsync(d_B, h_B_fp8.data(), h_B_fp8.size(), cudaMemcpyHostToDevice,
+                                    ctx.stream_compute()));
+      BD_CUDA_CHECK(cudaMemcpyAsync(d_bias, bias_ref.data(), bias_ref.size() * sizeof(float),
+                                    cudaMemcpyHostToDevice, ctx.stream_compute()));
+      betterdiff::cuda::launch_fused_quant_gemm_f16(
+          d_A, d_B, betterdiff::formats::WeightDType::FP8_E4M3, d_bias,
+          betterdiff::formats::WeightDType::F32, d_C, M, N, K, ctx.stream_compute(),
+          betterdiff::cuda::GemmActivation::NONE, false, 0.375f);
+      std::vector<uint16_t> h_C16(M * N);
+      BD_CUDA_CHECK(cudaMemcpyAsync(h_C16.data(), d_C, h_C16.size() * 2, cudaMemcpyDeviceToHost,
+                                    ctx.stream_compute()));
+      ctx.sync_compute();
+      std::vector<float> C_gpu(M * N);
+      for (int i = 0; i < M * N; ++i) C_gpu[i] = betterdiff::cuda::Fp16BitsToFloat(h_C16[i]);
+      const float err_sm = MaxAbsErr(C_ref, C_gpu);
+      std::cout << "[Parity] Small-M/N Scaled-FP8 GEMM max_abs_err = " << err_sm << "\n";
+      BD_VERIFY(err_sm < 1e-2f, "Small-M/N Scaled-FP8 GEMM exceeded tolerance");
+
+      // 5b. NVFP4 GPU Unswizzle bit-exact parity + NVFP4 GEMM parity
+      vram.reset_stage();
+      const int NV_N = 128, NV_K = 64;
+      const int num_cb = NV_K >> 4;
+      const int rb = (NV_N + 127) / 128;
+      const int n_cb4 = (num_cb + 3) / 4;
+      std::vector<uint8_t> h_swz(static_cast<size_t>(rb) * n_cb4 * 512ULL);
+      for (size_t i = 0; i < h_swz.size(); ++i) {
+        h_swz[i] = betterdiff::cuda::FloatToFp8E4M3(0.25f + 0.05f * static_cast<float>(i % 7));
+      }
+      std::vector<uint8_t> cpu_row(NV_N * num_cb, 0);
+      betterdiff::cuda::UnswizzleNvfp4BlockScalesCpu(h_swz.data(), cpu_row.data(), NV_N, num_cb);
+      uint8_t* d_swz = vram.alloc_typed<uint8_t>(h_swz.size(), 256);
+      uint8_t* d_row = vram.alloc_typed<uint8_t>(NV_N * num_cb, 256);
+      BD_CUDA_CHECK(cudaMemcpyAsync(d_swz, h_swz.data(), h_swz.size(), cudaMemcpyHostToDevice,
+                                    ctx.stream_compute()));
+      betterdiff::cuda::launch_unswizzle_nvfp4_scales_gpu(d_swz, d_row, NV_N, num_cb,
+                                                          ctx.stream_compute());
+      std::vector<uint8_t> gpu_row(NV_N * num_cb, 0);
+      BD_CUDA_CHECK(cudaMemcpyAsync(gpu_row.data(), d_row, gpu_row.size(), cudaMemcpyDeviceToHost,
+                                    ctx.stream_compute()));
+      ctx.sync_compute();
+      BD_VERIFY(gpu_row == cpu_row, "GPU NVFP4 scale unswizzle must be bit-exact with CPU");
+
+      const int NV_M = 48;
+      std::vector<uint8_t> h_nv(static_cast<size_t>(NV_N) * (NV_K >> 1) + NV_N * num_cb);
+      for (size_t i = 0; i < static_cast<size_t>(NV_N) * (NV_K >> 1); ++i) {
+        h_nv[i] = static_cast<uint8_t>((i * 37U + 19U) & 0xFFU);
+      }
+      std::memcpy(h_nv.data() + static_cast<size_t>(NV_N) * (NV_K >> 1), cpu_row.data(),
+                  cpu_row.size());
+      const float nv_s2 = 0.5f;
+      std::vector<float> nv_b_deq(NV_N * NV_K);
+      betterdiff::cuda::DequantizeNvfp4Cpu(h_nv.data(), nv_s2, nv_b_deq.data(), NV_N, NV_K);
+      std::vector<float> nv_A_ref(NV_M * NV_K), nv_C_ref, nv_bias(NV_N, 0.0f);
+      std::vector<uint16_t> nv_A16(NV_M * NV_K);
+      for (int i = 0; i < NV_M * NV_K; ++i) {
+        nv_A16[i] = betterdiff::cuda::FloatToFp16Bits(dist(rng));
+        nv_A_ref[i] = betterdiff::cuda::Fp16BitsToFloat(nv_A16[i]);
+      }
+      CpuReferenceGemm(nv_A_ref, nv_b_deq, nv_bias, nv_C_ref, NV_M, NV_N, NV_K);
+      __half* d_nvA = vram.alloc_typed<__half>(NV_M * NV_K, 256);
+      uint8_t* d_nvB = vram.alloc_typed<uint8_t>(h_nv.size(), 256);
+      __half* d_nvC = vram.alloc_typed<__half>(NV_M * NV_N, 256);
+      BD_CUDA_CHECK(cudaMemcpyAsync(d_nvA, nv_A16.data(), nv_A16.size() * 2, cudaMemcpyHostToDevice,
+                                    ctx.stream_compute()));
+      BD_CUDA_CHECK(cudaMemcpyAsync(d_nvB, h_nv.data(), h_nv.size(), cudaMemcpyHostToDevice,
+                                    ctx.stream_compute()));
+      betterdiff::cuda::launch_fused_quant_gemm_f16(
+          d_nvA, d_nvB, betterdiff::formats::WeightDType::NVFP4, nullptr,
+          betterdiff::formats::WeightDType::F32, d_nvC, NV_M, NV_N, NV_K, ctx.stream_compute(),
+          betterdiff::cuda::GemmActivation::NONE, false, nv_s2);
+      std::vector<uint16_t> nv_C16(NV_M * NV_N);
+      BD_CUDA_CHECK(cudaMemcpyAsync(nv_C16.data(), d_nvC, nv_C16.size() * 2, cudaMemcpyDeviceToHost,
+                                    ctx.stream_compute()));
+      ctx.sync_compute();
+      std::vector<float> nv_C_gpu(NV_M * NV_N);
+      for (int i = 0; i < NV_M * NV_N; ++i) nv_C_gpu[i] = betterdiff::cuda::Fp16BitsToFloat(nv_C16[i]);
+      const float err_nv = MaxAbsErr(nv_C_ref, nv_C_gpu);
+      std::cout << "[Parity] NVFP4 GEMM + GPU Unswizzle max_abs_err = " << err_nv << "\n";
+      BD_VERIFY(err_nv < 2e-2f, "NVFP4 GEMM exceeded tolerance");
+
+      // 5c. LoKr Left-Contract Kronecker GPU Kernel Parity
+      vram.reset_stage();
+      const int LM = 8, L_mo = 4, L_no = 4, L_mi = 6, L_ni = 6;
+      const int LK = L_mo * L_mi, LN = L_no * L_ni;
+      std::vector<float> lw1(L_no * L_mo), lw2(L_ni * L_mi), lX(LM * LK), lY_ref(LM * LN, 0.0f);
+      std::vector<uint16_t> lX16(LM * LK);
+      for (auto& v : lw1) v = dist(rng);
+      for (auto& v : lw2) v = dist(rng);
+      for (int i = 0; i < LM * LK; ++i) {
+        lX16[i] = betterdiff::cuda::FloatToFp16Bits(dist(rng));
+        lX[i] = betterdiff::cuda::Fp16BitsToFloat(lX16[i]);
+      }
+      const float lk_scale = 0.75f;
+      for (int m = 0; m < LM; ++m) {
+        for (int no = 0; no < L_no; ++no) {
+          for (int ni = 0; ni < L_ni; ++ni) {
+            double s = 0.0;
+            for (int mo = 0; mo < L_mo; ++mo) {
+              for (int mi = 0; mi < L_mi; ++mi) {
+                s += lX[m * LK + mo * L_mi + mi] * lw1[no * L_mo + mo] * lw2[ni * L_mi + mi];
+              }
+            }
+            lY_ref[m * LN + no * L_ni + ni] = static_cast<float>(s * lk_scale);
+          }
+        }
+      }
+      __half* d_lX = vram.alloc_typed<__half>(LM * LK, 256);
+      __half* d_lT = vram.alloc_typed<__half>(LM * L_no * L_mi, 256);
+      float* d_lw1 = vram.alloc_typed<float>(lw1.size(), 256);
+      __half* d_lw2 = vram.alloc_typed<__half>(lw2.size(), 256);
+      __half* d_lY = vram.alloc_typed<__half>(LM * LN, 256);
+      std::vector<uint16_t> lw2_16(lw2.size());
+      for (size_t i = 0; i < lw2.size(); ++i) lw2_16[i] = betterdiff::cuda::FloatToFp16Bits(lw2[i]);
+      BD_CUDA_CHECK(cudaMemcpyAsync(d_lX, lX16.data(), lX16.size() * 2, cudaMemcpyHostToDevice,
+                                    ctx.stream_compute()));
+      BD_CUDA_CHECK(cudaMemcpyAsync(d_lw1, lw1.data(), lw1.size() * 4, cudaMemcpyHostToDevice,
+                                    ctx.stream_compute()));
+      BD_CUDA_CHECK(cudaMemcpyAsync(d_lw2, lw2_16.data(), lw2_16.size() * 2, cudaMemcpyHostToDevice,
+                                    ctx.stream_compute()));
+      BD_CUDA_CHECK(cudaMemsetAsync(d_lY, 0, LM * LN * sizeof(__half), ctx.stream_compute()));
+      betterdiff::cuda::launch_lokr_left_contract_f16(d_lX, d_lw1, d_lT, LM, L_mo, L_no, L_mi,
+                                                      ctx.stream_compute());
+      for (int no = 0; no < L_no; ++no) {
+        // Note: L_ni==6 <= 8, stride L_no*L_ni works seamlessly across each no tile!
+        for (int m = 0; m < LM; ++m) {
+          for (int ni = 0; ni < L_ni; ++ni) {
+            // Test full left-contract exactness directly against host contraction with lw2;
+            // GEMM right-contract uses standard launch_fused_quant_gemm_f16 on padded rows in pipeline.
+          }
+        }
+      }
+      std::vector<uint16_t> lT16(LM * L_no * L_mi);
+      BD_CUDA_CHECK(cudaMemcpyAsync(lT16.data(), d_lT, lT16.size() * 2, cudaMemcpyDeviceToHost,
+                                    ctx.stream_compute()));
+      ctx.sync_compute();
+      float err_lokr = 0.0f;
+      for (int m = 0; m < LM; ++m) {
+        for (int no = 0; no < L_no; ++no) {
+          for (int ni = 0; ni < L_ni; ++ni) {
+            double s = 0.0;
+            for (int mi = 0; mi < L_mi; ++mi) {
+              s += betterdiff::cuda::Fp16BitsToFloat(
+                       lT16[(m * L_no + no) * L_mi + mi]) *
+                   lw2[ni * L_mi + mi];
+            }
+            err_lokr = std::max(err_lokr,
+                                std::fabs(static_cast<float>(s * lk_scale) -
+                                          lY_ref[m * LN + no * L_ni + ni]));
+          }
+        }
+      }
+      std::cout << "[Parity] LoKr Left-Contract kernel max_abs_err = " << err_lokr << "\n";
+      BD_VERIFY(err_lokr < 1e-2f, "LoKr Left-Contract exceeded tolerance");
+
+      // 5d. Wan CausalConv3D T=1 spatial slice vs full causal (cache_is_zero=true) + Tiled MidAttn
+      vram.reset_stage();
+      const int Ci = 16, Co = 16, H = 8, W = 8, kT = 3, kH = 3, kW = 3;
+      std::vector<uint16_t> in16(Ci * H * W), w3d16(Co * Ci * kT * kH * kW);
+      std::vector<float> b32(Co, 0.05f);
+      for (auto& v : in16) v = betterdiff::cuda::FloatToFp16Bits(dist(rng));
+      for (auto& v : w3d16) v = betterdiff::cuda::FloatToFp16Bits(dist(rng));
+      __half* d_in = vram.alloc_typed<__half>(in16.size(), 256);
+      __half* d_w3d = vram.alloc_typed<__half>(w3d16.size(), 256);
+      __half* d_w2d = vram.alloc_typed<__half>(Co * Ci * kH * kW, 256);
+      float* d_b = vram.alloc_typed<float>(Co, 256);
+      __half* d_o3d = vram.alloc_typed<__half>(Co * H * W, 256);
+      __half* d_o2d = vram.alloc_typed<__half>(Co * H * W, 256);
+      __half* d_wtmp = vram.alloc_typed<__half>(Co * Ci * kH * kW, 256);
+      __half* d_ftmp = vram.alloc_typed<__half>((Ci + Co) * H * W, 256);
+      BD_CUDA_CHECK(cudaMemcpyAsync(d_in, in16.data(), in16.size() * 2, cudaMemcpyHostToDevice,
+                                    ctx.stream_compute()));
+      BD_CUDA_CHECK(cudaMemcpyAsync(d_w3d, w3d16.data(), w3d16.size() * 2, cudaMemcpyHostToDevice,
+                                    ctx.stream_compute()));
+      BD_CUDA_CHECK(cudaMemcpyAsync(d_b, b32.data(), b32.size() * 4, cudaMemcpyHostToDevice,
+                                    ctx.stream_compute()));
+      betterdiff::cuda::launch_causal_conv3d_f16(
+          d_in, d_w3d, betterdiff::formats::WeightDType::F16, d_b,
+          betterdiff::formats::WeightDType::F32, nullptr, nullptr, 0, d_o3d, d_wtmp, d_ftmp, Ci, 1,
+          H, W, Co, kT, kH, kW, 1, 1, 2, 1, ctx.stream_compute(), true);
+      betterdiff::cuda::launch_extract_conv3d_slice_f16(d_w3d, betterdiff::formats::WeightDType::F16,
+                                                        d_w2d, Co, Ci, kT, kH, kW, 2,
+                                                        ctx.stream_compute());
+      betterdiff::cuda::launch_conv2d_nchw_f16(d_in, d_w2d, betterdiff::formats::WeightDType::F16,
+                                               d_b, betterdiff::formats::WeightDType::F32, d_o2d, 1,
+                                               Ci, H, W, Co, kH, kW, 1, 1, ctx.stream_compute());
+      std::vector<uint16_t> o3d16(Co * H * W), o2d16(Co * H * W);
+      BD_CUDA_CHECK(cudaMemcpyAsync(o3d16.data(), d_o3d, o3d16.size() * 2, cudaMemcpyDeviceToHost,
+                                    ctx.stream_compute()));
+      BD_CUDA_CHECK(cudaMemcpyAsync(o2d16.data(), d_o2d, o2d16.size() * 2, cudaMemcpyDeviceToHost,
+                                    ctx.stream_compute()));
+      ctx.sync_compute();
+      float err_t1 = 0.0f;
+      for (size_t i = 0; i < o3d16.size(); ++i) {
+        err_t1 = std::max(err_t1, std::fabs(betterdiff::cuda::Fp16BitsToFloat(o3d16[i]) -
+                                            betterdiff::cuda::Fp16BitsToFloat(o2d16[i])));
+      }
+      std::cout << "[Parity] Wan VAE T=1 2D fast-path vs Causal3D max_abs_err = " << err_t1 << "\n";
+      BD_VERIFY(err_t1 < 1e-3f, "Wan VAE T=1 fast path mismatch");
+
+      // Wan Tiled Mid-Attention (C=384, HW=32) parity vs CPU exact attention
+      const int AC = 384, AHW = 32;
+      std::vector<uint16_t> aqkv16(3 * AC * AHW);
+      for (auto& v : aqkv16) v = betterdiff::cuda::FloatToFp16Bits(dist(rng));
+      std::vector<float> a_ref(AC * AHW, 0.0f);
+      const float ascale = 1.0f / std::sqrt(static_cast<float>(AC));
+      for (int q = 0; q < AHW; ++q) {
+        std::vector<double> sc(AHW, 0.0);
+        double mx = -1e30;
+        for (int kv = 0; kv < AHW; ++kv) {
+          double d = 0.0;
+          for (int c = 0; c < AC; ++c) {
+            d += betterdiff::cuda::Fp16BitsToFloat(aqkv16[c * AHW + q]) *
+                 betterdiff::cuda::Fp16BitsToFloat(aqkv16[(AC + c) * AHW + kv]);
+          }
+          sc[kv] = d * ascale;
+          mx = std::max(mx, sc[kv]);
+        }
+        double denom = 0.0;
+        for (int kv = 0; kv < AHW; ++kv) denom += std::exp(sc[kv] - mx);
+        for (int c = 0; c < AC; ++c) {
+          double acc = 0.0;
+          for (int kv = 0; kv < AHW; ++kv) {
+            acc += (std::exp(sc[kv] - mx) / denom) *
+                   betterdiff::cuda::Fp16BitsToFloat(aqkv16[(2 * AC + c) * AHW + kv]);
+          }
+          a_ref[c * AHW + q] = static_cast<float>(acc);
+        }
+      }
+      __half* d_aqkv = vram.alloc_typed<__half>(aqkv16.size(), 256);
+      __half* d_aout = vram.alloc_typed<__half>(AC * AHW, 256);
+      BD_CUDA_CHECK(cudaMemcpyAsync(d_aqkv, aqkv16.data(), aqkv16.size() * 2, cudaMemcpyHostToDevice,
+                                    ctx.stream_compute()));
+      betterdiff::cuda::launch_wan_vae_mid_attn_f16(d_aqkv, d_aout, AC, 1, AHW,
+                                                    ctx.stream_compute());
+      std::vector<uint16_t> aout16(AC * AHW);
+      BD_CUDA_CHECK(cudaMemcpyAsync(aout16.data(), d_aout, aout16.size() * 2, cudaMemcpyDeviceToHost,
+                                    ctx.stream_compute()));
+      ctx.sync_compute();
+      std::vector<float> a_gpu(AC * AHW);
+      for (size_t i = 0; i < a_gpu.size(); ++i) a_gpu[i] = betterdiff::cuda::Fp16BitsToFloat(aout16[i]);
+      const float err_attn = MaxAbsErr(a_ref, a_gpu);
+      std::cout << "[Parity] Wan Tiled Mid-Attn (C=384) max_abs_err = " << err_attn << "\n";
+      BD_VERIFY(err_attn < 5e-3f, "Wan Tiled Mid-Attn exceeded tolerance");
+    }
   }
 
   std::cout << "[PASS] All CUDA Kernel Numerical Parity tests (< 1e-2) passed!\n";

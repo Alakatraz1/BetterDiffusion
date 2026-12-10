@@ -32,7 +32,9 @@ void PrintUsage(const char* argv0) {
             << "  --clip-l <path>            Optional companion CLIP-L text encoder\n"
             << "  --clip-g <path>            Optional companion OpenCLIP-G text encoder\n"
             << "  --t5xxl, --umt5 <path>   Optional companion T5-XXL / UMT5-XXL text encoder\n"
-            << "  --qwen-vl <path>           Optional companion Qwen2.5-VL encoder\n"
+            << "  --qwen-vl <path>           Optional companion Qwen2.5-VL / Qwen3-4B encoder\n"
+            << "  --system-prompt <text>     Custom Krea-2 / Qwen text encoder system prompt\n"
+            << "  --raw-prompt               Bypass system prompt wrapper in Krea-2 encoder\n"
             << "  --lora <path[:strength]>   Optional LoRA adapter (repeatable, 0 MB VRAM)\n"
             << "  --lora-strength <float>    Default LoRA multiplier (default: 1.0)\n"
             << "  --quant <mode>             auto | fp16 | fp8 | q4_k (default: auto)\n"
@@ -111,6 +113,10 @@ int main(int argc, char** argv) {
       cli_req.t5_path = srv_cfg.default_t5_path = next_val();
     } else if (arg == "--qwen-vl") {
       cli_req.qwen_vl_path = srv_cfg.default_qwen_vl_path = next_val();
+    } else if (arg == "--system-prompt") {
+      cli_req.system_prompt = next_val();
+    } else if (arg == "--raw-prompt") {
+      cli_req.raw_prompt = true;
     } else if (arg == "--lora") {
       std::string lv = next_val();
       size_t col = lv.rfind(':');
@@ -316,7 +322,11 @@ int main(int argc, char** argv) {
                 << " ms [Stage1=" << res.stage1_encode_ms << "ms, Stage2=" << res.stage2_denoise_ms
                 << "ms (" << std::setprecision(2) << res.avg_it_per_sec
                 << " it/s), Stage3=" << std::setprecision(1) << res.stage3_vae_ms
-                << "ms, PeakArena=" << (res.peak_vram_arena_bytes / (1024 * 1024)) << " MB]\n";
+                << "ms, PeakArena=" << (res.peak_vram_arena_bytes / (1024 * 1024)) << " MB"
+                << (res.adapted_layers_count > 0
+                        ? (", AdaptedLayers=" + std::to_string(res.adapted_layers_count))
+                        : "")
+                << "]\n";
 
       store.close_all();
       lora_store.close_all();

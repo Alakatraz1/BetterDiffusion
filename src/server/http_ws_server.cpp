@@ -532,6 +532,7 @@ std::string HttpWsServer::handle_get_models_json(bool a1111_format) {
        << ",\"is_v_pred\":" << (m.is_v_pred ? "true" : "false")
        << ",\"is_ztsnr\":" << (m.is_ztsnr ? "true" : "false")
        << ",\"is_i2v\":" << (m.is_wan_i2v ? "true" : "false")
+       << ",\"is_scaled_fp8\":" << (m.is_scaled_fp8 ? "true" : "false")
        << ",\"size_mb\":" << (m.file_size_bytes / (1024 * 1024)) << "}";
   }
   ss << "],\"loras\":[";
@@ -541,6 +542,7 @@ std::string HttpWsServer::handle_get_models_json(bool a1111_format) {
     ss << "{\"path\":\"" << JsonEscape(l.path) << "\""
        << ",\"filename\":\"" << JsonEscape(l.filename) << "\""
        << ",\"tag\":\"" << JsonEscape(l.display_tag) << "\""
+       << ",\"target_arch\":\"" << JsonEscape(l.lora_target_arch) << "\""
        << ",\"size_mb\":" << (l.file_size_bytes / (1024 * 1024)) << "}";
   }
   ss << "],\"vaes\":[";
@@ -550,6 +552,7 @@ std::string HttpWsServer::handle_get_models_json(bool a1111_format) {
     ss << "{\"path\":\"" << JsonEscape(v.path) << "\""
        << ",\"filename\":\"" << JsonEscape(v.filename) << "\""
        << ",\"tag\":\"" << JsonEscape(v.display_tag) << "\""
+       << ",\"vae_kind\":\"" << JsonEscape(v.vae_kind) << "\""
        << ",\"size_mb\":" << (v.file_size_bytes / (1024 * 1024)) << "}";
   }
   ss << "],\"encoders\":[";
@@ -559,6 +562,7 @@ std::string HttpWsServer::handle_get_models_json(bool a1111_format) {
     ss << "{\"path\":\"" << JsonEscape(e.path) << "\""
        << ",\"filename\":\"" << JsonEscape(e.filename) << "\""
        << ",\"arch\":\"" << JsonEscape(formats::ModelInspector::arch_to_string(e.arch)) << "\""
+       << ",\"encoder_kind\":\"" << JsonEscape(e.encoder_kind) << "\""
        << ",\"tag\":\"" << JsonEscape(e.display_tag) << "\""
        << ",\"size_mb\":" << (e.file_size_bytes / (1024 * 1024)) << "}";
   }
@@ -644,6 +648,8 @@ std::string HttpWsServer::handle_post_generate_json(const std::string& body, boo
 
   req.prompt = ExtractJsonString(body, "prompt", "a scenic mountain valley at sunrise");
   req.negative_prompt = ExtractJsonString(body, "negative_prompt", "");
+  req.system_prompt = ExtractJsonString(body, "system_prompt", "");
+  req.raw_prompt = ExtractJsonBool(body, "raw_prompt", false);
   req.steps = std::clamp(static_cast<int>(ExtractJsonNumber(body, "steps", 20.0)), 1, 150);
   req.cfg_scale = static_cast<float>(ExtractJsonNumber(body, "cfg_scale", 7.0));
   req.width = std::clamp(static_cast<int>(ExtractJsonNumber(body, "width", 512.0)), 64, 2048);
@@ -718,6 +724,9 @@ std::string HttpWsServer::handle_post_generate_json(const std::string& body, boo
     size_t lb = body.find('[', lpos);
     size_t rb = (lb != std::string::npos) ? body.find(']', lb) : std::string::npos;
     if (lb != std::string::npos && rb != std::string::npos) {
+      req.lora_path.clear();
+      req.lora_strength = 1.0f;
+      req.extra_loras.clear();
       std::string arr = body.substr(lb + 1, rb - lb - 1);
       size_t cur = 0;
       while (cur < arr.size()) {
@@ -823,7 +832,8 @@ std::string HttpWsServer::handle_post_generate_json(const std::string& body, boo
       << ",\"stage3_ms\":" << result.stage3_vae_ms
       << ",\"it_s\":" << std::setprecision(2) << result.avg_it_per_sec
       << ",\"prompt_cache_hit\":" << (result.prompt_cache_hit ? "true" : "false")
-      << ",\"teacache_skips\":" << result.teacache_skipped_steps << "}"
+      << ",\"teacache_skips\":" << result.teacache_skipped_steps
+      << ",\"adapted_layers\":" << result.adapted_layers_count << "}"
       << ",\"parameters\":{\"prompt\":\"" << JsonEscape(req.prompt) << "\",\"seed\":"
       << result.resolved_seed << ",\"steps\":" << req.steps << ",\"width\":" << result.width
       << ",\"height\":" << result.height << "}}";

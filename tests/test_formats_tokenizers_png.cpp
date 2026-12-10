@@ -222,6 +222,59 @@ int main() {
     BD_ASSERT(mi_krea2.arch == betterdiff::formats::ModelArch::KREA_2 &&
                   mi_krea2.dominant_dtype == betterdiff::formats::WeightDType::NVFP4,
               "Krea-2 NVFP4 inspection mismatch");
+
+    // 7. Chroma1-HD detection, Scaled-FP8, Companion Subtypes, LoRA target arch & SpmTokenizer GGUF
+    std::vector<betterdiff::formats::TensorInfo> chroma_t = {
+        {"distilled_guidance_layer.in_proj.weight", betterdiff::formats::WeightDType::BF16,
+         {5120, 64}, 0, 0, nullptr},
+        {"double_blocks.0.img_attn.qkv.weight", betterdiff::formats::WeightDType::FP8_E4M3,
+         {9216, 3072}, 0, 0, nullptr},
+        {"double_blocks.0.img_attn.qkv.scale_weight", betterdiff::formats::WeightDType::F32,
+         {1}, 0, 4, nullptr},
+        {"single_blocks.0.linear1.weight", betterdiff::formats::WeightDType::FP8_E4M3,
+         {21504, 3072}, 0, 0, nullptr},
+    };
+    auto mi_chroma =
+        betterdiff::formats::ModelInspector::inspect_tensors(chroma_t, "Chroma1-HD.safetensors");
+    BD_ASSERT(mi_chroma.arch == betterdiff::formats::ModelArch::CHROMA && mi_chroma.is_scaled_fp8,
+              "Chroma Scaled-FP8 inspection mismatch");
+
+    std::vector<betterdiff::formats::TensorInfo> qwen3_enc = {
+        {"model.embed_tokens.weight", betterdiff::formats::WeightDType::BF16, {151936, 2560}, 0, 0,
+         nullptr},
+        {"model.layers.0.self_attn.q_proj.weight", betterdiff::formats::WeightDType::BF16,
+         {4096, 2560}, 0, 0, nullptr},
+        {"model.layers.0.self_attn.q_norm.weight", betterdiff::formats::WeightDType::BF16,
+         {128}, 0, 0, nullptr},
+    };
+    auto mi_q3 =
+        betterdiff::formats::ModelInspector::inspect_tensors(qwen3_enc, "qwen_3_4b.safetensors");
+    BD_ASSERT(mi_q3.arch == betterdiff::formats::ModelArch::COMPONENT_QWEN_VL &&
+                  mi_q3.encoder_kind == "qwen3-4b",
+              "Qwen3-4B subtype classification mismatch");
+
+    std::vector<betterdiff::formats::TensorInfo> ae_vae = {
+        {"decoder.conv_in.weight", betterdiff::formats::WeightDType::F32, {512, 16, 3, 3}, 0, 0,
+         nullptr},
+        {"encoder.conv_out.weight", betterdiff::formats::WeightDType::F32, {32, 512, 3, 3}, 0, 0,
+         nullptr},
+    };
+    auto mi_ae = betterdiff::formats::ModelInspector::inspect_tensors(ae_vae, "ae.safetensors");
+    BD_ASSERT(mi_ae.arch == betterdiff::formats::ModelArch::COMPONENT_VAE &&
+                  mi_ae.vae_kind == "flux-16ch",
+              "FLUX 16-ch VAE subtype classification mismatch");
+
+    std::vector<betterdiff::formats::TensorInfo> lokr_krea = {
+        {"lycoris_blocks_0_attn_wq.lokr_w1", betterdiff::formats::WeightDType::F32, {64, 64}, 0, 0,
+         nullptr},
+        {"lycoris_blocks_0_attn_wq.lokr_w2", betterdiff::formats::WeightDType::F32, {48, 48}, 0, 0,
+         nullptr},
+    };
+    auto mi_lk =
+        betterdiff::formats::ModelInspector::inspect_tensors(lokr_krea, "krea_style_lokr.safetensors");
+    BD_ASSERT(mi_lk.arch == betterdiff::formats::ModelArch::COMPONENT_LORA &&
+                  mi_lk.lora_target_arch == "Krea-2",
+              "Krea-2 LoKr target_arch classification mismatch");
   }
 
   fs::remove_all(tmp_dir);

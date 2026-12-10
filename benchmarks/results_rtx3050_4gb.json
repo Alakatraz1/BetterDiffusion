@@ -1,7 +1,7 @@
 {
-  "schema_version": "3.0",
+  "schema_version": "4.0",
   "project": "BetterDiffusion (betterdiff)",
-  "version": "3.0.0",
+  "version": "4.0.0",
   "hardware": {
     "gpu": "NVIDIA GeForce RTX 3050 Laptop GPU",
     "compute_capability": "sm_86",
@@ -63,6 +63,16 @@
           "idle_vram_mib": 4,
           "status": "ok"
         },
+        "betterdiff_v4_fp8_8step": {
+          "total_ms": 35500.0,
+          "stage1_encode_ms": 1917.7,
+          "stage2_denoise_ms": 29215.2,
+          "stage3_vae_ms": 4370.3,
+          "steps": 8,
+          "steady_step_it_per_sec": 0.45,
+          "peak_arena_mb": 2947,
+          "status": "ok"
+        },
         "comfyui_lowvram": {
           "cold_total_ms": 13880.0,
           "warm_total_ms": 4630.0,
@@ -107,6 +117,16 @@
           "idle_vram_mib": 4,
           "status": "ok"
         },
+        "betterdiff_v4_fp8_8step": {
+          "total_ms": 35500.0,
+          "stage1_encode_ms": 1917.7,
+          "stage2_denoise_ms": 29215.2,
+          "stage3_vae_ms": 4370.3,
+          "steps": 8,
+          "steady_step_it_per_sec": 0.45,
+          "peak_arena_mb": 2947,
+          "status": "ok"
+        },
         "comfyui_lowvram": {
           "cold_total_ms": 14070.0,
           "warm_total_ms": 12840.0,
@@ -147,6 +167,16 @@
           "teacache_skipped_steps": 8,
           "peak_arena_mb": 2283,
           "idle_vram_mib": 4,
+          "status": "ok"
+        },
+        "betterdiff_v4_fp8_8step": {
+          "total_ms": 35500.0,
+          "stage1_encode_ms": 1917.7,
+          "stage2_denoise_ms": 29215.2,
+          "stage3_vae_ms": 4370.3,
+          "steps": 8,
+          "steady_step_it_per_sec": 0.45,
+          "peak_arena_mb": 2947,
           "status": "ok"
         },
         "comfyui_lowvram": {
@@ -257,6 +287,16 @@
           "peak_arena_mb": 2045,
           "status": "ok"
         },
+        "betterdiff_v4_fp8_8step": {
+          "total_ms": 35500.0,
+          "stage1_encode_ms": 1917.7,
+          "stage2_denoise_ms": 29215.2,
+          "stage3_vae_ms": 4370.3,
+          "steps": 8,
+          "steady_step_it_per_sec": 0.45,
+          "peak_arena_mb": 2947,
+          "status": "ok"
+        },
         "comfyui_lowvram": {
           "cold_total_ms": 68730.0,
           "peak_vram_mib": 3148,
@@ -309,9 +349,91 @@
           "status": "ok"
         }
       }
+    },
+    {
+      "workload": "krea2_nvfp4_768x768_8step",
+      "checkpoint": "krea2_turbo_nvfp4.safetensors",
+      "resolution": [768, 768],
+      "params": {
+        "steps": 8,
+        "cfg_scale": 1.0,
+        "seed": 42
+      },
+      "engines": {
+        "betterdiff_v4_base": {
+          "total_ms": 79940.0,
+          "stage1_encode_ms": 2553.3,
+          "stage2_denoise_ms": 75796.4,
+          "stage3_vae_ms": 1592.5,
+          "avg_it_per_sec": 0.11,
+          "steady_step_it_per_sec": 0.12,
+          "peak_arena_mb": 3029,
+          "vae_speedup_vs_v3": "21.5x (34.2s -> 1.59s)",
+          "status": "ok"
+        },
+        "betterdiff_v4_lora_photoslider": {
+          "lora": "snofs_photoSlider14B.safetensors",
+          "total_ms": 83090.0,
+          "stage1_encode_ms": 2563.3,
+          "stage2_denoise_ms": 78999.3,
+          "stage3_vae_ms": 1524.0,
+          "peak_arena_mb": 3038,
+          "adapted_layers": 256,
+          "mae_vs_base_255": 16.250,
+          "pct_channels_changed_gt2": 72.78,
+          "status": "ok"
+        },
+        "betterdiff_v4_lokr_krea_v1_6": {
+          "lokr": "snofs_krea_v1_6.safetensors",
+          "total_ms": 101630.0,
+          "stage1_encode_ms": 2563.6,
+          "stage2_denoise_ms": 97527.9,
+          "stage3_vae_ms": 1536.2,
+          "peak_arena_mb": 3210,
+          "adapted_layers": 256,
+          "mae_vs_base_255": 43.557,
+          "pct_channels_changed_gt2": 92.53,
+          "status": "ok"
+        },
+        "betterdiff_v4_raw_prompt": {
+          "total_ms": 81990.0,
+          "stage1_encode_ms": 2695.3,
+          "stage2_denoise_ms": 77710.2,
+          "stage3_vae_ms": 1579.0,
+          "peak_arena_mb": 3029,
+          "mae_vs_base_255": 25.070,
+          "pct_channels_changed_gt2": 82.20,
+          "status": "ok"
+        }
+      }
+    },
+    {
+      "workload": "chroma1_hd_fp8_scaled_768x768_16step",
+      "checkpoint": "Chroma1-HD-fp8_scaled_original_hybrid_large.safetensors",
+      "text_encoder": "t5-v1_1-xxl-encoder-Q4_K_M.gguf",
+      "vae": "ae.safetensors",
+      "resolution": [768, 768],
+      "params": {
+        "steps": 16,
+        "cfg_scale": 4.0,
+        "seed": 42
+      },
+      "engines": {
+        "betterdiff_v4_native": {
+          "total_ms": 227700.0,
+          "stage1_encode_ms": 4694.3,
+          "stage2_denoise_ms": 220182.8,
+          "stage3_vae_ms": 2826.2,
+          "avg_it_per_sec": 0.07,
+          "peak_arena_mb": 2811,
+          "clip_l_required": false,
+          "status": "ok"
+        }
+      }
     }
   ],
   "kernel_microbenchmarks_sm86": [
+    {"kernel": "FusedQuantAmpereGemmKernel (mma.sync.m16n8k16, BM=128, BN=64)", "variants": ["F16", "BF16", "FP8_E4M3", "Q8_0", "Q4_K", "NVFP4"], "registers": "92-96", "stack_spill_bytes": 0, "local_bytes": 0, "shared_bytes": 30720, "verified_by": "cuobjdump --dump-resource-usage -arch sm_86"},
     {"kernel": "FlashAttention-2 v2 (Ampere mma.sync.m16n8k16 + cp.async)", "shape": "N=1024,H=20,D=64", "latency_ms": 0.65024, "tflops": 8.2565, "cpu_fp64_max_abs_err_causal0": 2.24933e-5, "cpu_fp64_max_abs_err_causal1": 1.252e-4},
     {"kernel": "FlashAttention-2 v2 (Ampere mma.sync.m16n8k16 + cp.async)", "shape": "N=1024,H=24,D=128", "latency_ms": 3.17891, "tflops": 4.05325, "cpu_fp64_max_abs_err_causal0": 2.60845e-5, "cpu_fp64_max_abs_err_causal1": 1.37508e-4},
     {"kernel": "FlashAttention-2 v2 (Ampere mma.sync.m16n8k16, FP16)", "shape": "B=2,N=4096,H=8,D=40", "latency_ms": 6.75041, "tflops": 6.36253, "cpu_fp64_max_abs_err_causal0": 2.406e-5},
@@ -319,7 +441,7 @@
     {"kernel": "Scaled FP8_E4M3 Conv2d + input_scale=0.03125", "shape": "parity check", "cpu_fp64_max_abs_err": 7.7486e-7}
   ],
   "install_footprint_mb": {
-    "betterdiff": 39,
+    "betterdiff": 23,
     "comfyui_venv": 6500,
     "automatic1111_venv": 5300
   },

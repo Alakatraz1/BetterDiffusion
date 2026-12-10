@@ -106,4 +106,9 @@ void launch_cfg_combine_f32(const float* d_cond_uncond, float* d_eps_out, float 
 void launch_axpby_f32(float alpha, const float* d_x, float beta, const float* d_y, float* d_out,
                       int64_t n, cudaStream_t stream);
 
+// Kronecker left contraction for LyCORIS LoKr adapters:
+//   z[m, i, v] = sum_{u=0}^{q-1} w1[i, u] * x[m, u * s + v]
+void launch_lokr_left_contract_f16(const __half* d_x, const float* d_w1, __half* d_z, int M, int p,
+                                   int q, int s, cudaStream_t stream);
+
 }  // namespace betterdiff::cuda
