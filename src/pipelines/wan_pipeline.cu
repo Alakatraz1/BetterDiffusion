@@ -1353,34 +1353,56 @@ void DecodeWan21VaeLatents(cuda::CudaContext& ctx_, core::VramArena& vram_,
 
   // Step 3b: Dynamically size spatial tiles from available VRAM! For T_lat == 1, 768x768 fits in 1 tile!
   const int t_cur_max = single_frame_fast ? 1 : 4;
+  auto align256 = [](size_t n) -> size_t { return (n + 255ULL) & ~255ULL; };
   auto estimate_tile_vram = [&](int th, int tw) -> size_t {
+    size_t bytes = 32ULL * 1024ULL * 1024ULL;  // safety margin + conv scalars
+    auto add_zcache = [&](const WanConv3dWeights& w, int h, int ww) {
+      if (!single_frame_fast && w.kt == 3) {
+        bytes += align256(static_cast<size_t>(w.c_in) * 2 * h * ww * sizeof(__half));
+      }
+    };
+    int ch = th, cw = tw;
+    for (int i = 0; i < 15; ++i) {
+      if (is_resample[i]) {
+        if (u_rs[i].has_time_conv) add_zcache(u_rs[i].time_conv, ch, cw);
+        ch *= 2;
+        cw *= 2;
+      } else {
+        add_zcache(u_rb[i].c0, ch, cw);
+        add_zcache(u_rb[i].c1, ch, cw);
+      }
+    }
+    add_zcache(head_c, th * 8, tw * 8);
+
     const size_t max_act = std::max<size_t>(
         static_cast<size_t>(768) * (single_frame_fast ? 1 : 2) * (th * 2) * (tw * 2),
         static_cast<size_t>(192) * t_cur_max * (th * 8) * (tw * 8));
-    size_t bytes = (max_act * 3ULL + static_cast<size_t>(64ULL * 1024 * 1024)) * sizeof(__half);
+    bytes += 2ULL * align256((max_act / 2) * sizeof(__half)) +
+             2ULL * align256(max_act * sizeof(__half));
     if (!single_frame_fast) {
-      bytes += static_cast<size_t>(768) * 384 * 9 * sizeof(__half) +
-               static_cast<size_t>(1400) * 2 * (th * 4) * (tw * 4) * sizeof(__half);
+      bytes += align256(static_cast<size_t>(768) * 384 * 9 * sizeof(__half));
     }
     return bytes;
   };
 
   int tile_lat_w = lat_w;
   int tile_lat_h = lat_h;
-  const size_t tile_budget = (vram_.available_bytes() * 82ULL) / 100ULL;
+  const size_t tile_budget = (vram_.available_bytes() * 88ULL) / 100ULL;
   if (estimate_tile_vram(tile_lat_h, tile_lat_w) > tile_budget) {
     tile_lat_w = std::min(lat_w, single_frame_fast ? 64 : 40);
     tile_lat_h = std::min(lat_h, single_frame_fast ? 64 : 36);
-    while ((tile_lat_w > 32 || tile_lat_h > 32) &&
+    while ((tile_lat_w > 16 || tile_lat_h > 16) &&
            estimate_tile_vram(tile_lat_h, tile_lat_w) > tile_budget) {
-      if (tile_lat_h >= tile_lat_w && tile_lat_h > 32) {
-        tile_lat_h = std::max(32, tile_lat_h - 8);
+      if (tile_lat_h >= tile_lat_w && tile_lat_h > 16) {
+        tile_lat_h = std::max(16, tile_lat_h - 8);
       } else {
-        tile_lat_w = std::max(32, tile_lat_w - 8);
+        tile_lat_w = std::max(16, tile_lat_w - 8);
       }
     }
   }
-  const int overlap_lat = (tile_lat_w == lat_w && tile_lat_h == lat_h) ? 0 : 8;
+  const int overlap_lat = (tile_lat_w == lat_w && tile_lat_h == lat_h)
+                              ? 0
+                              : std::min(8, std::min(tile_lat_w, tile_lat_h) / 4);
   const int step_lat_w = std::max(1, tile_lat_w - overlap_lat);
   const int step_lat_h = std::max(1, tile_lat_h - overlap_lat);
 
