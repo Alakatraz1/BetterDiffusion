@@ -1853,6 +1853,7 @@
         scale: 2.0,
         sharpen: 0.35,
         model: "",
+        sourceModel: "",
         vae_path: "",
         clip_l_path: "",
         clip_g_path: "",
@@ -2717,6 +2718,48 @@
       $("sendInpaintBtn").addEventListener("click", () => sendOutputToMode("inpaint"));
       $("sendI2vBtn").addEventListener("click", () => sendOutputToMode("i2v"));
 
+      function syncUpscaleModelDefaults(modelPath, preserveCompanions) {
+        const meta = (catalog.checkpoints || []).find(m => m.path === modelPath) || null;
+        const arch = meta ? meta.arch : "";
+        if ($("upModelArchHint")) $("upModelArchHint").textContent = arch || "Refiner";
+        if (!preserveCompanions) {
+          upscaleState.vae_path = "";
+          upscaleState.clip_l_path = "";
+          upscaleState.clip_g_path = "";
+          upscaleState.t5_path = "";
+          upscaleState.qwen_vl_path = "";
+          upscaleState.sampler = "";
+          upscaleState.loras = [];
+        }
+        if (arch === "Krea2") {
+          $("upCfgNum").value = "1.0";
+          $("upStepsNum").value = "8";
+          $("upTileSizeSelect").value = "768";
+          $("upDenoiseRange").value = $("upDenoiseNum").value = "0.35";
+        } else if (arch === "Chroma") {
+          $("upCfgNum").value = "4.0";
+          $("upStepsNum").value = "12";
+          $("upTileSizeSelect").value = "768";
+          $("upDenoiseRange").value = $("upDenoiseNum").value = "0.35";
+        } else if (arch === "FLUX.1" || arch === "FLUX.2") {
+          $("upCfgNum").value = "3.5";
+          $("upStepsNum").value = "12";
+          $("upTileSizeSelect").value = "768";
+          $("upDenoiseRange").value = $("upDenoiseNum").value = "0.35";
+        } else if (arch === "SDXL") {
+          $("upCfgNum").value = "5.5";
+          $("upStepsNum").value = "20";
+          $("upTileSizeSelect").value = "1024";
+          $("upDenoiseRange").value = $("upDenoiseNum").value = "0.32";
+        } else if (arch === "SD1.5") {
+          $("upCfgNum").value = "5.5";
+          $("upStepsNum").value = "20";
+          $("upTileSizeSelect").value = "512";
+          $("upDenoiseRange").value = $("upDenoiseNum").value = "0.32";
+        }
+        updateUpscaleReadout();
+      }
+
       $("sendUpscaleBtn").addEventListener("click", () => {
         const out = currentOutput[activeStudio];
         if (!out || !out.imageUrl) return;
@@ -2725,6 +2768,7 @@
           const srcState = studioState[activeStudio];
           if (srcState && activeStudio === "image") {
             upscaleState.model = srcState.model || upscaleState.model;
+            upscaleState.sourceModel = srcState.model || "";
             if (upscaleState.model && $("upModelSelect").querySelector(`option[value="${CSS.escape(upscaleState.model)}"]`)) {
               $("upModelSelect").value = upscaleState.model;
             }
@@ -2745,6 +2789,7 @@
             upscaleState.loras = Array.from(document.querySelectorAll(".lora-row"))
               .map(r => ({ path: r.querySelector(".lora-sel").value, strength: parseFloat(r.querySelector(".lora-str").value) || 1.0 }))
               .filter(x => x.path !== "");
+            syncUpscaleModelDefaults(upscaleState.model, true);
           }
         }
         setUpscaleSource(out.imageUrl, activeStudio === "video" ? "Video Frame" : "Image Output");
@@ -2795,7 +2840,10 @@
       $("upTileSizeSelect").addEventListener("change", updateUpscaleReadout);
       $("upOverlapSelect").addEventListener("change", updateUpscaleReadout);
       $("upModelSelect").addEventListener("change", () => {
-        upscaleState.model = $("upModelSelect").value;
+        const chosen = $("upModelSelect").value;
+        upscaleState.model = chosen;
+        const sameAsSource = (!!upscaleState.sourceModel && chosen === upscaleState.sourceModel);
+        syncUpscaleModelDefaults(chosen, sameAsSource);
       });
       document.querySelectorAll("#upTextureChips .tag-chip").forEach(chip => {
         chip.addEventListener("click", () => {
@@ -3142,6 +3190,9 @@
         const cleanMethod = isNeural ? "neural_sr" : mVal;
         const upModelPath = isNeural ? mVal.slice(7) : "";
 
+        const selectedUpModel = $("upModelSelect").value || upscaleState.model;
+        const sameAsSource = (!!upscaleState.sourceModel && selectedUpModel === upscaleState.sourceModel);
+
         const payload = {
           init_image: upscaleState.srcImageUrl,
           upscale_mode: upscaleState.mode,
@@ -3157,14 +3208,14 @@
           rna_strength: parseFloat($("upRnaNum").value) || 0.40,
           seam_fix: $("upSeamFixToggle").checked,
           teacache: $("upTeaCacheToggle").checked,
-          model: $("upModelSelect").value || upscaleState.model,
-          vae_path: upscaleState.vae_path || $("vaeSelect").value || "",
-          clip_l_path: upscaleState.clip_l_path || "",
-          clip_g_path: upscaleState.clip_g_path || "",
-          t5_path: upscaleState.t5_path || "",
-          qwen_vl_path: upscaleState.qwen_vl_path || "",
-          sampler: upscaleState.sampler || "",
-          loras: upscaleState.loras || [],
+          model: selectedUpModel,
+          vae_path: sameAsSource ? (upscaleState.vae_path || "") : "",
+          clip_l_path: sameAsSource ? (upscaleState.clip_l_path || "") : "",
+          clip_g_path: sameAsSource ? (upscaleState.clip_g_path || "") : "",
+          t5_path: sameAsSource ? (upscaleState.t5_path || "") : "",
+          qwen_vl_path: sameAsSource ? (upscaleState.qwen_vl_path || "") : "",
+          sampler: sameAsSource ? (upscaleState.sampler || "") : "",
+          loras: sameAsSource ? (upscaleState.loras || []) : [],
           prompt: $("upPrompt").value || upscaleState.prompt,
           negative_prompt: $("upNegPrompt").value || upscaleState.negPrompt,
           steps: parseInt($("upStepsNum").value, 10) || 12,

@@ -948,7 +948,7 @@ void Krea2Pipeline::run_stage2_denoise(formats::ModelTensorStore& store,
   if (use_cfg) upload_pos_ids(neg_txtlen, d_pos_ids_neg);
 
   // Exact ModelSamplingFlux (shift = 1.15f) sigma schedule from u = 1.0 down to 0.0
-  const int steps = std::max(1, req.steps);
+  int steps = std::max(1, req.steps);
   const float flux_shift = 1.15f;
   const float exp_shift = std::exp(flux_shift);
   std::vector<float> sigmas(static_cast<size_t>(steps) + 1, 0.0f);
@@ -958,13 +958,18 @@ void Krea2Pipeline::run_stage2_denoise(formats::ModelTensorStore& store,
   }
   sigmas[steps] = 0.0f;
 
-  int start_step = 0;
+  const int start_step = 0;
   const bool has_init_lat = (cond.init_latents_fp32.size() == lat_numel);
   if (has_init_lat) {
     const float eff_den = std::clamp(req.denoise_strength, 0.05f, 1.0f);
-    start_step = std::clamp(
-        static_cast<int>(std::round((1.0f - eff_den) * static_cast<float>(steps))), 0,
-        std::max(0, steps - 1));
+    steps = std::max(3, static_cast<int>(std::round(static_cast<float>(steps) * eff_den)));
+    const float u_start = eff_den / (exp_shift - (exp_shift - 1.0f) * eff_den);
+    sigmas.assign(static_cast<size_t>(steps) + 1, 0.0f);
+    for (int s = 0; s < steps; ++s) {
+      const float u = u_start * (1.0f - static_cast<float>(s) / static_cast<float>(steps));
+      sigmas[s] = (u <= 0.0f) ? 0.0f : (exp_shift / (exp_shift + (1.0f / u - 1.0f)));
+    }
+    sigmas[steps] = 0.0f;
   }
 
   // Initialize latent noise on host (standard normal x_T) or FlowMatch img2img blend -> GPU
@@ -1172,33 +1177,33 @@ void Krea2Pipeline::run_stage2_denoise(formats::ModelTensorStore& store,
     if (lm.is_abort_requested()) break;
     const auto t0 = std::chrono::steady_clock::now();
     const float sigma = sigmas[step];
-    const float raw_sigma_next = sigmas[step + 1];
+    const float sigma_next = sigmas[step + 1];
+    const float dt = sigma_next - sigma;
     const float step_frac = static_cast<float>(step - start_step) /
                             static_cast<float>(std::max(1, steps - start_step));
-    const float sigma_next = (raw_sigma_next > 0.0f && req.detail_daemon_amount > 1e-4f)
-                                 ? apply_detail_daemon_sigma(raw_sigma_next, step_frac,
-                                                             req.detail_daemon_amount,
-                                                             req.detail_daemon_start,
-                                                             req.detail_daemon_end)
-                                 : raw_sigma_next;
-    const float dt = sigma_next - sigma;
+    const float sigma_model = (sigma > 0.0f && req.detail_daemon_amount > 1e-4f)
+                                  ? apply_detail_daemon_sigma(sigma, step_frac,
+                                                              req.detail_daemon_amount,
+                                                              req.detail_daemon_start,
+                                                              req.detail_daemon_end)
+                                  : sigma;
 
     bool reused = false;
     if (req.enable_teacache) {
-      compute_t_emb_f32(sigma);
+      compute_t_emb_f32(sigma_model);
       reused = teacache.should_skip_step(step, d_t_f32, features, ctx_.stream_compute());
     }
 
     if (reused) {
       teacache.apply_cached_output(d_vpred, lat_numel, ctx_.stream_compute());
     } else {
-      run_dit_pass(sigma, d_txt_pos, pos_txtlen, d_pos_ids_pos, d_vpred);
+      run_dit_pass(sigma_model, d_txt_pos, pos_txtlen, d_pos_ids_pos, d_vpred);
       if (use_cfg) {
         if (req.cfg_zero_last_steps && step >= steps - 2) {
           cuda::launch_axpby_f32(1.0f, d_vpred, 0.0f, d_vpred, d_vpred, lat_numel,
                                  ctx_.stream_compute());
         } else {
-          run_dit_pass(sigma, d_txt_neg, neg_txtlen, d_pos_ids_neg, d_vuncond);
+          run_dit_pass(sigma_model, d_txt_neg, neg_txtlen, d_pos_ids_neg, d_vuncond);
           // v = uncond + cfg_scale * (cond - uncond)
           cuda::launch_axpby_f32(req.cfg_scale, d_vpred, 1.0f - req.cfg_scale, d_vuncond, d_vpred,
                                  lat_numel, ctx_.stream_compute());

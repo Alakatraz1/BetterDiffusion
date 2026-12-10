@@ -1465,6 +1465,20 @@ void DecodeWan21VaeLatents(cuda::CudaContext& ctx_, core::VramArena& vram_,
   }
 }
 
+__global__ void PadBottomRight1NchwF16Kernel(const __half* __restrict__ in, __half* __restrict__ out,
+                                             int C, int H, int W) {
+  const int H1 = H + 1;
+  const int W1 = W + 1;
+  const int64_t total = static_cast<int64_t>(C) * H1 * W1;
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) return;
+  const int x = static_cast<int>(idx % W1);
+  const int64_t rem = idx / W1;
+  const int y = static_cast<int>(rem % H1);
+  const int c = static_cast<int>(rem / H1);
+  out[idx] = (y < H && x < W) ? in[(static_cast<int64_t>(c) * H + y) * W + x] : __float2half(0.0f);
+}
+
 void EncodeWan21VaeFrame(cuda::CudaContext& ctx, core::VramArena& vram,
                          core::PinnedHostArena& pinned, const std::string& vae_file,
                          const uint8_t* rgb8, int H, int W,
@@ -1497,41 +1511,54 @@ void EncodeWan21VaeFrame(cuda::CudaContext& ctx, core::VramArena& vram,
         cuda::FloatToFp16Bits((static_cast<float>(rgb8[i * 3 + 2]) / 127.5f) - 1.0f);
   }
 
-  __half* d_buf_a = vram.alloc_typed<__half>(static_cast<size_t>(96) * H * W, 256);
-  __half* d_buf_b = vram.alloc_typed<__half>(static_cast<size_t>(192) * H * W, 256);
-  __half* d_res = vram.alloc_typed<__half>(static_cast<size_t>(192) * H * W, 256);
-  __half* d_w_slice = vram.alloc_typed<__half>(static_cast<size_t>(384) * 384 * 9, 256);
-  __half* d_tmp = vram.alloc_typed<__half>(static_cast<size_t>(384) * 2 * H * W, 256);
-  BD_CUDA_CHECK(cudaMemcpyAsync(d_buf_a, h_rgb_f16.data(), h_rgb_f16.size() * sizeof(__half),
-                                cudaMemcpyHostToDevice, ctx.stream_compute()));
-  auto ec1 = LoadConv3dW(vae_store, "encoder.conv1.weight", "encoder.conv1.bias", vram, pinned, ctx);
-  RunCausalConv3dBlock(ec1, d_buf_a, 1, H, W, d_buf_b, d_w_slice, d_tmp, false, ctx.stream_compute());
+  // Strictly non-aliasing workspace buffers (~850 MB @ 1024x1024 with single_frame_fast=true)
+  const size_t max_elems =
+      std::max<size_t>(static_cast<size_t>(96) * H * W, static_cast<size_t>(384) * lat_h * lat_w);
+  const size_t max_pad_elems =
+      std::max<size_t>(static_cast<size_t>(96) * (H + 1) * (W + 1),
+                       static_cast<size_t>(384) * ((H / 4) + 1) * ((W / 4) + 1));
+  __half* d_cur = vram.alloc_typed<__half>(max_elems, 256);
+  __half* d_res = vram.alloc_typed<__half>(max_elems, 256);
+  __half* d_s1 = vram.alloc_typed<__half>(max_elems, 256);
+  __half* d_s2 = vram.alloc_typed<__half>(max_elems, 256);
+  __half* d_pad = vram.alloc_typed<__half>(max_pad_elems, 256);
+  __half* d_attn_tmp = vram.alloc_typed<__half>(static_cast<size_t>(1152) * lat_h * lat_w, 256);
+
+  UploadPinnedBytesAsync(pinned, d_s1, h_rgb_f16.data(), h_rgb_f16.size() * sizeof(__half),
+                         ctx.stream_compute());
+  auto ec1 = LoadConv3dW(vae_store, "encoder.conv1.weight", "encoder.conv1.bias", vram, pinned, ctx,
+                         /*single_frame_fast=*/true);
+  RunCausalConv3dBlock(ec1, d_s1, 1, H, W, d_cur, nullptr, nullptr, false, ctx.stream_compute());
+
   auto enc_res = [&](const std::string& p, int cur_h, int cur_w) {
     WanResBlock3dWeights rb;
     rb.n0_g = UploadVecFp32Arena(vram, pinned, ctx, vae_store.find(p + ".residual.0.gamma"));
-    rb.c0 = LoadConv3dW(vae_store, p + ".residual.2.weight", p + ".residual.2.bias", vram, pinned, ctx);
+    rb.c0 = LoadConv3dW(vae_store, p + ".residual.2.weight", p + ".residual.2.bias", vram, pinned,
+                        ctx, /*single_frame_fast=*/true);
     rb.n1_g = UploadVecFp32Arena(vram, pinned, ctx, vae_store.find(p + ".residual.3.gamma"));
-    rb.c1 = LoadConv3dW(vae_store, p + ".residual.6.weight", p + ".residual.6.bias", vram, pinned, ctx);
+    rb.c1 = LoadConv3dW(vae_store, p + ".residual.6.weight", p + ".residual.6.bias", vram, pinned,
+                        ctx, /*single_frame_fast=*/true);
     if (vae_store.find(p + ".shortcut.weight") != nullptr) {
       rb.has_skip = true;
-      rb.skip = LoadConv3dW(vae_store, p + ".shortcut.weight", p + ".shortcut.bias", vram, pinned, ctx);
+      rb.skip = LoadConv3dW(vae_store, p + ".shortcut.weight", p + ".shortcut.bias", vram, pinned,
+                            ctx, /*single_frame_fast=*/true);
     }
-    RunWanResBlock3d(rb, d_buf_b, 1, cur_h, cur_w, d_res, d_buf_a, d_buf_b, d_w_slice, d_tmp,
+    RunWanResBlock3d(rb, d_cur, 1, cur_h, cur_w, d_res, d_s1, d_s2, nullptr, nullptr,
                      ctx.stream_compute());
-    BD_CUDA_CHECK(cudaMemcpyAsync(
-        d_buf_b, d_res, static_cast<size_t>(rb.c1.c_out) * cur_h * cur_w * sizeof(__half),
-        cudaMemcpyDeviceToDevice, ctx.stream_compute()));
+    std::swap(d_cur, d_res);
   };
   auto enc_down2 = [&](const std::string& p, int cur_h, int cur_w) {
-    auto rc = LoadConv3dW(vae_store, p + ".resample.1.weight", p + ".resample.1.bias", vram, pinned, ctx);
-    cuda::launch_conv2d_nchw_f16(d_buf_b, rc.d_w, rc.w->dtype, rc.d_b,
+    auto rc = LoadConv3dW(vae_store, p + ".resample.1.weight", p + ".resample.1.bias", vram, pinned,
+                          ctx, /*single_frame_fast=*/false);
+    const int64_t pad_n = static_cast<int64_t>(rc.c_in) * (cur_h + 1) * (cur_w + 1);
+    PadBottomRight1NchwF16Kernel<<<static_cast<int>((pad_n + 255) / 256), 256, 0,
+                                   ctx.stream_compute()>>>(d_cur, d_pad, rc.c_in, cur_h, cur_w);
+    BD_CUDA_CHECK(cudaGetLastError());
+    cuda::launch_conv2d_nchw_f16(d_pad, rc.d_w, rc.w->dtype, rc.d_b,
                                  rc.b ? rc.b->dtype : formats::WeightDType::F32, d_res, 1,
-                                 rc.c_in, cur_h, cur_w, rc.c_out, 3, 3, 2, 1,
+                                 rc.c_in, cur_h + 1, cur_w + 1, rc.c_out, 3, 3, 2, 0,
                                  ctx.stream_compute());
-    BD_CUDA_CHECK(cudaMemcpyAsync(
-        d_buf_b, d_res,
-        static_cast<size_t>(rc.c_out) * (cur_h / 2) * (cur_w / 2) * sizeof(__half),
-        cudaMemcpyDeviceToDevice, ctx.stream_compute()));
+    std::swap(d_cur, d_res);
   };
   enc_res("encoder.downsamples.0", H, W);
   enc_res("encoder.downsamples.1", H, W);
@@ -1549,25 +1576,27 @@ void EncodeWan21VaeFrame(cuda::CudaContext& ctx, core::VramArena& vram,
     float* ng = UploadVecFp32Arena(vram, pinned, ctx, vae_store.find("encoder.middle.1.norm.gamma"));
     auto qkv = LoadConv3dW(vae_store, "encoder.middle.1.to_qkv.weight", "encoder.middle.1.to_qkv.bias", vram, pinned, ctx);
     auto prj = LoadConv3dW(vae_store, "encoder.middle.1.proj.weight", "encoder.middle.1.proj.bias", vram, pinned, ctx);
-    cuda::launch_channel_rmsnorm_3d_f16(d_buf_b, ng, nullptr, d_buf_a, 384, lat_h * lat_w, 1e-12f, ctx.stream_compute());
-    cuda::launch_conv2d_nchw_f16(d_buf_a, qkv.d_w, qkv.w->dtype, qkv.d_b, qkv.b->dtype, d_tmp, 1, 384, lat_h, lat_w, 1152, 1, 1, 1, 0, ctx.stream_compute());
-    cuda::launch_wan_vae_mid_attn_f16(d_tmp, d_buf_a, 384, 1, lat_h * lat_w, ctx.stream_compute());
-    cuda::launch_conv2d_nchw_f16(d_buf_a, prj.d_w, prj.w->dtype, prj.d_b, prj.b->dtype, d_res, 1, 384, lat_h, lat_w, 384, 1, 1, 1, 0, ctx.stream_compute());
-    cuda::launch_residual_add_f16(d_buf_b, d_res, d_buf_b, static_cast<int64_t>(384) * lat_h * lat_w, ctx.stream_compute());
+    cuda::launch_channel_rmsnorm_3d_f16(d_cur, ng, nullptr, d_s1, 384, lat_h * lat_w, 1e-12f, ctx.stream_compute());
+    cuda::launch_conv2d_nchw_f16(d_s1, qkv.d_w, qkv.w->dtype, qkv.d_b, qkv.b->dtype, d_attn_tmp, 1, 384, lat_h, lat_w, 1152, 1, 1, 1, 0, ctx.stream_compute());
+    cuda::launch_wan_vae_mid_attn_f16(d_attn_tmp, d_s1, 384, 1, lat_h * lat_w, ctx.stream_compute());
+    cuda::launch_conv2d_nchw_f16(d_s1, prj.d_w, prj.w->dtype, prj.d_b, prj.b->dtype, d_res, 1, 384, lat_h, lat_w, 384, 1, 1, 1, 0, ctx.stream_compute());
+    cuda::launch_residual_add_f16(d_cur, d_res, d_cur, static_cast<int64_t>(384) * lat_h * lat_w, ctx.stream_compute());
   }
   enc_res("encoder.middle.2", lat_h, lat_w);
   {
     float* hg = UploadVecFp32Arena(vram, pinned, ctx, vae_store.find("encoder.head.0.gamma"));
-    auto hc = LoadConv3dW(vae_store, "encoder.head.2.weight", "encoder.head.2.bias", vram, pinned, ctx);
-    cuda::launch_channel_rmsnorm_3d_f16(d_buf_b, hg, nullptr, d_buf_a, 384, lat_h * lat_w, 1e-12f, ctx.stream_compute());
-    cuda::launch_silu_f16(d_buf_a, d_buf_a, static_cast<int64_t>(384) * lat_h * lat_w, ctx.stream_compute());
-    RunCausalConv3dBlock(hc, d_buf_a, 1, lat_h, lat_w, d_res, d_w_slice, d_tmp, false, ctx.stream_compute());
-    auto q1 = LoadConv3dW(vae_store, "conv1.weight", "conv1.bias", vram, pinned, ctx);
-    RunCausalConv3dBlock(q1, d_res, 1, lat_h, lat_w, d_buf_a, d_w_slice, d_tmp, false, ctx.stream_compute());
+    auto hc = LoadConv3dW(vae_store, "encoder.head.2.weight", "encoder.head.2.bias", vram, pinned,
+                          ctx, /*single_frame_fast=*/true);
+    cuda::launch_channel_rmsnorm_3d_f16(d_cur, hg, nullptr, d_s1, 384, lat_h * lat_w, 1e-12f, ctx.stream_compute());
+    cuda::launch_silu_f16(d_s1, d_s1, static_cast<int64_t>(384) * lat_h * lat_w, ctx.stream_compute());
+    RunCausalConv3dBlock(hc, d_s1, 1, lat_h, lat_w, d_res, nullptr, nullptr, false, ctx.stream_compute());
+    auto q1 = LoadConv3dW(vae_store, "conv1.weight", "conv1.bias", vram, pinned, ctx,
+                          /*single_frame_fast=*/true);
+    RunCausalConv3dBlock(q1, d_res, 1, lat_h, lat_w, d_cur, nullptr, nullptr, false, ctx.stream_compute());
   }
   const size_t lat_hw = static_cast<size_t>(lat_h) * lat_w;
   std::vector<uint16_t> mu16(16 * lat_hw);
-  BD_CUDA_CHECK(cudaMemcpyAsync(mu16.data(), d_buf_a, mu16.size() * sizeof(__half),
+  BD_CUDA_CHECK(cudaMemcpyAsync(mu16.data(), d_cur, mu16.size() * sizeof(__half),
                                 cudaMemcpyDeviceToHost, ctx.stream_compute()));
   BD_CUDA_CHECK(cudaStreamSynchronize(ctx.stream_compute()));
   for (int c = 0; c < 16; ++c) {

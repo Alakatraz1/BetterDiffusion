@@ -21,6 +21,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <iostream>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -394,6 +395,52 @@ float ShiftFactorForArch(formats::ModelArch a) noexcept {
   }
 }
 
+std::string ExpectedVaeKindForArch(formats::ModelArch a) noexcept {
+  switch (a) {
+    case formats::ModelArch::WAN_2_1:
+    case formats::ModelArch::KREA_2: return "wan-3d-16ch";
+    case formats::ModelArch::FLUX_1:
+    case formats::ModelArch::FLUX_2:
+    case formats::ModelArch::CHROMA:
+    case formats::ModelArch::SD3_5:
+    case formats::ModelArch::QWEN_IMAGE: return "flux-16ch";
+    default: return "kl-4ch";
+  }
+}
+
+void SanitizeCompanionsForArch(GenerationRequest& req, formats::ModelArch a) {
+  auto check_and_clear = [&](std::string& path, formats::ModelArch expected_arch,
+                             const std::string& expected_kind) {
+    if (path.empty()) return;
+    try {
+      const auto mi = formats::ModelInspector::inspect_file(path);
+      const std::string actual =
+          (expected_arch == formats::ModelArch::COMPONENT_VAE) ? mi.vae_kind : mi.encoder_kind;
+      if (mi.arch != expected_arch ||
+          (!expected_kind.empty() && !actual.empty() && actual != expected_kind)) {
+        std::cerr << "[betterdiff] Ignoring incompatible companion '" << mi.filename << "' (got '"
+                  << actual << "', expected '" << expected_kind << "'); auto-resolving.\n";
+        path.clear();
+      }
+    } catch (...) {
+      path.clear();
+    }
+  };
+
+  check_and_clear(req.vae_path, formats::ModelArch::COMPONENT_VAE, ExpectedVaeKindForArch(a));
+  if (a == formats::ModelArch::WAN_2_1) {
+    check_and_clear(req.t5_path, formats::ModelArch::COMPONENT_T5, "umt5-xxl");
+  } else if (a == formats::ModelArch::FLUX_1 || a == formats::ModelArch::FLUX_2 ||
+             a == formats::ModelArch::CHROMA || a == formats::ModelArch::SD3_5) {
+    check_and_clear(req.t5_path, formats::ModelArch::COMPONENT_T5, "t5-xxl");
+  }
+  if (a == formats::ModelArch::KREA_2) {
+    check_and_clear(req.qwen_vl_path, formats::ModelArch::COMPONENT_QWEN_VL, "qwen3-4b");
+  } else if (a == formats::ModelArch::QWEN_IMAGE) {
+    check_and_clear(req.qwen_vl_path, formats::ModelArch::COMPONENT_QWEN_VL, "qwen2.5-vl");
+  }
+}
+
 __global__ void PadBottomRight1NchwF32Kernel(const float* __restrict__ in, float* __restrict__ out,
                                              int C, int H, int W) {
   const int H1 = H + 1;
@@ -474,6 +521,7 @@ GenerationResult PipelineBase::execute(formats::ModelTensorStore& store,
   eff_req.width = res.width;
   eff_req.height = res.height;
   eff_req.seed = seed;
+  SanitizeCompanionsForArch(eff_req, arch());
 
   // Load init image / mask from disk if paths were specified
   if (eff_req.init_image_rgb8.empty() && !eff_req.init_image_path.empty()) {
@@ -562,14 +610,15 @@ GenerationResult PipelineBase::execute(formats::ModelTensorStore& store,
         const float sc = ScaleFactorForArch(arch());
         const float sh = ShiftFactorForArch(arch());
         std::string vae_file = eff_req.vae_path;
-        if (vae_file.empty() &&
-            (arch() == formats::ModelArch::FLUX_1 || arch() == formats::ModelArch::FLUX_2 ||
-             arch() == formats::ModelArch::CHROMA ||
-             (arch() == formats::ModelArch::SD3_5 &&
-              store.find("first_stage_model.encoder.conv_in.weight") == nullptr &&
-              store.find("encoder.conv_in.weight") == nullptr))) {
+        const bool store_has_kl_enc =
+            (store.find("first_stage_model.encoder.conv_in.weight") != nullptr ||
+             store.find("vae.encoder.conv_in.weight") != nullptr ||
+             store.find("encoder.conv_in.weight") != nullptr);
+        if (vae_file.empty() && !store_has_kl_enc) {
+          const std::string exp_kind = ExpectedVaeKindForArch(arch());
+          const std::string hint = (exp_kind == "flux-16ch") ? "ae" : "";
           vae_file = FindCompanionBySubtype("", eff_req.model_path,
-                                            formats::ModelArch::COMPONENT_VAE, "flux-16ch", "ae");
+                                            formats::ModelArch::COMPONENT_VAE, exp_kind, hint);
         }
         if (!vae_file.empty()) {
           formats::ModelTensorStore ext_vae;
@@ -578,9 +627,12 @@ GenerationResult PipelineBase::execute(formats::ModelTensorStore& store,
                                      res.height, sc, sh, cond.init_latents_fp32, enc_c, enc_h,
                                      enc_w);
           ext_vae.close_all();
-        } else {
+        } else if (store_has_kl_enc) {
           execute_kl_vae_encoder_gpu(store, eff_req.init_image_rgb8.data(), res.width, res.height,
                                      sc, sh, cond.init_latents_fp32, enc_c, enc_h, enc_w);
+        } else {
+          throw std::runtime_error("No compatible " + ExpectedVaeKindForArch(arch()) +
+                                   " VAE found in models/vae/ for img2img/upscale");
         }
       }
     }
@@ -2290,8 +2342,8 @@ float PipelineBase::apply_detail_daemon_sigma(float sigma_next, float step_frac,
   const float span = std::max(1e-4f, end - start);
   const float t = (step_frac - start) / span;
   const float bell = std::sin(3.14159265358979323846f * std::clamp(t, 0.0f, 1.0f));
-  const float shift = std::clamp(amount * 0.18f * bell, -0.25f, 0.25f);
-  return std::max(1e-6f, sigma_next * (1.0f - shift));
+  const float shift = std::clamp(amount * 0.10f * bell, -0.15f, 0.15f);
+  return std::max(1e-5f, sigma_next * (1.0f - shift));
 }
 
 std::vector<float> PipelineBase::build_ztsnr_sigmas(int steps,

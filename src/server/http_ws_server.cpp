@@ -1016,6 +1016,23 @@ std::string HttpWsServer::handle_post_upscale_json(const std::string& body, bool
       http_status_out = 500;
       return std::string("{\"error\":\"") + JsonEscape(e.what()) + "\"}";
     }
+    if (loaded_inspection_.arch == formats::ModelArch::SD1_5 ||
+        loaded_inspection_.arch == formats::ModelArch::SDXL) {
+      if (sampler_str.empty() || bg.sampler == pipelines::SamplerType::FLOWMATCH_EULER) {
+        bg.sampler = pipelines::SamplerType::DPMPP_2M_KARRAS;
+      }
+      if (loaded_inspection_.arch == formats::ModelArch::SDXL &&
+          body.find("\"clip_skip\"") == std::string::npos) {
+        bg.clip_skip = 2;
+      }
+    } else if (loaded_inspection_.arch == formats::ModelArch::KREA_2 ||
+               loaded_inspection_.arch == formats::ModelArch::CHROMA ||
+               loaded_inspection_.arch == formats::ModelArch::FLUX_1 ||
+               loaded_inspection_.arch == formats::ModelArch::FLUX_2 ||
+               loaded_inspection_.arch == formats::ModelArch::SD3_5 ||
+               loaded_inspection_.arch == formats::ModelArch::QWEN_IMAGE) {
+      bg.sampler = pipelines::SamplerType::FLOWMATCH_EULER;
+    }
     diff_ptr = &model_store_;
     lora_ptr = loaded_lora_path_.empty() ? nullptr : &lora_store_;
   }

@@ -378,14 +378,22 @@ void FluxPipeline::run_stage2_denoise(formats::ModelTensorStore& store,
   }
 
   // Initial FlowMatch noise x_0 ~ N(0, I) or img2img blend
-  const std::vector<float> sigmas = build_flowmatch_sigmas(req.steps, img_tokens, true);
-  int start_step = 0;
+  int steps = std::max(1, req.steps);
+  std::vector<float> sigmas = build_flowmatch_sigmas(steps, img_tokens, true);
+  const int start_step = 0;
   const bool has_init_lat = (cond.init_latents_fp32.size() == lat_numel);
   if (has_init_lat) {
     const float eff_den = std::clamp(req.denoise_strength, 0.05f, 1.0f);
-    start_step = std::clamp(
-        static_cast<int>(std::round((1.0f - eff_den) * static_cast<float>(req.steps))), 0,
-        std::max(0, req.steps - 1));
+    const float mid_s = sigmas[steps / 2];
+    const float exp_shift = (mid_s > 1e-4f && mid_s < 0.9999f) ? (mid_s / (1.0f - mid_s)) : 1.0f;
+    steps = std::max(3, static_cast<int>(std::round(static_cast<float>(steps) * eff_den)));
+    const float u_start = eff_den / (exp_shift - (exp_shift - 1.0f) * eff_den);
+    sigmas.assign(static_cast<size_t>(steps) + 1, 0.0f);
+    for (int s = 0; s < steps; ++s) {
+      const float u = u_start * (1.0f - static_cast<float>(s) / static_cast<float>(steps));
+      sigmas[s] = (u <= 0.0f) ? 0.0f : (exp_shift / (exp_shift + (1.0f / u - 1.0f)));
+    }
+    sigmas[steps] = 0.0f;
   }
   std::vector<float> init_noise(lat_numel);
   fill_deterministic_randn(init_noise, req.seed);
@@ -405,11 +413,11 @@ void FluxPipeline::run_stage2_denoise(formats::ModelTensorStore& store,
 
   TeaCache teacache(req.teacache_thresh);
   teacache.configure(req.enable_teacache, req.teacache_thresh);
-  teacache.reset(req.steps, lat_numel, vram_);
+  teacache.reset(steps, lat_numel, vram_);
 
   const size_t step_mark = vram_.mark();
 
-  for (int step = start_step; step < req.steps; ++step) {
+  for (int step = start_step; step < steps; ++step) {
     if (core::LifecycleManager::instance().is_abort_requested()) {
       break;
     }
@@ -417,18 +425,18 @@ void FluxPipeline::run_stage2_denoise(formats::ModelTensorStore& store,
     vram_.rollback(step_mark);
 
     const float sigma = sigmas[step];
-    const float raw_sigma_next = sigmas[step + 1];
+    const float sigma_next = sigmas[step + 1];
     const float step_frac = static_cast<float>(step - start_step) /
-                            static_cast<float>(std::max(1, req.steps - start_step));
-    const float sigma_next = (raw_sigma_next > 0.0f && req.detail_daemon_amount > 1e-4f)
-                                 ? apply_detail_daemon_sigma(raw_sigma_next, step_frac,
-                                                             req.detail_daemon_amount,
-                                                             req.detail_daemon_start,
-                                                             req.detail_daemon_end)
-                                 : raw_sigma_next;
+                            static_cast<float>(std::max(1, steps - start_step));
+    const float sigma_model = (sigma > 0.0f && req.detail_daemon_amount > 1e-4f)
+                                  ? apply_detail_daemon_sigma(sigma, step_frac,
+                                                              req.detail_daemon_amount,
+                                                              req.detail_daemon_start,
+                                                              req.detail_daemon_end)
+                                  : sigma;
 
     // Compute conditioning vector `vec [1, D]` = time_in(t*1000) + vector_in(clip_pool) + guidance_in(cfg*1000)
-    float t_scaled = sigma * 1000.0f;
+    float t_scaled = sigma_model * 1000.0f;
     float* d_t_scalar = vram_.alloc_typed<float>(1, 256);
     UploadPinnedBytesAsync(pinned_, d_t_scalar, &t_scaled, sizeof(float), ctx_.stream_compute());
     float* d_sin256 = vram_.alloc_typed<float>(256, 256);
@@ -804,10 +812,10 @@ void FluxPipeline::run_stage2_denoise(formats::ModelTensorStore& store,
     if (progress_cb) {
       StepProgress prog;
       prog.step = step - start_step + 1;
-      prog.total_steps = std::max(1, req.steps - start_step);
+      prog.total_steps = std::max(1, steps - start_step);
       prog.iterations_per_sec = (step_ms > 0.0) ? (1000.0 / step_ms) : 0.0;
       prog.teacache_skipped = skipped;
-      if (req.live_preview && ((step + 1) % 2 == 0 || step + 1 == req.steps)) {
+      if (req.live_preview && ((step + 1) % 2 == 0 || step + 1 == steps)) {
         emit_live_preview(d_denoised_est, lat_c, lat_h, lat_w, true, prog);
       }
       progress_cb(prog);

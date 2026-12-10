@@ -848,18 +848,18 @@ void SdxlSd15Pipeline::run_stage2_denoise(formats::ModelTensorStore& store,
     vram_.rollback(step_scratch_mark);
 
     const float sigma = sigmas[step];
-    const float raw_sigma_next = sigmas[step + 1];
+    const float sigma_next = sigmas[step + 1];
     const float step_frac = static_cast<float>(step - start_step) /
                             static_cast<float>(std::max(1, req.steps - start_step));
-    const float sigma_next = (raw_sigma_next > 0.0f && req.detail_daemon_amount > 1e-4f)
-                                 ? apply_detail_daemon_sigma(raw_sigma_next, step_frac,
-                                                             req.detail_daemon_amount,
-                                                             req.detail_daemon_start,
-                                                             req.detail_daemon_end)
-                                 : raw_sigma_next;
+    const float sigma_model = (sigma > 0.0f && req.detail_daemon_amount > 1e-4f)
+                                  ? apply_detail_daemon_sigma(sigma, step_frac,
+                                                              req.detail_daemon_amount,
+                                                              req.detail_daemon_start,
+                                                              req.detail_daemon_end)
+                                  : sigma;
     const float c_in = 1.0f / std::sqrt(sigma * sigma + 1.0f);
     const float t_val = (!explicit_timesteps.empty()) ? explicit_timesteps[step]
-                                                      : sigma_to_ddpm_timestep(sigma);
+                                                      : sigma_to_ddpm_timestep(sigma_model);
     const bool use_cfg_zero =
         do_cfg && req.cfg_zero_last_steps && (step >= (req.steps * 3) / 4);
     const int cur_B = use_cfg_zero ? 1 : B;
