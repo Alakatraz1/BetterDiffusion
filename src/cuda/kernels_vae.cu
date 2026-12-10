@@ -87,6 +87,9 @@ __device__ __forceinline__ float ReadConvBias(const void* bias, formats::WeightD
     memcpy(&v, &bits, 4);
     return v;
   }
+  if (dt == formats::WeightDType::FP8_E4M3) {
+    return DecodeConvFp8Byte(static_cast<const uint8_t*>(bias)[oc]);
+  }
   return static_cast<const float*>(bias)[oc];
 }
 

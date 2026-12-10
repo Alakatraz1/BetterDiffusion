@@ -263,6 +263,9 @@ __device__ __forceinline__ float ReadBiasElem(const void* d_bias, formats::Weigh
   if (bias_dtype == formats::WeightDType::BF16) {
     return DecodeBf16Bits(static_cast<const uint16_t*>(d_bias)[n]);
   }
+  if (bias_dtype == formats::WeightDType::FP8_E4M3) {
+    return DecodeFp8E4M3Byte(static_cast<const uint8_t*>(d_bias)[n]);
+  }
   return static_cast<const float*>(d_bias)[n];
 }
 

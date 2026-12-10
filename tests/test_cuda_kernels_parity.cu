@@ -1129,6 +1129,56 @@ int main() {
       const float err_attn = MaxAbsErr(a_ref, a_gpu);
       std::cout << "[Parity] Wan Tiled Mid-Attn (C=384) max_abs_err = " << err_attn << "\n";
       BD_VERIFY(err_attn < 5e-3f, "Wan Tiled Mid-Attn exceeded tolerance");
+
+      // FP8_E4M3 GEMM with FP8_E4M3 bias parity vs CPU FP64
+      const int BM = 4, BN = 64, BK = 64;
+      std::vector<uint16_t> a16(BM * BK);
+      std::vector<uint8_t> b8(BN * BK);
+      std::vector<uint8_t> bias8(BN);
+      for (auto& v : a16) v = betterdiff::cuda::FloatToFp16Bits(dist(rng) * 0.25f);
+      for (size_t i = 0; i < b8.size(); ++i) {
+        uint8_t code = static_cast<uint8_t>(0x18u + (i % 48u));
+        if ((i & 1u) != 0u) code |= 0x80u;
+        b8[i] = code;
+      }
+      for (int n = 0; n < BN; ++n) {
+        uint8_t code = static_cast<uint8_t>(0x18u + (n % 44u));
+        if ((n & 1) != 0) code |= 0x80u;
+        bias8[n] = code;
+      }
+      std::vector<float> gemm_ref(BM * BN, 0.0f);
+      for (int m = 0; m < BM; ++m) {
+        for (int n = 0; n < BN; ++n) {
+          double acc = static_cast<double>(betterdiff::cuda::Fp8E4M3ToFloat(bias8[n]));
+          for (int k = 0; k < BK; ++k) {
+            acc += static_cast<double>(betterdiff::cuda::Fp16BitsToFloat(a16[m * BK + k])) *
+                   static_cast<double>(betterdiff::cuda::Fp8E4M3ToFloat(b8[n * BK + k]));
+          }
+          gemm_ref[m * BN + n] = static_cast<float>(acc);
+        }
+      }
+      __half* d_ga = vram.alloc_typed<__half>(a16.size(), 256);
+      uint8_t* d_gb = static_cast<uint8_t*>(vram.alloc(b8.size(), 256));
+      uint8_t* d_gbias = static_cast<uint8_t*>(vram.alloc(bias8.size(), 256));
+      __half* d_gc = vram.alloc_typed<__half>(BM * BN, 256);
+      BD_CUDA_CHECK(cudaMemcpyAsync(d_ga, a16.data(), a16.size() * 2, cudaMemcpyHostToDevice,
+                                    ctx.stream_compute()));
+      BD_CUDA_CHECK(cudaMemcpyAsync(d_gb, b8.data(), b8.size(), cudaMemcpyHostToDevice,
+                                    ctx.stream_compute()));
+      BD_CUDA_CHECK(cudaMemcpyAsync(d_gbias, bias8.data(), bias8.size(), cudaMemcpyHostToDevice,
+                                    ctx.stream_compute()));
+      betterdiff::cuda::launch_fused_quant_gemm_f16(
+          d_ga, d_gb, betterdiff::formats::WeightDType::FP8_E4M3, d_gbias,
+          betterdiff::formats::WeightDType::FP8_E4M3, d_gc, BM, BN, BK, ctx.stream_compute());
+      std::vector<uint16_t> gc16(BM * BN);
+      BD_CUDA_CHECK(cudaMemcpyAsync(gc16.data(), d_gc, gc16.size() * 2, cudaMemcpyDeviceToHost,
+                                    ctx.stream_compute()));
+      ctx.sync_compute();
+      std::vector<float> gc_gpu(BM * BN);
+      for (size_t i = 0; i < gc_gpu.size(); ++i) gc_gpu[i] = betterdiff::cuda::Fp16BitsToFloat(gc16[i]);
+      const float err_fp8_bias = MaxAbsErr(gemm_ref, gc_gpu);
+      std::cout << "[Parity] FP8_E4M3 GEMM + FP8_E4M3 bias max_abs_err = " << err_fp8_bias << "\n";
+      BD_VERIFY(err_fp8_bias < 1e-2f, "FP8_E4M3 bias GEMM exceeded tolerance");
     }
   }
 
