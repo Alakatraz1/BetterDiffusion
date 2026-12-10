@@ -6,6 +6,7 @@
 #include "betterdiff/cuda/kernels_quant.cuh"
 #include "betterdiff/cuda/kernels_vae.cuh"
 #include "betterdiff/cuda/kernels_vae3d.cuh"
+#include "betterdiff/cuda/kernels_upscale.cuh"
 #include "betterdiff/pipelines/pipeline_base.hpp"
 
 #include <algorithm>
@@ -1179,6 +1180,169 @@ int main() {
       const float err_fp8_bias = MaxAbsErr(gemm_ref, gc_gpu);
       std::cout << "[Parity] FP8_E4M3 GEMM + FP8_E4M3 bias max_abs_err = " << err_fp8_bias << "\n";
       BD_VERIFY(err_fp8_bias < 1e-2f, "FP8_E4M3 bias GEMM exceeded tolerance");
+    }
+
+    // =========================================================================
+    // 10. Upscale Kernels: Lanczos-3 Anti-Ringing, Haar DWT/IDWT + LF-Lock,
+    //     LSRNA Variance Map, PixelShuffle & SPAN SPAB Attention Parity
+    // =========================================================================
+    {
+      vram.reset_stage();
+
+      // 10A. Lanczos-3 Anti-Ringing invariant on a sharp step edge [20 -> 230]
+      const int sw = 16, sh = 16, dw = 32, dh = 32;
+      std::vector<uint8_t> h_step(sw * sh * 3, 20);
+      for (int y = 0; y < sh; ++y) {
+        for (int x = sw / 2; x < sw; ++x) {
+          h_step[(y * sw + x) * 3 + 0] = 230;
+          h_step[(y * sw + x) * 3 + 1] = 230;
+          h_step[(y * sw + x) * 3 + 2] = 230;
+        }
+      }
+      uint8_t* d_step_in = vram.alloc_typed<uint8_t>(h_step.size(), 256);
+      uint8_t* d_step_out = vram.alloc_typed<uint8_t>(dw * dh * 3, 256);
+      float* d_step_tmp = vram.alloc_typed<float>(sh * dw * 3, 256);
+      BD_CUDA_CHECK(cudaMemcpyAsync(d_step_in, h_step.data(), h_step.size(),
+                                    cudaMemcpyHostToDevice, ctx.stream_compute()));
+      betterdiff::cuda::launch_lanczos3_ar_rgb8(d_step_in, d_step_out, d_step_tmp, sw, sh, dw, dh,
+                                                true, ctx.stream_compute());
+      std::vector<uint8_t> h_step_out(dw * dh * 3);
+      BD_CUDA_CHECK(cudaMemcpyAsync(h_step_out.data(), d_step_out, h_step_out.size(),
+                                    cudaMemcpyDeviceToHost, ctx.stream_compute()));
+      ctx.sync_compute();
+      uint8_t mn_v = 255, mx_v = 0;
+      for (uint8_t v : h_step_out) {
+        mn_v = std::min(mn_v, v);
+        mx_v = std::max(mx_v, v);
+      }
+      std::cout << "[Parity] Lanczos-3 AR range on [20, 230] step = [" << int(mn_v) << ", "
+                << int(mx_v) << "]\n";
+      BD_VERIFY(mn_v >= 20 && mx_v <= 230, "Lanczos-3 anti-ringing overshot [20, 230]");
+
+      // 10B. 2D Haar DWT -> Blend -> IDWT exact reconstruction & LF-Lock invariant
+      const int WC = 3, WH = 16, WW = 16;
+      const int wnumel = WC * WH * WW;
+      const int bnumel = WC * (WH / 2) * (WW / 2);
+      std::vector<float> h_img(wnumel), h_ref_b(wnumel);
+      for (int i = 0; i < wnumel; ++i) {
+        h_img[i] = 0.5f + 0.35f * dist(rng);
+        h_ref_b[i] = 0.25f;
+      }
+      float* d_in = vram.alloc_typed<float>(wnumel, 256);
+      float* d_rec = vram.alloc_typed<float>(wnumel, 256);
+      float* d_ref_in = vram.alloc_typed<float>(wnumel, 256);
+      float* d_ll = vram.alloc_typed<float>(bnumel, 256);
+      float* d_lh = vram.alloc_typed<float>(bnumel, 256);
+      float* d_hl = vram.alloc_typed<float>(bnumel, 256);
+      float* d_hh = vram.alloc_typed<float>(bnumel, 256);
+      float* d_rll = vram.alloc_typed<float>(bnumel, 256);
+      float* d_rlh = vram.alloc_typed<float>(bnumel, 256);
+      float* d_rhl = vram.alloc_typed<float>(bnumel, 256);
+      float* d_rhh = vram.alloc_typed<float>(bnumel, 256);
+      BD_CUDA_CHECK(cudaMemcpyAsync(d_in, h_img.data(), wnumel * sizeof(float),
+                                    cudaMemcpyHostToDevice, ctx.stream_compute()));
+      BD_CUDA_CHECK(cudaMemcpyAsync(d_ref_in, h_ref_b.data(), wnumel * sizeof(float),
+                                    cudaMemcpyHostToDevice, ctx.stream_compute()));
+      betterdiff::cuda::launch_haar_dwt2d_f32(d_in, d_ll, d_lh, d_hl, d_hh, WC, WH, WW,
+                                              ctx.stream_compute());
+      betterdiff::cuda::launch_haar_idwt2d_f32(d_ll, d_lh, d_hl, d_hh, d_rec, WC, WH, WW,
+                                               ctx.stream_compute());
+      std::vector<float> h_rec(wnumel);
+      BD_CUDA_CHECK(cudaMemcpyAsync(h_rec.data(), d_rec, wnumel * sizeof(float),
+                                    cudaMemcpyDeviceToHost, ctx.stream_compute()));
+      ctx.sync_compute();
+      const float err_haar = MaxAbsErr(h_img, h_rec);
+      std::cout << "[Parity] Haar DWT->IDWT roundtrip max_abs_err = " << err_haar << "\n";
+      BD_VERIFY(err_haar < 1e-5f, "Haar DWT->IDWT roundtrip exceeded 1e-5");
+
+      betterdiff::cuda::launch_haar_dwt2d_f32(d_ref_in, d_rll, d_rlh, d_rhl, d_rhh, WC, WH, WW,
+                                              ctx.stream_compute());
+      betterdiff::cuda::launch_wavelet_blend_f32(d_rll, d_ll, d_lh, d_hl, d_hh, bnumel, 1.0f, 1.0f,
+                                                 ctx.stream_compute());
+      std::vector<float> h_ll(bnumel);
+      BD_CUDA_CHECK(cudaMemcpyAsync(h_ll.data(), d_ll, bnumel * sizeof(float),
+                                    cudaMemcpyDeviceToHost, ctx.stream_compute()));
+      ctx.sync_compute();
+      // Orthonormal Haar of constant 0.25 is 0.50 on 2x2 patch
+      for (float v : h_ll) BD_VERIFY(std::fabs(v - 0.5f) < 1e-5f, "Wavelet LF lock failed");
+
+      // 10C. LSRNA variance map: flat region gets higher noise multiplier than sharp step edge
+      const int rw = 64, rh = 32;
+      std::vector<uint8_t> h_rna_img(rw * rh * 3, 128);
+      for (int y = 0; y < rh; ++y) {
+        for (int x = rw / 2; x < rw; ++x) {
+          uint8_t val = ((x & 1) ^ (y & 1)) ? 255 : 0;
+          h_rna_img[(y * rw + x) * 3 + 0] = val;
+          h_rna_img[(y * rw + x) * 3 + 1] = val;
+          h_rna_img[(y * rw + x) * 3 + 2] = val;
+        }
+      }
+      uint8_t* d_rna_img = vram.alloc_typed<uint8_t>(h_rna_img.size(), 256);
+      float* d_rna_map = vram.alloc_typed<float>((rw / 8) * (rh / 8), 256);
+      BD_CUDA_CHECK(cudaMemcpyAsync(d_rna_img, h_rna_img.data(), h_rna_img.size(),
+                                    cudaMemcpyHostToDevice, ctx.stream_compute()));
+      betterdiff::cuda::launch_rna_variance_map_f32(d_rna_img, d_rna_map, rw, rh, rw / 8, rh / 8,
+                                                    0.8f, ctx.stream_compute());
+      std::vector<float> h_rna_map((rw / 8) * (rh / 8));
+      BD_CUDA_CHECK(cudaMemcpyAsync(h_rna_map.data(), d_rna_map,
+                                    h_rna_map.size() * sizeof(float), cudaMemcpyDeviceToHost,
+                                    ctx.stream_compute()));
+      ctx.sync_compute();
+      const float flat_scale = h_rna_map[0];
+      const float edge_scale = h_rna_map[(rw / 8) - 1];
+      std::cout << "[Parity] LSRNA flat vs edge scale = " << flat_scale << " vs " << edge_scale
+                << "\n";
+      BD_VERIFY(flat_scale > edge_scale + 0.2f, "LSRNA should boost flat regions over edges");
+
+      // 10D. PixelShuffle 2x & SPAN SPAB attention parity vs CPU FP64
+      const int PSC = 3, PSH = 4, PSW = 4, PSR = 2;
+      const int ps_in_n = PSC * PSR * PSR * PSH * PSW;
+      const int ps_out_n = PSC * (PSH * PSR) * (PSW * PSR);
+      std::vector<uint16_t> ps_in16(ps_in_n), sp_f16(ps_in_n);
+      std::vector<float> ps_ref(ps_out_n), sp_ref(ps_in_n);
+      for (int i = 0; i < ps_in_n; ++i) {
+        float a = dist(rng) * 0.5f, b = dist(rng) * 0.5f;
+        ps_in16[i] = betterdiff::cuda::FloatToFp16Bits(a);
+        sp_f16[i] = betterdiff::cuda::FloatToFp16Bits(b);
+        double va = betterdiff::cuda::Fp16BitsToFloat(ps_in16[i]);
+        double vb = betterdiff::cuda::Fp16BitsToFloat(sp_f16[i]);
+        sp_ref[i] = static_cast<float>((va + vb) * (1.0 / (1.0 + std::exp(-vb)) - 0.5));
+      }
+      for (int oc = 0; oc < PSC; ++oc) {
+        for (int oh = 0; oh < PSH * PSR; ++oh) {
+          for (int ow = 0; ow < PSW * PSR; ++ow) {
+            int ih = oh / PSR, rh_i = oh % PSR, iw = ow / PSR, rw_i = ow % PSR;
+            int ic = (oc * PSR + rh_i) * PSR + rw_i;
+            ps_ref[(oc * (PSH * PSR) + oh) * (PSW * PSR) + ow] =
+                betterdiff::cuda::Fp16BitsToFloat(ps_in16[(ic * PSH + ih) * PSW + iw]);
+          }
+        }
+      }
+      __half* d_psin = vram.alloc_typed<__half>(ps_in_n, 256);
+      __half* d_psout = vram.alloc_typed<__half>(ps_out_n, 256);
+      __half* d_sp_f = vram.alloc_typed<__half>(ps_in_n, 256);
+      __half* d_sp_o = vram.alloc_typed<__half>(ps_in_n, 256);
+      BD_CUDA_CHECK(cudaMemcpyAsync(d_psin, ps_in16.data(), ps_in_n * 2, cudaMemcpyHostToDevice,
+                                    ctx.stream_compute()));
+      BD_CUDA_CHECK(cudaMemcpyAsync(d_sp_f, sp_f16.data(), ps_in_n * 2, cudaMemcpyHostToDevice,
+                                    ctx.stream_compute()));
+      betterdiff::cuda::launch_pixel_shuffle_f16(d_psin, d_psout, PSC, PSH, PSW, PSR,
+                                                 ctx.stream_compute());
+      betterdiff::cuda::launch_span_spab_attn_f16(d_psin, d_sp_f, d_sp_o, ps_in_n,
+                                                  ctx.stream_compute());
+      std::vector<uint16_t> ps_gpu16(ps_out_n), sp_gpu16(ps_in_n);
+      BD_CUDA_CHECK(cudaMemcpyAsync(ps_gpu16.data(), d_psout, ps_out_n * 2, cudaMemcpyDeviceToHost,
+                                    ctx.stream_compute()));
+      BD_CUDA_CHECK(cudaMemcpyAsync(sp_gpu16.data(), d_sp_o, ps_in_n * 2, cudaMemcpyDeviceToHost,
+                                    ctx.stream_compute()));
+      ctx.sync_compute();
+      std::vector<float> ps_gpu(ps_out_n), sp_gpu(ps_in_n);
+      for (int i = 0; i < ps_out_n; ++i) ps_gpu[i] = betterdiff::cuda::Fp16BitsToFloat(ps_gpu16[i]);
+      for (int i = 0; i < ps_in_n; ++i) sp_gpu[i] = betterdiff::cuda::Fp16BitsToFloat(sp_gpu16[i]);
+      BD_VERIFY(MaxAbsErr(ps_ref, ps_gpu) < 1e-4f, "PixelShuffle parity failed");
+      const float err_spab = MaxAbsErr(sp_ref, sp_gpu);
+      std::cout << "[Parity] PixelShuffle + SPAN SPAB max_abs_err = " << err_spab << "\n";
+      BD_VERIFY(err_spab < 5e-3f, "SPAN SPAB parity exceeded 5e-3");
     }
   }
 

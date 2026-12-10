@@ -454,9 +454,29 @@ void ChromaPipeline::run_stage2_denoise(formats::ModelTensorStore& store,
   adapters.finalize_vram(vram_, pinned_, ctx_.stream_compute());
   BD_CUDA_CHECK(cudaStreamSynchronize(ctx_.stream_compute()));
 
-  const size_t ws_reserve = std::max<size_t>(
-      256ULL * 1024ULL * 1024ULL,
-      static_cast<size_t>(joint_tokens) * (3 * D + single_mlp_dim) * 14ULL + 128ULL * 1024ULL * 1024ULL);
+  const int cdim = cond.context_dim > 0 ? cond.context_dim : 4096;
+  const bool use_cfg = (req.cfg_scale > 1.001f && !cond.uncond_context_fp16.empty());
+  auto align256 = [](size_t b) -> size_t { return (b + 255ULL) & ~255ULL; };
+  const size_t jt = static_cast<size_t>(joint_tokens);
+  const size_t tt = static_cast<size_t>(txt_tokens);
+  const size_t it = static_cast<size_t>(img_tokens);
+  size_t ws_reserve =
+      align256(jt * 3ULL * sizeof(int32_t)) +                                   // d_pos_ids
+      align256(tt * static_cast<size_t>(cdim) * sizeof(__half)) +                // d_t5_tmp
+      (use_cfg ? 2ULL : 1ULL) * align256(tt * D * sizeof(__half)) +              // d_txt_{cond,uncond}
+      (use_cfg ? 4ULL : 3ULL) * align256(lat_numel * sizeof(float)) +            // x_lat, vel, uncond, est
+      align256(static_cast<size_t>(kModCount) * D * sizeof(float)) +             // d_step_mods
+      2ULL * align256(static_cast<size_t>(head_dim) * sizeof(float)) +           // d_qn_f32, d_kn_f32
+      align256(it * patch_dim * sizeof(__half)) +                                // d_patches
+      align256(it * D * sizeof(__half)) +                                        // d_img
+      2ULL * align256(jt * D * sizeof(float)) +                                  // d_joint_f32, d_norm_f32
+      6ULL * align256(jt * D * sizeof(__half)) +                                 // q, k, v, attn, norm_buf, proj_out
+      align256(jt * (3ULL * D + single_mlp_dim) * sizeof(__half)) +              // d_qkv_wide
+      align256(jt * single_mlp_dim * sizeof(__half)) +                           // d_mlp_buf
+      24ULL * 1024ULL * 1024ULL;                                                 // TeaCache + margin
+  if (!adapters.empty()) {
+    ws_reserve += align256(jt * static_cast<size_t>(adapters.max_rank()) * sizeof(__half));
+  }
   streamer.prepare(ws_reserve, req.force_ping_pong, req.quant_mode);
 
   std::vector<int32_t> pos_ids(static_cast<size_t>(joint_tokens * 3), 0);
@@ -472,7 +492,6 @@ void ChromaPipeline::run_stage2_denoise(formats::ModelTensorStore& store,
                                                  ctx_.stream_compute());
 
   // Project positive (+ optional negative) T5 embeddings through txt_in ONCE!
-  const int cdim = cond.context_dim > 0 ? cond.context_dim : 4096;
   __half* d_t5_tmp = vram_.alloc_typed<__half>(static_cast<size_t>(txt_tokens) * cdim, 256);
   UploadPinnedBytesAsync(pinned_, d_t5_tmp, cond.cond_context_fp16.data(),
                          cond.cond_context_fp16.size() * sizeof(uint16_t), ctx_.stream_compute());
@@ -482,7 +501,6 @@ void ChromaPipeline::run_stage2_denoise(formats::ModelTensorStore& store,
       txt_in_b_ti ? txt_in_b_ti->dtype : formats::WeightDType::F32, d_txt_cond_base, txt_tokens, D,
       cdim, ctx_.stream_compute(), cuda::GemmActivation::NONE, false, txt_in_desc.weight_scale);
 
-  const bool use_cfg = (req.cfg_scale > 1.001f && !cond.uncond_context_fp16.empty());
   __half* d_txt_uncond_base = nullptr;
   if (use_cfg) {
     d_txt_uncond_base = vram_.alloc_typed<__half>(static_cast<size_t>(txt_tokens) * D, 256);
@@ -496,8 +514,26 @@ void ChromaPipeline::run_stage2_denoise(formats::ModelTensorStore& store,
         txt_in_desc.weight_scale);
   }
 
+  int start_step = 0;
+  const bool has_init_lat = (cond.init_latents_fp32.size() == lat_numel);
+  if (has_init_lat) {
+    const float eff_den = std::clamp(req.denoise_strength, 0.05f, 1.0f);
+    start_step = std::clamp(
+        static_cast<int>(std::round((1.0f - eff_den) * static_cast<float>(steps))), 0,
+        std::max(0, steps - 1));
+  }
+
   std::vector<float> init_noise(lat_numel);
   fill_deterministic_randn(init_noise, req.seed >= 0 ? req.seed : 42);
+  if (has_init_lat) {
+    const float s_start = sigmas[start_step];
+    const size_t lat_hw_rna = static_cast<size_t>(lat_h) * lat_w;
+    const bool has_rna = (req.rna_noise_scale_map.size() == lat_hw_rna);
+    for (size_t i = 0; i < lat_numel; ++i) {
+      const float rs = has_rna ? req.rna_noise_scale_map[i % lat_hw_rna] : 1.0f;
+      init_noise[i] = (1.0f - s_start) * cond.init_latents_fp32[i] + s_start * init_noise[i] * rs;
+    }
+  }
   float* d_x_lat = AllocAndUploadPinnedAsync(vram_, pinned_, init_noise.data(), lat_numel,
                                              ctx_.stream_compute());
   float* d_vel = vram_.alloc_typed<float>(lat_numel, 256);
@@ -510,9 +546,9 @@ void ChromaPipeline::run_stage2_denoise(formats::ModelTensorStore& store,
 
   __half* d_patches = vram_.alloc_typed<__half>(static_cast<size_t>(img_tokens) * patch_dim, 256);
   __half* d_img = vram_.alloc_typed<__half>(static_cast<size_t>(img_tokens) * D, 256);
-  float* d_img_f32 = vram_.alloc_typed<float>(static_cast<size_t>(img_tokens) * D, 256);
-  float* d_txt_f32 = vram_.alloc_typed<float>(static_cast<size_t>(txt_tokens) * D, 256);
   float* d_joint_f32 = vram_.alloc_typed<float>(static_cast<size_t>(joint_tokens) * D, 256);
+  float* d_txt_f32 = d_joint_f32;
+  float* d_img_f32 = d_joint_f32 + static_cast<size_t>(txt_tokens) * D;
   float* d_norm_f32 = vram_.alloc_typed<float>(static_cast<size_t>(joint_tokens) * D, 256);
   __half* d_joint_q = vram_.alloc_typed<__half>(static_cast<size_t>(joint_tokens) * D, 256);
   __half* d_joint_k = vram_.alloc_typed<__half>(static_cast<size_t>(joint_tokens) * D, 256);
@@ -699,12 +735,6 @@ void ChromaPipeline::run_stage2_denoise(formats::ModelTensorStore& store,
       streamer.release_block(static_cast<size_t>(bi));
     }
 
-    BD_CUDA_CHECK(cudaMemcpyAsync(d_joint_f32, d_txt_f32, static_cast<size_t>(txt_tokens) * D * sizeof(float),
-                                  cudaMemcpyDeviceToDevice, ctx_.stream_compute()));
-    BD_CUDA_CHECK(cudaMemcpyAsync(d_joint_f32 + static_cast<size_t>(txt_tokens) * D, d_img_f32,
-                                  static_cast<size_t>(img_tokens) * D * sizeof(float),
-                                  cudaMemcpyDeviceToDevice, ctx_.stream_compute()));
-
     for (int si = 0; si < n_single; ++si) {
       const size_t blk_idx = static_cast<size_t>(n_double + si);
       auto view = streamer.acquire_block(blk_idx);
@@ -792,11 +822,19 @@ void ChromaPipeline::run_stage2_denoise(formats::ModelTensorStore& store,
   teacache.configure(req.enable_teacache, req.teacache_thresh);
   teacache.reset(steps, lat_numel, vram_);
 
-  for (int step = 0; step < steps; ++step) {
+  for (int step = start_step; step < steps; ++step) {
     if (lm.is_abort_requested()) break;
     const auto t_step0 = std::chrono::steady_clock::now();
     const float sigma = sigmas[step];
-    const float sigma_next = sigmas[step + 1];
+    const float raw_sigma_next = sigmas[step + 1];
+    const float step_frac = static_cast<float>(step - start_step) /
+                            static_cast<float>(std::max(1, steps - start_step));
+    const float sigma_next = (raw_sigma_next > 0.0f && req.detail_daemon_amount > 1e-4f)
+                                 ? apply_detail_daemon_sigma(raw_sigma_next, step_frac,
+                                                             req.detail_daemon_amount,
+                                                             req.detail_daemon_start,
+                                                             req.detail_daemon_end)
+                                 : raw_sigma_next;
 
     UploadPinnedBytesAsync(pinned_, d_step_mods, step_mods_f32[step].data(),
                            static_cast<size_t>(kModCount) * D * sizeof(float),
@@ -833,8 +871,8 @@ void ChromaPipeline::run_stage2_denoise(formats::ModelTensorStore& store,
                            .count());
     if (progress_cb) {
       StepProgress prog;
-      prog.step = step + 1;
-      prog.total_steps = steps;
+      prog.step = step - start_step + 1;
+      prog.total_steps = std::max(1, steps - start_step);
       prog.iterations_per_sec = 1000.0 / step_ms;
       prog.teacache_skipped = skipped;
       if (req.live_preview && ((step + 1) % 2 == 0 || step + 1 == steps)) {

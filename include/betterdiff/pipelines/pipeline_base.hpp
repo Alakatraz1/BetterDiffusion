@@ -103,6 +103,12 @@ struct GenerationRequest {
   // Swappable Text Encoder / Prompt Conditioning Controls (Krea-2 / Qwen-Image)
   std::string system_prompt;
   bool raw_prompt = false;
+
+  // 2026 Detail-Injecting SR Controls (Detail Daemon + LSRNA spatial noise scaling)
+  float detail_daemon_amount = 0.0f;
+  float detail_daemon_start = 0.2f;
+  float detail_daemon_end = 0.85f;
+  std::vector<float> rna_noise_scale_map;  // Optional [lat_h * lat_w] per-cell multiplier
 };
 
 struct StepProgress {
@@ -184,6 +190,8 @@ class PipelineBase {
   void clear_prompt_cache() { prompt_cache_.clear(); }
 
   static std::vector<float> build_ztsnr_sigmas(int steps, std::vector<float>& timesteps_out);
+  static float apply_detail_daemon_sigma(float sigma_next, float step_frac, float amount,
+                                         float start = 0.2f, float end = 0.85f);
 
  protected:
   // Stage 1: Streams text encoder(s), writes embeddings to CachedConditioning in host RAM.

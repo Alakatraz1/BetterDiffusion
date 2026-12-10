@@ -148,6 +148,7 @@ set(BETTERDIFF_CORE_SOURCES
     src/cuda/kernels_norms_acts.cu
     src/cuda/kernels_vae.cu
     src/cuda/kernels_vae3d.cu
+    src/cuda/kernels_upscale.cu
     src/tokenizers/bpe_tokenizer.cpp
     src/tokenizers/spm_tokenizer.cpp
     src/pipelines/teacache.cu
@@ -159,6 +160,7 @@ set(BETTERDIFF_CORE_SOURCES
     src/pipelines/wan_pipeline.cu
     src/pipelines/krea2_pipeline.cu
     src/pipelines/chroma_pipeline.cu
+    src/pipelines/upscale_pipeline.cu
     src/server/png_encoder.cpp
     src/server/video_encoder.cpp
     src/server/http_ws_server.cpp)

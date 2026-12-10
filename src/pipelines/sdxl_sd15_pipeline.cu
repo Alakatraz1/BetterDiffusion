@@ -773,9 +773,12 @@ void SdxlSd15Pipeline::run_stage2_denoise(formats::ModelTensorStore& store,
   std::vector<float> init_noise(lat_numel);
   fill_deterministic_randn(init_noise, req.seed);
   const float s_start = sigmas[start_step];
+  const bool has_rna_map = (has_init_lat && req.rna_noise_scale_map.size() == static_cast<size_t>(lat_h * lat_w));
+  const int lat_hw_rna = lat_h * lat_w;
   std::vector<float> init_x(lat_numel);
   for (size_t i = 0; i < lat_numel; ++i) {
-    init_x[i] = (has_init_lat ? cond.init_latents_fp32[i] : 0.0f) + init_noise[i] * s_start;
+    const float rna_s = has_rna_map ? req.rna_noise_scale_map[i % static_cast<size_t>(lat_hw_rna)] : 1.0f;
+    init_x[i] = (has_init_lat ? cond.init_latents_fp32[i] : 0.0f) + init_noise[i] * rna_s * s_start;
   }
 
   float* d_x_lat = vram_.alloc_typed<float>(lat_numel, 256);
@@ -845,7 +848,15 @@ void SdxlSd15Pipeline::run_stage2_denoise(formats::ModelTensorStore& store,
     vram_.rollback(step_scratch_mark);
 
     const float sigma = sigmas[step];
-    const float sigma_next = sigmas[step + 1];
+    const float raw_sigma_next = sigmas[step + 1];
+    const float step_frac = static_cast<float>(step - start_step) /
+                            static_cast<float>(std::max(1, req.steps - start_step));
+    const float sigma_next = (raw_sigma_next > 0.0f && req.detail_daemon_amount > 1e-4f)
+                                 ? apply_detail_daemon_sigma(raw_sigma_next, step_frac,
+                                                             req.detail_daemon_amount,
+                                                             req.detail_daemon_start,
+                                                             req.detail_daemon_end)
+                                 : raw_sigma_next;
     const float c_in = 1.0f / std::sqrt(sigma * sigma + 1.0f);
     const float t_val = (!explicit_timesteps.empty()) ? explicit_timesteps[step]
                                                       : sigma_to_ddpm_timestep(sigma);

@@ -21,6 +21,8 @@ models/vae/*
 !models/vae/.gitkeep
 models/encoders/*
 !models/encoders/.gitkeep
+models/upscalers/*
+!models/upscalers/.gitkeep
 *.gguf
 *.safetensors
 *.ckpt

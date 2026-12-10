@@ -3,6 +3,7 @@
 #include "betterdiff/core/lifecycle.hpp"
 #include "betterdiff/core/telemetry.hpp"
 #include "betterdiff/core/thread_pool.hpp"
+#include "betterdiff/pipelines/upscale_pipeline.hpp"
 #include "betterdiff/server/png_encoder.hpp"
 #include "embedded_web_ui.hpp"
 
@@ -576,6 +577,42 @@ std::string HttpWsServer::handle_get_models_json(bool a1111_format) {
        << ",\"reason\":\"" << JsonEscape(u.unsupported_reason) << "\""
        << ",\"size_mb\":" << (u.file_size_bytes / (1024 * 1024)) << "}";
   }
+  ss << "],\"upscalers\":[";
+  {
+    std::vector<fs::path> up_files;
+    const fs::path base_dir =
+        cfg_.models_dir.empty() ? fs::path("models") : fs::path(cfg_.models_dir);
+    for (const fs::path& dir : {base_dir / "upscalers", base_dir / "ESRGAN"}) {
+      std::error_code ec;
+      if (fs::exists(dir, ec) && fs::is_directory(dir, ec)) {
+        for (const auto& entry : fs::directory_iterator(dir, ec)) {
+          if (!entry.is_regular_file()) continue;
+          auto ext = entry.path().extension().string();
+          std::transform(ext.begin(), ext.end(), ext.begin(),
+                         [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+          if (ext == ".safetensors") up_files.push_back(entry.path());
+        }
+      }
+    }
+    std::sort(up_files.begin(), up_files.end());
+    for (size_t i = 0; i < up_files.size(); ++i) {
+      if (i > 0) ss << ",";
+      std::string arch_tag = "NeuralSR";
+      uint64_t fsz = 0;
+      try {
+        fsz = fs::file_size(up_files[i]);
+        formats::ModelTensorStore st;
+        st.add_file(up_files[i].string());
+        arch_tag = pipelines::DetectUpscalerArchTag(st);
+        st.close_all();
+      } catch (...) {
+      }
+      ss << "{\"path\":\"" << JsonEscape(up_files[i].string()) << "\""
+         << ",\"filename\":\"" << JsonEscape(up_files[i].filename().string()) << "\""
+         << ",\"arch\":\"" << JsonEscape(arch_tag) << "\""
+         << ",\"size_mb\":" << (fsz / (1024 * 1024)) << "}";
+    }
+  }
   ss << "],\"defaults\":{"
      << "\"vae\":\"" << JsonEscape(cfg_.default_vae_path) << "\""
      << ",\"t5\":\"" << JsonEscape(cfg_.default_t5_path) << "\""
@@ -840,6 +877,220 @@ std::string HttpWsServer::handle_post_generate_json(const std::string& body, boo
   return out.str();
 }
 
+std::string HttpWsServer::handle_post_upscale_json(const std::string& body, bool a1111_format,
+                                                    int& http_status_out) {
+  core::LifecycleManager::instance().touch_activity();
+  std::lock_guard<std::mutex> lock(engine_mutex_);
+
+  std::string img_b64 = ExtractJsonString(body, "init_image", "");
+  if (img_b64.empty()) img_b64 = ExtractJsonString(body, "image", "");
+  if (img_b64.empty()) img_b64 = ExtractJsonString(body, "init_image_b64", "");
+  if (size_t b64_pos = img_b64.find(";base64,"); b64_pos != std::string::npos) {
+    img_b64 = img_b64.substr(b64_pos + 8);
+  } else if (size_t b64_pos2 = img_b64.find("base64,"); b64_pos2 != std::string::npos) {
+    img_b64 = img_b64.substr(b64_pos2 + 7);
+  }
+  if (img_b64.empty()) {
+    http_status_out = 400;
+    return "{\"error\":\"Missing PNG image payload in init_image\"}";
+  }
+
+  auto raw_png = PngEncoder::base64_decode(img_b64);
+  std::vector<uint8_t> alpha;
+  pipelines::UpscaleRequest ureq;
+  if (!PngEncoder::decode_png_from_memory(raw_png.data(), raw_png.size(), ureq.src_rgb8, alpha,
+                                          ureq.src_w, ureq.src_h)) {
+    http_status_out = 400;
+    return "{\"error\":\"Invalid PNG payload in init_image\"}";
+  }
+
+  std::string mode_str = ExtractJsonString(body, "upscale_mode", a1111_format ? "clean" : "clean");
+  if (mode_str == "detail_inject" || mode_str == "detail" || mode_str == "sota") {
+    ureq.mode = pipelines::UpscaleMode::DETAIL_INJECT;
+  } else {
+    ureq.mode = pipelines::UpscaleMode::CLEAN_FAST;
+  }
+
+  std::string method_str = ExtractJsonString(body, "clean_method", "lanczos3_cas");
+  if (method_str == "lanczos3_ar") ureq.clean_method = pipelines::CleanUpscaleMethod::LANCZOS3_AR;
+  else if (method_str == "bicubic") ureq.clean_method = pipelines::CleanUpscaleMethod::BICUBIC;
+  else if (method_str == "neural_sr" || method_str == "neural")
+    ureq.clean_method = pipelines::CleanUpscaleMethod::NEURAL_SR;
+  else ureq.clean_method = pipelines::CleanUpscaleMethod::LANCZOS3_CAS;
+
+  ureq.upscaler_model_path = ExtractJsonString(body, "upscaler_model", "");
+  if (!ureq.upscaler_model_path.empty() && method_str == "neural_sr") {
+    ureq.clean_method = pipelines::CleanUpscaleMethod::NEURAL_SR;
+  }
+  ureq.scale = static_cast<float>(
+      ExtractJsonNumber(body, "scale", ExtractJsonNumber(body, "upscaling_resize", 2.0)));
+  ureq.target_w = static_cast<int>(ExtractJsonNumber(body, "target_w", 0.0));
+  ureq.target_h = static_cast<int>(ExtractJsonNumber(body, "target_h", 0.0));
+  ureq.sharpen = static_cast<float>(ExtractJsonNumber(body, "sharpen", 0.35));
+  ureq.tile_size = std::clamp(static_cast<int>(ExtractJsonNumber(body, "tile_size", 768.0)), 128, 1024);
+  ureq.tile_overlap = std::clamp(static_cast<int>(ExtractJsonNumber(body, "tile_overlap", 128.0)), 0, 256);
+  ureq.denoise_strength =
+      std::clamp(static_cast<float>(ExtractJsonNumber(body, "denoise_strength", 0.35)), 0.05f, 0.90f);
+  ureq.detail_daemon =
+      std::clamp(static_cast<float>(ExtractJsonNumber(body, "detail_daemon", 0.35)), 0.0f, 1.0f);
+  ureq.wavelet_lock =
+      std::clamp(static_cast<float>(ExtractJsonNumber(body, "wavelet_lock", 0.65)), 0.0f, 1.0f);
+  ureq.rna_strength =
+      std::clamp(static_cast<float>(ExtractJsonNumber(body, "rna_strength", 0.40)), 0.0f, 1.0f);
+  ureq.seam_fix = ExtractJsonBool(body, "seam_fix", false);
+
+  const formats::ModelTensorStore* diff_ptr = nullptr;
+  const formats::ModelTensorStore* lora_ptr = nullptr;
+  if (ureq.mode == pipelines::UpscaleMode::DETAIL_INJECT) {
+    auto& bg = ureq.base_gen;
+    bg.model_path = ExtractJsonString(body, "model", cfg_.default_model_path);
+    if (bg.model_path.empty()) bg.model_path = loaded_model_path_;
+    if (bg.model_path.empty()) {
+      auto cat = formats::ModelInspector::scan_directory(cfg_.models_dir);
+      for (const auto& c : cat.checkpoints) {
+        if (c.arch != formats::ModelArch::WAN_2_1) {
+          bg.model_path = c.path;
+          break;
+        }
+      }
+    }
+    if (bg.model_path.empty()) {
+      http_status_out = 400;
+      return "{\"error\":\"No image checkpoint available for Detail-Inject Upscale\"}";
+    }
+    bg.vae_path = ExtractJsonString(body, "vae_path", cfg_.default_vae_path);
+    bg.clip_l_path = ExtractJsonString(body, "clip_l_path", cfg_.default_clip_l_path);
+    bg.clip_g_path = ExtractJsonString(body, "clip_g_path", cfg_.default_clip_g_path);
+    bg.t5_path = ExtractJsonString(body, "t5_path", cfg_.default_t5_path);
+    bg.qwen_vl_path = ExtractJsonString(body, "qwen_vl_path", cfg_.default_qwen_vl_path);
+    bg.lora_path = ExtractJsonString(body, "lora", "");
+    bg.lora_strength = static_cast<float>(ExtractJsonNumber(body, "lora_strength", 1.0));
+    bg.prompt = ExtractJsonString(body, "prompt", "high detail, crisp natural skin pores, ultra sharp");
+    bg.negative_prompt = ExtractJsonString(body, "negative_prompt", "");
+    bg.system_prompt = ExtractJsonString(body, "system_prompt", "");
+    bg.raw_prompt = ExtractJsonBool(body, "raw_prompt", false);
+    bg.steps = std::clamp(static_cast<int>(ExtractJsonNumber(body, "steps", 12.0)), 2, 60);
+    bg.cfg_scale = static_cast<float>(ExtractJsonNumber(body, "cfg_scale", 5.0));
+    bg.seed = static_cast<int64_t>(ExtractJsonNumber(body, "seed", 42.0));
+    bg.clip_skip = std::clamp(static_cast<int>(ExtractJsonNumber(body, "clip_skip", 1.0)), 1, 4);
+    std::string sampler_str = ExtractJsonString(body, "sampler", "");
+    if (!sampler_str.empty()) bg.sampler = pipelines::ParseSamplerName(sampler_str);
+    bg.quant_mode = pipelines::ParseQuantMode(ExtractJsonString(body, "quant_mode", "auto"));
+    bg.enable_teacache = ExtractJsonBool(body, "teacache", false);
+    bg.teacache_thresh = static_cast<float>(ExtractJsonNumber(body, "teacache_thresh", 0.16));
+    bg.cfg_zero_last_steps = ExtractJsonBool(body, "cfg_zero", false);
+    bg.live_preview = false;
+
+    if (size_t lpos = body.find("\"loras\""); lpos != std::string::npos) {
+      size_t lb = body.find('[', lpos);
+      size_t rb = (lb != std::string::npos) ? body.find(']', lb) : std::string::npos;
+      if (lb != std::string::npos && rb != std::string::npos) {
+        bg.lora_path.clear();
+        bg.extra_loras.clear();
+        std::string arr = body.substr(lb + 1, rb - lb - 1);
+        size_t cur = 0;
+        while (cur < arr.size()) {
+          size_t o0 = arr.find('{', cur);
+          if (o0 == std::string::npos) break;
+          size_t o1 = arr.find('}', o0);
+          if (o1 == std::string::npos) break;
+          std::string obj = arr.substr(o0, o1 - o0 + 1);
+          std::string lp = ExtractJsonString(obj, "path", "");
+          float ls = static_cast<float>(ExtractJsonNumber(obj, "strength", 1.0));
+          if (!lp.empty()) {
+            if (bg.lora_path.empty()) {
+              bg.lora_path = lp;
+              bg.lora_strength = ls;
+            } else {
+              bg.extra_loras.push_back({lp, ls});
+            }
+          }
+          cur = o1 + 1;
+        }
+      }
+    }
+
+    try {
+      ensure_model_loaded_locked(bg.model_path, bg.lora_path);
+    } catch (const std::exception& e) {
+      http_status_out = 500;
+      return std::string("{\"error\":\"") + JsonEscape(e.what()) + "\"}";
+    }
+    diff_ptr = &model_store_;
+    lora_ptr = loaded_lora_path_.empty() ? nullptr : &lora_store_;
+  }
+
+  pipelines::UpscalePipeline upscaler(ctx_, vram_, pinned_);
+  auto ures = upscaler.execute(
+      ureq, diff_ptr, lora_ptr, [this](const pipelines::UpscaleProgress& up) {
+        std::ostringstream ps;
+        ps << "{\"type\":\"upscale_progress\""
+           << ",\"stage\":" << up.stage
+           << ",\"tile\":" << up.tile_index
+           << ",\"total_tiles\":" << up.total_tiles
+           << ",\"step\":" << up.step
+           << ",\"total_steps\":" << up.total_steps
+           << ",\"it_s\":" << std::fixed << std::setprecision(2) << up.iterations_per_sec << "}";
+        broadcast_ws_text(ps.str());
+      });
+
+  if (ures.aborted) {
+    http_status_out = 200;
+    return "{\"aborted\":true,\"images\":[]}";
+  }
+  if (!ures.success) {
+    http_status_out = 500;
+    return std::string("{\"error\":\"") + JsonEscape(ures.error_message) + "\"}";
+  }
+
+  PngMetadata meta;
+  meta.prompt = ureq.base_gen.prompt;
+  meta.negative_prompt = ureq.base_gen.negative_prompt;
+  meta.model_name = ureq.mode == pipelines::UpscaleMode::DETAIL_INJECT
+                        ? fs::path(ureq.base_gen.model_path).filename().string()
+                        : (ureq.upscaler_model_path.empty()
+                               ? "CUDA-Lanczos3-CAS"
+                               : fs::path(ureq.upscaler_model_path).filename().string());
+  meta.steps = ureq.mode == pipelines::UpscaleMode::DETAIL_INJECT ? ureq.base_gen.steps : 1;
+  meta.cfg_scale = ureq.base_gen.cfg_scale;
+  meta.seed = ureq.base_gen.seed;
+  meta.width = ures.width;
+  meta.height = ures.height;
+
+  const auto png_bytes =
+      PngEncoder::encode_rgb8_to_memory(ures.rgb8.data(), ures.width, ures.height, &meta);
+  if (!cfg_.output_dir.empty()) {
+    fs::create_directories(cfg_.output_dir);
+    const auto ts = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::system_clock::now().time_since_epoch())
+                        .count();
+    const fs::path out_file =
+        fs::path(cfg_.output_dir) / ("betterdiff_up_" + std::to_string(ts) + ".png");
+    PngEncoder::write_rgb8_to_file(out_file.string(), ures.rgb8.data(), ures.width, ures.height,
+                                   &meta);
+  }
+
+  const std::string b64 = PngEncoder::base64_encode(png_bytes.data(), png_bytes.size());
+  http_status_out = 200;
+  if (a1111_format) {
+    return "{\"image\":\"" + b64 + "\",\"html_info\":\"\"}";
+  }
+  std::ostringstream out;
+  out << "{\"images\":[\"" << b64 << "\"]"
+      << ",\"image\":\"data:image/png;base64," << b64 << "\""
+      << ",\"width\":" << ures.width
+      << ",\"height\":" << ures.height
+      << ",\"tiles\":" << ures.tiles_processed
+      << ",\"mode\":\"" << (ureq.mode == pipelines::UpscaleMode::DETAIL_INJECT ? "detail_inject" : "clean") << "\""
+      << ",\"metrics\":{"
+      << "\"total_ms\":" << std::fixed << std::setprecision(1) << ures.total_ms
+      << ",\"stage1_ms\":" << ures.stage1_ms
+      << ",\"stage2_ms\":" << ures.stage2_ms
+      << ",\"stage3_ms\":" << ures.stage3_ms
+      << ",\"peak_vram_mb\":" << (ures.peak_vram_arena_bytes / (1024 * 1024)) << "}}";
+  return out.str();
+}
+
 void HttpWsServer::handle_http_client(int client_fd, const std::string& raw_req) {
   const size_t line_end = raw_req.find("\r\n");
   if (line_end == std::string::npos) {
@@ -986,6 +1237,16 @@ void HttpWsServer::handle_http_client(int client_fd, const std::string& raw_req)
     int status_code = 200;
     std::string resp = handle_post_generate_json(
         body, path == "/sdapi/v1/txt2img" || path == "/sdapi/v1/img2img", status_code);
+    SendHttpResponse(client_fd, status_code, "application/json", resp.data(), resp.size());
+    ::close(client_fd);
+    return;
+  }
+
+  if (method == "POST" &&
+      (path == "/api/upscale" || path == "/sdapi/v1/extra-single-image")) {
+    int status_code = 200;
+    std::string resp =
+        handle_post_upscale_json(body, path == "/sdapi/v1/extra-single-image", status_code);
     SendHttpResponse(client_fd, status_code, "application/json", resp.data(), resp.size());
     ::close(client_fd);
     return;

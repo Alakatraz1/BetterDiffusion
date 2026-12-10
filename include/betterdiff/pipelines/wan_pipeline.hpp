@@ -45,4 +45,10 @@ void DecodeWan21VaeLatents(cuda::CudaContext& ctx, core::VramArena& vram,
                            const std::vector<float>& host_latents, int lat_c, int lat_h, int lat_w,
                            int num_frames, std::vector<std::vector<uint8_t>>& frames_rgb8_out);
 
+void EncodeWan21VaeFrame(cuda::CudaContext& ctx, core::VramArena& vram,
+                         core::PinnedHostArena& pinned, const std::string& vae_file,
+                         const uint8_t* rgb8, int H, int W,
+                         std::vector<float>& host_latents_out, int& lat_c, int& lat_h,
+                         int& lat_w);
+
 }  // namespace betterdiff::pipelines

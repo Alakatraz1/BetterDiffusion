@@ -5,6 +5,7 @@
 #include "betterdiff/cuda/ping_pong_streamer.cuh"
 #include "betterdiff/formats/model_inspector.hpp"
 #include "betterdiff/pipelines/pipeline_base.hpp"
+#include "betterdiff/pipelines/upscale_pipeline.hpp"
 #include "betterdiff/server/http_ws_server.hpp"
 #include "betterdiff/server/png_encoder.hpp"
 
@@ -52,6 +53,18 @@ void PrintUsage(const char* argv0) {
             << "  --hires-scale <float>      Hires.Fix upscale factor (default: 1.5)\n"
             << "  --hires-steps <int>        Hires.Fix pass-2 steps (default: 12)\n"
             << "  --hires-denoise <float>    Hires.Fix pass-2 denoise strength (default: 0.5)\n"
+            << "  --upscale <in.png>         Run tiled upscaler headlessly on input PNG\n"
+            << "  --upscale-mode <mode>      clean | detail (2026 HiWave+RNA+DD, default: clean)\n"
+            << "  --upscale-method <m>       lanczos3_cas | lanczos3_ar | bicubic | neural\n"
+            << "  --upscale-model <path>     Neural SR .safetensors (RRDBNet / SPAN)\n"
+            << "  --upscale-scale <float>    Upscale factor 1.25..4.0 (default: 2.0)\n"
+            << "  --sharpen <float>          FidelityFX CAS strength 0..1 (default: 0.35)\n"
+            << "  --tile-size <int>          Tile size for tiled upscaling (default: 768)\n"
+            << "  --tile-overlap <int>       Tile overlap in pixels (default: 128)\n"
+            << "  --detail-daemon <float>    2026 Detail Daemon amount 0..1 (default: 0.35)\n"
+            << "  --wavelet-lock <float>     HiWave 2D Haar LF structure lock 0..1 (default: 0.65)\n"
+            << "  --rna-strength <float>     LSRNA gradient-adaptive noise 0..1 (default: 0.40)\n"
+            << "  --seam-fix                 Optional extra pass on tile borders\n"
             << "  --models-dir <dir>         Directory scanned for Studio UI checkpoints\n"
             << "  --output-dir <dir>         Directory to auto-save Studio PNG outputs\n"
             << "  --output, -o <file.png>    Run headless CLI generation & save PNG to path\n"
@@ -82,6 +95,8 @@ void PrintUsage(const char* argv0) {
 int main(int argc, char** argv) {
   betterdiff::server::ServerConfig srv_cfg;
   betterdiff::pipelines::GenerationRequest cli_req;
+  betterdiff::pipelines::UpscaleRequest cli_up_req;
+  bool cli_denoise_set = false;
   std::string cli_out_png;
   size_t vram_reserve_mb = 350;
   size_t max_vram_mb = 0;
@@ -158,6 +173,7 @@ int main(int argc, char** argv) {
       cli_req.mask_image_path = next_val();
     } else if (arg == "--denoise") {
       cli_req.denoise_strength = std::stof(next_val());
+      cli_denoise_set = true;
     } else if (arg == "--hires-fix") {
       cli_req.hires_fix = true;
     } else if (arg == "--hires-scale") {
@@ -166,6 +182,38 @@ int main(int argc, char** argv) {
       cli_req.hires_steps = std::stoi(next_val());
     } else if (arg == "--hires-denoise") {
       cli_req.hires_denoise = std::stof(next_val());
+    } else if (arg == "--upscale") {
+      cli_up_req.src_image_path = next_val();
+    } else if (arg == "--upscale-mode") {
+      std::string m = next_val();
+      cli_up_req.mode = (m == "detail" || m == "detail_inject")
+                            ? betterdiff::pipelines::UpscaleMode::DETAIL_INJECT
+                            : betterdiff::pipelines::UpscaleMode::CLEAN_FAST;
+    } else if (arg == "--upscale-method") {
+      std::string m = next_val();
+      if (m == "lanczos3_ar") cli_up_req.clean_method = betterdiff::pipelines::CleanUpscaleMethod::LANCZOS3_AR;
+      else if (m == "bicubic") cli_up_req.clean_method = betterdiff::pipelines::CleanUpscaleMethod::BICUBIC;
+      else if (m == "neural" || m == "neural_sr") cli_up_req.clean_method = betterdiff::pipelines::CleanUpscaleMethod::NEURAL_SR;
+      else cli_up_req.clean_method = betterdiff::pipelines::CleanUpscaleMethod::LANCZOS3_CAS;
+    } else if (arg == "--upscale-model") {
+      cli_up_req.upscaler_model_path = next_val();
+      cli_up_req.clean_method = betterdiff::pipelines::CleanUpscaleMethod::NEURAL_SR;
+    } else if (arg == "--upscale-scale") {
+      cli_up_req.scale = std::stof(next_val());
+    } else if (arg == "--sharpen") {
+      cli_up_req.sharpen = std::stof(next_val());
+    } else if (arg == "--tile-size") {
+      cli_up_req.tile_size = std::stoi(next_val());
+    } else if (arg == "--tile-overlap") {
+      cli_up_req.tile_overlap = std::stoi(next_val());
+    } else if (arg == "--detail-daemon") {
+      cli_up_req.detail_daemon = std::stof(next_val());
+    } else if (arg == "--wavelet-lock") {
+      cli_up_req.wavelet_lock = std::stof(next_val());
+    } else if (arg == "--rna-strength") {
+      cli_up_req.rna_strength = std::stof(next_val());
+    } else if (arg == "--seam-fix") {
+      cli_up_req.seam_fix = true;
     } else if (arg == "--models-dir") {
       srv_cfg.models_dir = next_val();
       serve_explicit = true;
@@ -233,7 +281,7 @@ int main(int argc, char** argv) {
               << " MB freed) in " << betterdiff::cuda::PingPongStreamer::bdq_cache_dir()
               << "\n";
     if (!serve_explicit && cli_out_png.empty() && cli_req.out_video_path.empty() &&
-        cli_req.model_path.empty()) {
+        cli_up_req.src_image_path.empty() && cli_req.model_path.empty()) {
       return 0;
     }
   }
@@ -252,6 +300,33 @@ int main(int argc, char** argv) {
     const auto snap = betterdiff::core::TelemetryMonitor::instance().sample(device_id);
     std::cout << "[betterdiff] GPU: " << snap.gpu_name << " (sm_" << ctx.sm_version() << ") | "
               << std::fixed << std::setprecision(2) << snap.vram_total_gb << " GB Total VRAM\n";
+
+    // Headless Upscale CLI Mode when --upscale <in.png> and -o <out.png> are provided
+    if (!cli_up_req.src_image_path.empty() && !cli_out_png.empty() && !serve_explicit) {
+      cli_up_req.base_gen = cli_req;
+      if (cli_denoise_set) cli_up_req.denoise_strength = cli_req.denoise_strength;
+      betterdiff::pipelines::UpscalePipeline upscaler(ctx, vram, pinned);
+      auto ures = upscaler.execute(
+          cli_up_req, nullptr, nullptr, [](const betterdiff::pipelines::UpscaleProgress& up) {
+            std::cout << "\r[betterdiff] Upscale Tile " << up.tile_index << "/" << up.total_tiles
+                      << " Step " << up.step << "/" << up.total_steps << std::flush;
+          });
+      std::cout << "\n";
+      if (!ures.success) {
+        std::cerr << "[betterdiff] Upscale failed: " << ures.error_message << "\n";
+        return 1;
+      }
+      if (fs::path(cli_out_png).has_parent_path()) {
+        fs::create_directories(fs::path(cli_out_png).parent_path());
+      }
+      betterdiff::server::PngEncoder::write_rgb8_to_file(cli_out_png, ures.rgb8.data(), ures.width,
+                                                         ures.height);
+      std::cout << "[betterdiff] Upscaled " << cli_out_png << " (" << ures.width << "x"
+                << ures.height << ", " << ures.tiles_processed << " tiles) in " << std::fixed
+                << std::setprecision(1) << ures.total_ms << " ms [PeakArena="
+                << (ures.peak_vram_arena_bytes / (1024 * 1024)) << " MB]\n";
+      return 0;
+    }
 
     // Headless Single-Shot CLI Mode when -o / --out-video is provided without --serve
     if ((!cli_out_png.empty() || !cli_req.out_video_path.empty()) && !serve_explicit) {

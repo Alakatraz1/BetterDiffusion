@@ -9,6 +9,7 @@
 #include "betterdiff/pipelines/chroma_pipeline.hpp"
 #include "betterdiff/pipelines/flux_pipeline.hpp"
 #include "betterdiff/pipelines/krea2_pipeline.hpp"
+#include "betterdiff/pipelines/pipeline_utils.cuh"
 #include "betterdiff/pipelines/qwen_image_pipeline.hpp"
 #include "betterdiff/pipelines/sd3_pipeline.hpp"
 #include "betterdiff/pipelines/sdxl_sd15_pipeline.hpp"
@@ -374,7 +375,9 @@ float ScaleFactorForArch(formats::ModelArch a) noexcept {
   switch (a) {
     case formats::ModelArch::SDXL: return 0.13025f;
     case formats::ModelArch::FLUX_1:
-    case formats::ModelArch::FLUX_2: return 0.3611f;
+    case formats::ModelArch::FLUX_2:
+    case formats::ModelArch::CHROMA:
+    case formats::ModelArch::QWEN_IMAGE: return 0.3611f;
     case formats::ModelArch::SD3_5: return 1.5305f;
     case formats::ModelArch::SD1_5:
     default: return 0.18215f;
@@ -384,7 +387,8 @@ float ScaleFactorForArch(formats::ModelArch a) noexcept {
 float ShiftFactorForArch(formats::ModelArch a) noexcept {
   switch (a) {
     case formats::ModelArch::FLUX_1:
-    case formats::ModelArch::FLUX_2: return 0.1159f;
+    case formats::ModelArch::FLUX_2:
+    case formats::ModelArch::CHROMA: return 0.1159f;
     case formats::ModelArch::SD3_5: return 0.0609f;
     default: return 0.0f;
   }
@@ -543,22 +547,41 @@ GenerationResult PipelineBase::execute(formats::ModelTensorStore& store,
       prompt_cache_.insert(cache_key, cond);
     }
 
-    if (!eff_req.init_image_rgb8.empty() && arch() != formats::ModelArch::WAN_2_1 &&
-        arch() != formats::ModelArch::KREA_2) {
+    if (!eff_req.init_image_rgb8.empty() && arch() != formats::ModelArch::WAN_2_1) {
       vram_.reset_stage();
       pinned_.reset();
-      int enc_c = 4, enc_h = res.height / 8, enc_w = res.width / 8;
-      const float sc = ScaleFactorForArch(arch());
-      const float sh = ShiftFactorForArch(arch());
-      if (!eff_req.vae_path.empty()) {
-        formats::ModelTensorStore ext_vae;
-        ext_vae.add_file(eff_req.vae_path);
-        execute_kl_vae_encoder_gpu(ext_vae, eff_req.init_image_rgb8.data(), res.width, res.height,
-                                   sc, sh, cond.init_latents_fp32, enc_c, enc_h, enc_w);
-        ext_vae.close_all();
+      if (arch() == formats::ModelArch::KREA_2) {
+        const std::string vae_file = FindCompanionBySubtype(
+            eff_req.vae_path, eff_req.model_path, formats::ModelArch::COMPONENT_VAE,
+            "wan-3d-16ch", "wan");
+        int enc_c = 16, enc_h = res.height / 8, enc_w = res.width / 8;
+        EncodeWan21VaeFrame(ctx_, vram_, pinned_, vae_file, eff_req.init_image_rgb8.data(),
+                            res.height, res.width, cond.init_latents_fp32, enc_c, enc_h, enc_w);
       } else {
-        execute_kl_vae_encoder_gpu(store, eff_req.init_image_rgb8.data(), res.width, res.height,
-                                   sc, sh, cond.init_latents_fp32, enc_c, enc_h, enc_w);
+        int enc_c = 4, enc_h = res.height / 8, enc_w = res.width / 8;
+        const float sc = ScaleFactorForArch(arch());
+        const float sh = ShiftFactorForArch(arch());
+        std::string vae_file = eff_req.vae_path;
+        if (vae_file.empty() &&
+            (arch() == formats::ModelArch::FLUX_1 || arch() == formats::ModelArch::FLUX_2 ||
+             arch() == formats::ModelArch::CHROMA ||
+             (arch() == formats::ModelArch::SD3_5 &&
+              store.find("first_stage_model.encoder.conv_in.weight") == nullptr &&
+              store.find("encoder.conv_in.weight") == nullptr))) {
+          vae_file = FindCompanionBySubtype("", eff_req.model_path,
+                                            formats::ModelArch::COMPONENT_VAE, "flux-16ch", "ae");
+        }
+        if (!vae_file.empty()) {
+          formats::ModelTensorStore ext_vae;
+          ext_vae.add_file(vae_file);
+          execute_kl_vae_encoder_gpu(ext_vae, eff_req.init_image_rgb8.data(), res.width,
+                                     res.height, sc, sh, cond.init_latents_fp32, enc_c, enc_h,
+                                     enc_w);
+          ext_vae.close_all();
+        } else {
+          execute_kl_vae_encoder_gpu(store, eff_req.init_image_rgb8.data(), res.width, res.height,
+                                     sc, sh, cond.init_latents_fp32, enc_c, enc_h, enc_w);
+        }
       }
     }
     ctx_.sync_all();
@@ -2257,6 +2280,18 @@ std::vector<float> PipelineBase::build_linear_quad_sigmas(int steps,
   }
   sigmas[steps] = 0.0f;
   return sigmas;
+}
+
+float PipelineBase::apply_detail_daemon_sigma(float sigma_next, float step_frac, float amount,
+                                              float start, float end) {
+  if (sigma_next <= 0.0f || amount <= 1e-4f || step_frac < start || step_frac > end) {
+    return sigma_next;
+  }
+  const float span = std::max(1e-4f, end - start);
+  const float t = (step_frac - start) / span;
+  const float bell = std::sin(3.14159265358979323846f * std::clamp(t, 0.0f, 1.0f));
+  const float shift = std::clamp(amount * 0.18f * bell, -0.25f, 0.25f);
+  return std::max(1e-6f, sigma_next * (1.0f - shift));
 }
 
 std::vector<float> PipelineBase::build_ztsnr_sigmas(int steps,

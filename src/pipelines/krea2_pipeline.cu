@@ -947,16 +947,6 @@ void Krea2Pipeline::run_stage2_denoise(formats::ModelTensorStore& store,
   upload_pos_ids(pos_txtlen, d_pos_ids_pos);
   if (use_cfg) upload_pos_ids(neg_txtlen, d_pos_ids_neg);
 
-  // Initialize latent noise on host (standard normal x_T) -> GPU
-  {
-    std::mt19937_64 rng(static_cast<uint64_t>(req.seed >= 0 ? req.seed : 42));
-    std::normal_distribution<float> dist(0.0f, 1.0f);
-    std::vector<float> h_noise(lat_numel);
-    for (float& v : h_noise) v = dist(rng);
-    UploadPinnedBytesAsync(pinned_, d_lat, h_noise.data(), lat_numel * sizeof(float),
-                           ctx_.stream_compute());
-  }
-
   // Exact ModelSamplingFlux (shift = 1.15f) sigma schedule from u = 1.0 down to 0.0
   const int steps = std::max(1, req.steps);
   const float flux_shift = 1.15f;
@@ -967,6 +957,34 @@ void Krea2Pipeline::run_stage2_denoise(formats::ModelTensorStore& store,
     sigmas[s] = (u <= 0.0f) ? 0.0f : (exp_shift / (exp_shift + (1.0f / u - 1.0f)));
   }
   sigmas[steps] = 0.0f;
+
+  int start_step = 0;
+  const bool has_init_lat = (cond.init_latents_fp32.size() == lat_numel);
+  if (has_init_lat) {
+    const float eff_den = std::clamp(req.denoise_strength, 0.05f, 1.0f);
+    start_step = std::clamp(
+        static_cast<int>(std::round((1.0f - eff_den) * static_cast<float>(steps))), 0,
+        std::max(0, steps - 1));
+  }
+
+  // Initialize latent noise on host (standard normal x_T) or FlowMatch img2img blend -> GPU
+  {
+    std::mt19937_64 rng(static_cast<uint64_t>(req.seed >= 0 ? req.seed : 42));
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+    std::vector<float> h_noise(lat_numel);
+    for (float& v : h_noise) v = dist(rng);
+    if (has_init_lat) {
+      const float s_start = sigmas[start_step];
+      const size_t lat_hw_rna = static_cast<size_t>(lat_h) * lat_w;
+      const bool has_rna = (req.rna_noise_scale_map.size() == lat_hw_rna);
+      for (size_t i = 0; i < lat_numel; ++i) {
+        const float rs = has_rna ? req.rna_noise_scale_map[i % lat_hw_rna] : 1.0f;
+        h_noise[i] = (1.0f - s_start) * cond.init_latents_fp32[i] + s_start * h_noise[i] * rs;
+      }
+    }
+    UploadPinnedBytesAsync(pinned_, d_lat, h_noise.data(), lat_numel * sizeof(float),
+                           ctx_.stream_compute());
+  }
 
   auto apply_adapters = [&](int blk_idx, const cuda::ActiveBlockView& view, const std::string& tgt,
                             const __half* d_in, __half* d_out, __half* d_lokr_scratch, int rows,
@@ -1150,11 +1168,19 @@ void Krea2Pipeline::run_stage2_denoise(formats::ModelTensorStore& store,
   TeaCache teacache(req.teacache_thresh);
   teacache.configure(req.enable_teacache, req.teacache_thresh);
   teacache.reset(steps, lat_numel, vram_);
-  for (int step = 0; step < steps; ++step) {
+  for (int step = start_step; step < steps; ++step) {
     if (lm.is_abort_requested()) break;
     const auto t0 = std::chrono::steady_clock::now();
     const float sigma = sigmas[step];
-    const float sigma_next = sigmas[step + 1];
+    const float raw_sigma_next = sigmas[step + 1];
+    const float step_frac = static_cast<float>(step - start_step) /
+                            static_cast<float>(std::max(1, steps - start_step));
+    const float sigma_next = (raw_sigma_next > 0.0f && req.detail_daemon_amount > 1e-4f)
+                                 ? apply_detail_daemon_sigma(raw_sigma_next, step_frac,
+                                                             req.detail_daemon_amount,
+                                                             req.detail_daemon_start,
+                                                             req.detail_daemon_end)
+                                 : raw_sigma_next;
     const float dt = sigma_next - sigma;
 
     bool reused = false;
@@ -1191,8 +1217,8 @@ void Krea2Pipeline::run_stage2_denoise(formats::ModelTensorStore& store,
         std::max(1e-6, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     if (progress_cb) {
       StepProgress prog;
-      prog.step = step + 1;
-      prog.total_steps = steps;
+      prog.step = step - start_step + 1;
+      prog.total_steps = std::max(1, steps - start_step);
       prog.iterations_per_sec = 1.0 / step_s;
       prog.teacache_skipped = reused;
       if (req.live_preview) {

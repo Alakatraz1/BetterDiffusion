@@ -413,15 +413,32 @@ void QwenImagePipeline::run_stage2_denoise(formats::ModelTensorStore& store,
       txt_in_b ? txt_in_b->dtype : formats::WeightDType::F32, d_txt_base, B * txt_tokens, D,
       cond.context_dim, ctx_.stream_compute());
 
+  const std::vector<float> sigmas = build_flowmatch_sigmas(req.steps, img_tokens, true);
+  int start_step = 0;
+  const bool has_init_lat = (cond.init_latents_fp32.size() == lat_numel);
+  if (has_init_lat) {
+    const float eff_den = std::clamp(req.denoise_strength, 0.05f, 1.0f);
+    start_step = std::clamp(
+        static_cast<int>(std::round((1.0f - eff_den) * static_cast<float>(req.steps))), 0,
+        std::max(0, req.steps - 1));
+  }
+
   std::vector<float> init_noise(lat_numel);
   fill_deterministic_randn(init_noise, req.seed);
+  if (has_init_lat) {
+    const float s_start = sigmas[start_step];
+    const size_t lat_hw_rna = static_cast<size_t>(lat_h) * lat_w;
+    const bool has_rna = (req.rna_noise_scale_map.size() == lat_hw_rna);
+    for (size_t i = 0; i < lat_numel; ++i) {
+      const float rs = has_rna ? req.rna_noise_scale_map[i % lat_hw_rna] : 1.0f;
+      init_noise[i] = (1.0f - s_start) * cond.init_latents_fp32[i] + s_start * init_noise[i] * rs;
+    }
+  }
   float* d_x_lat = vram_.alloc_typed<float>(lat_numel, 256);
   float* d_vel = vram_.alloc_typed<float>(lat_numel, 256);
   float* d_denoised_est = vram_.alloc_typed<float>(lat_numel, 256);
   BD_CUDA_CHECK(cudaMemcpyAsync(d_x_lat, init_noise.data(), lat_numel * sizeof(float),
                                 cudaMemcpyHostToDevice, ctx_.stream_compute()));
-
-  const std::vector<float> sigmas = build_flowmatch_sigmas(req.steps, img_tokens, true);
 
   TeaCache teacache(req.teacache_thresh);
   teacache.configure(req.enable_teacache, req.teacache_thresh);
@@ -430,13 +447,21 @@ void QwenImagePipeline::run_stage2_denoise(formats::ModelTensorStore& store,
   const size_t step_mark = vram_.mark();
   float* h_t_pin = pinned_.alloc_typed<float>(1, 16);
 
-  for (int step = 0; step < req.steps; ++step) {
+  for (int step = start_step; step < req.steps; ++step) {
     if (core::LifecycleManager::instance().is_abort_requested()) break;
     const auto t_step0 = std::chrono::steady_clock::now();
     vram_.rollback(step_mark);
 
     const float sigma = sigmas[step];
-    const float sigma_next = sigmas[step + 1];
+    const float raw_sigma_next = sigmas[step + 1];
+    const float step_frac = static_cast<float>(step - start_step) /
+                            static_cast<float>(std::max(1, req.steps - start_step));
+    const float sigma_next = (raw_sigma_next > 0.0f && req.detail_daemon_amount > 1e-4f)
+                                 ? apply_detail_daemon_sigma(raw_sigma_next, step_frac,
+                                                             req.detail_daemon_amount,
+                                                             req.detail_daemon_start,
+                                                             req.detail_daemon_end)
+                                 : raw_sigma_next;
 
     *h_t_pin = sigma * 1000.0f;
     float* d_t = vram_.alloc_typed<float>(1, 256);
@@ -664,8 +689,8 @@ void QwenImagePipeline::run_stage2_denoise(formats::ModelTensorStore& store,
 
     if (progress_cb) {
       StepProgress prog;
-      prog.step = step + 1;
-      prog.total_steps = req.steps;
+      prog.step = step - start_step + 1;
+      prog.total_steps = std::max(1, req.steps - start_step);
       prog.iterations_per_sec = (step_ms > 0.0) ? (1000.0 / step_ms) : 0.0;
       prog.teacache_skipped = skipped;
       if (req.live_preview && ((step + 1) % 2 == 0 || step + 1 == req.steps)) {

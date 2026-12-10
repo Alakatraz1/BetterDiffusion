@@ -828,19 +828,31 @@ size_t PingPongStreamer::prepare(size_t workspace_reserve_bytes, bool force_ping
     vram_slots_[0] = static_cast<uint8_t*>(vram_.alloc(max_streamed_block_bytes_, 256));
     vram_slots_[1] = static_cast<uint8_t*>(vram_.alloc(max_streamed_block_bytes_, 256));
 
-    // Stage streamed blocks into PinnedHostArena up to 65% of available system RAM; any excess
-    // streams directly from mmap via pinned bounce buffers so system RAM never swaps.
-    const size_t host_pin_limit = (QueryAvailableSystemRamBytes() * 65ULL) / 100ULL;
+    // Stage streamed blocks into PinnedHostArena up to 45% of available system RAM (capped at 4 GB);
+    // any excess or pinned alloc failure falls back cleanly to mmap + 2 pinned bounce buffers.
+    const size_t host_pin_limit = std::min<size_t>(
+        (QueryAvailableSystemRamBytes() * 45ULL) / 100ULL, 4ULL * 1024ULL * 1024ULL * 1024ULL);
     size_t pinned_accum = 0;
     bool need_bounce = false;
+    bool host_pin_exhausted = false;
     uint8_t* bdq_scratch = nullptr;
 
     for (size_t i = resident_count_; i < blocks_.size(); ++i) {
       auto& blk = blocks_[i];
       blk.is_resident_vram = false;
-      if (pinned_accum + blk.total_aligned_bytes <= host_pin_limit) {
-        blk.pinned_host_ptr =
-            static_cast<uint8_t*>(pinned_.alloc(blk.total_aligned_bytes, 256, true));
+      bool pinned_ok = false;
+      if (!host_pin_exhausted && pinned_accum + blk.total_aligned_bytes <= host_pin_limit) {
+        try {
+          blk.pinned_host_ptr =
+              static_cast<uint8_t*>(pinned_.alloc(blk.total_aligned_bytes, 256, true));
+          pinned_ok = (blk.pinned_host_ptr != nullptr);
+        } catch (const std::exception&) {
+          (void)cudaGetLastError();
+          blk.pinned_host_ptr = nullptr;
+          host_pin_exhausted = true;
+        }
+      }
+      if (pinned_ok) {
         // Unswizzle NVFP4 scales once on CPU for pinned blocks so per-step H2D is pure raw DMA.
         stage_block_to_host(blk, blk.pinned_host_ptr, bdq_base_, nullptr);
         pinned_accum += blk.total_aligned_bytes;

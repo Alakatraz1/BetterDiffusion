@@ -39,6 +39,11 @@
       --active-accent-2: var(--video-accent-2);
       --active-soft: var(--video-soft);
     }
+    body.studio-upscale {
+      --active-accent: #10b981;
+      --active-accent-2: #06b6d4;
+      --active-soft: rgba(16, 185, 129, 0.15);
+    }
 
     * { box-sizing: border-box; margin: 0; padding: 0; }
 
@@ -160,6 +165,10 @@
     .studio-tab[data-studio="video"].active {
       color: #c4b5fd;
       box-shadow: inset 0 0 0 1px rgba(139, 92, 246, 0.5);
+    }
+    .studio-tab[data-studio="upscale"].active {
+      color: #6ee7b7;
+      box-shadow: inset 0 0 0 1px rgba(16, 185, 129, 0.5);
     }
 
     .studio-count {
@@ -667,6 +676,151 @@
     body.studio-video #generateBtn {
       box-shadow: 0 4px 16px rgba(139, 92, 246, 0.3);
     }
+    body.studio-upscale #generateBtn {
+      box-shadow: 0 4px 16px rgba(16, 185, 129, 0.3);
+    }
+    .inspector-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .upscale-mode-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+    .upscale-mode-card {
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 9px 10px;
+      cursor: pointer;
+      text-align: left;
+      transition: border-color 0.15s, background 0.15s;
+      color: var(--text);
+      font-family: inherit;
+    }
+    .upscale-mode-card:hover { border-color: #3a4c70; }
+    .upscale-mode-card.active {
+      border-color: #10b981;
+      background: rgba(16, 185, 129, 0.11);
+      box-shadow: inset 0 0 0 1px rgba(16, 185, 129, 0.25);
+    }
+    .upscale-mode-card .um-title { font-size: 12px; font-weight: 700; display: block; margin-bottom: 2px; }
+    .upscale-mode-card .um-sub { font-size: 10.5px; color: var(--text-dim); line-height: 1.3; }
+    .upscale-dropzone {
+      display: flex;
+      gap: 10px;
+      align-items: center;
+      background: var(--bg-input);
+      border: 1px dashed var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      cursor: pointer;
+    }
+    .upscale-dropzone:hover { border-color: #10b981; }
+    .upscale-src-thumb {
+      width: 54px;
+      height: 54px;
+      border-radius: 6px;
+      object-fit: cover;
+      background: #0a0e16;
+      border: 1px solid var(--border-subtle);
+      flex-shrink: 0;
+    }
+    .tag-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      margin-top: 4px;
+    }
+    .tag-chip {
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      color: var(--text-muted);
+      border-radius: 999px;
+      padding: 2px 8px;
+      font-size: 10.5px;
+      cursor: pointer;
+    }
+    .tag-chip:hover { border-color: #10b981; color: #6ee7b7; }
+    .split-compare-wrap {
+      position: relative;
+      display: none;
+      max-width: 100%;
+      max-height: 100%;
+      overflow: hidden;
+      border-radius: 5px;
+      user-select: none;
+    }
+    .split-compare-wrap.active { display: inline-block; }
+    .split-compare-wrap img {
+      display: block;
+      max-width: 100%;
+      max-height: calc(100vh - 280px);
+      width: auto;
+      height: auto;
+      object-fit: contain;
+      pointer-events: none;
+    }
+    .split-before-img {
+      position: absolute;
+      inset: 0;
+      width: 100% !important;
+      height: 100% !important;
+      clip-path: inset(0 50% 0 0);
+    }
+    .split-divider {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      left: 50%;
+      width: 2px;
+      background: #10b981;
+      box-shadow: 0 0 8px rgba(0, 0, 0, 0.85);
+      cursor: ew-resize;
+      z-index: 4;
+    }
+    .split-handle {
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      width: 26px;
+      height: 26px;
+      border-radius: 50%;
+      background: #10b981;
+      color: #06130f;
+      font-weight: 800;
+      font-size: 11px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.6);
+    }
+    .split-badge-left, .split-badge-right {
+      position: absolute;
+      top: 8px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-family: var(--mono);
+      font-size: 10px;
+      background: rgba(9, 12, 18, 0.78);
+      color: var(--text);
+      pointer-events: none;
+      z-index: 3;
+    }
+    .split-badge-left { left: 8px; }
+    .split-badge-right { right: 8px; color: #6ee7b7; }
+    .viewport.zoom-1to1 {
+      overflow: auto;
+      align-items: flex-start;
+      justify-content: flex-start;
+    }
+    .viewport.zoom-1to1 #previewCanvas {
+      max-width: none;
+      max-height: none;
+    }
     #generateBtn:hover { filter: brightness(1.08); }
     #generateBtn:active { transform: translateY(1px); }
     #generateBtn.interrupt-mode {
@@ -919,6 +1073,10 @@
           <span>Image Studio</span>
           <span class="studio-count" id="imgModelCount">0</span>
         </button>
+        <button class="studio-tab" data-studio="upscale" role="tab" aria-selected="false">
+          <span>Upscale Studio</span>
+          <span class="studio-count" id="upModelCount">2</span>
+        </button>
         <button class="studio-tab" data-studio="video" role="tab" aria-selected="false">
           <span>Video Studio</span>
           <span class="studio-count" id="vidModelCount">0</span>
@@ -955,6 +1113,7 @@
   <main class="workspace">
     <!-- LEFT ADAPTIVE INSPECTOR -->
     <aside class="inspector-col">
+      <div id="genInspectorCards" class="inspector-stack">
       <!-- 1. Studio-Filtered Model & Adaptive Companions -->
       <section class="card">
         <div class="card-header">
@@ -1301,6 +1460,167 @@
           </div>
         </div>
       </section>
+      </div><!-- /#genInspectorCards -->
+
+      <!-- DEDICATED UPSCALE STUDIO INSPECTOR -->
+      <div id="upscaleInspector" class="inspector-stack is-hidden">
+        <!-- U1. Source Image Input -->
+        <section class="card">
+          <div class="card-header">
+            <span class="card-title">Source Image &amp; Target Size</span>
+            <span class="field-hint" id="upResBadge">No image loaded</span>
+          </div>
+          <label class="upscale-dropzone" id="upDropzone" for="upFileInput">
+            <img id="upSrcThumb" class="upscale-src-thumb" alt="Source preview" />
+            <div style="flex:1; min-width:0;">
+              <div style="font-weight:600; font-size:12px;" id="upSrcName">Drop PNG or Click to Upload</div>
+              <div class="field-hint" id="upTileReadout">Or generate an image and click "Send to Upscale"</div>
+            </div>
+            <input type="file" id="upFileInput" accept="image/png" class="is-hidden" />
+          </label>
+        </section>
+
+        <!-- U2. Two Upscale Modes -->
+        <section class="card">
+          <div class="card-header">
+            <span class="card-title">Upscaling Engine</span>
+            <span class="field-hint">4 GB VRAM Safe</span>
+          </div>
+          <div class="upscale-mode-grid">
+            <button type="button" class="upscale-mode-card active" id="upModeCleanBtn" data-upmode="clean">
+              <span class="um-title">Clean / Fast SR</span>
+              <span class="um-sub">Lanczos-3 AR, CAS Sharpen, or RRDBNet/SPAN (&lt;0.5s)</span>
+            </button>
+            <button type="button" class="upscale-mode-card" id="upModeDetailBtn" data-upmode="detail_inject">
+              <span class="um-title">2026 Detail-Inject AI</span>
+              <span class="um-sub">HiWave Wavelet + LSRNA + Detail Daemon (adds skin pores &amp; texture)</span>
+            </button>
+          </div>
+
+          <div class="field-group">
+            <div class="field-label"><span>Scale Factor</span><span class="field-hint" id="upTargetDimsHint">--</span></div>
+            <div class="preset-row" id="upScaleBtns">
+              <button type="button" class="preset-chip" data-scale="1.5">1.5×</button>
+              <button type="button" class="preset-chip active" data-scale="2">2×</button>
+              <button type="button" class="preset-chip" data-scale="3">3×</button>
+              <button type="button" class="preset-chip" data-scale="4">4×</button>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="field-group">
+              <div class="field-label"><span id="upMethodLabel">Base Method</span></div>
+              <select id="upMethodSelect">
+                <option value="lanczos3_cas">Lanczos-3 + CAS (CUDA)</option>
+                <option value="lanczos3_ar">Lanczos-3 Anti-Ringing</option>
+                <option value="bicubic">Bicubic Catmull-Rom</option>
+              </select>
+            </div>
+            <div class="field-group">
+              <div class="field-label"><span>CAS Sharpen</span></div>
+              <div class="range-pair">
+                <input type="range" id="upSharpenRange" min="0" max="1" step="0.05" value="0.35" />
+                <input type="number" id="upSharpenNum" min="0" max="1" step="0.05" value="0.35" />
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- U3. Mode 2: 2026 Detail-Inject Parameters -->
+        <div id="upDetailSection" class="inspector-stack is-hidden">
+          <section class="card">
+            <div class="card-header">
+              <span class="card-title">Detail Synthesis Checkpoint</span>
+              <span class="field-hint" id="upModelArchHint">Refiner</span>
+            </div>
+            <select id="upModelSelect"></select>
+            <div class="field-group" style="margin-top:4px;">
+              <div class="field-label"><span>Detail Prompt</span></div>
+              <textarea id="upPrompt" rows="2" placeholder="Describe crisp skin pores, hair strands, eyes, textures..."></textarea>
+              <div class="tag-chips" id="upTextureChips">
+                <button type="button" class="tag-chip" data-add="natural skin pores, realistic fine skin texture">+ Skin Pores</button>
+                <button type="button" class="tag-chip" data-add="crisp individual hair strands, sharp eyelashes, clear iris details">+ Hair &amp; Eyes</button>
+                <button type="button" class="tag-chip" data-add="intricate fabric weave, fine micro-texture, sharp focus">+ Fabric Texture</button>
+              </div>
+            </div>
+            <div class="field-group">
+              <div class="field-label"><span>Negative Prompt</span></div>
+              <textarea id="upNegPrompt" rows="2"></textarea>
+            </div>
+          </section>
+
+          <section class="card">
+            <div class="card-header">
+              <span class="card-title">2026 Research Controls (HiWave + LSRNA + DD)</span>
+            </div>
+            <div class="field-group">
+              <div class="field-label"><span>Detail Strength (Denoise)</span><span class="field-hint">Higher = more re-imagined detail</span></div>
+              <div class="range-pair">
+                <input type="range" id="upDenoiseRange" min="0.1" max="0.7" step="0.02" value="0.35" />
+                <input type="number" id="upDenoiseNum" min="0.1" max="0.7" step="0.02" value="0.35" />
+              </div>
+            </div>
+            <div class="field-group">
+              <div class="field-label"><span>Detail Daemon (Micro-Contrast)</span><span class="field-hint">Sharpens mid-to-late sigmas</span></div>
+              <div class="range-pair">
+                <input type="range" id="upDaemonRange" min="0" max="1" step="0.05" value="0.35" />
+                <input type="number" id="upDaemonNum" min="0" max="1" step="0.05" value="0.35" />
+              </div>
+            </div>
+            <div class="field-group">
+              <div class="field-label"><span>HiWave Wavelet Structure Lock</span><span class="field-hint">Keeps identity &amp; lighting exact</span></div>
+              <div class="range-pair">
+                <input type="range" id="upWaveletRange" min="0" max="1" step="0.05" value="0.65" />
+                <input type="number" id="upWaveletNum" min="0" max="1" step="0.05" value="0.65" />
+              </div>
+            </div>
+            <div class="field-group">
+              <div class="field-label"><span>LSRNA Adaptive Texture Noise</span><span class="field-hint">Targets blurry skin/flat zones</span></div>
+              <div class="range-pair">
+                <input type="range" id="upRnaRange" min="0" max="1" step="0.05" value="0.40" />
+                <input type="number" id="upRnaNum" min="0" max="1" step="0.05" value="0.40" />
+              </div>
+            </div>
+            <div class="grid-3">
+              <div class="field-group">
+                <div class="field-label"><span>Tile Size</span></div>
+                <select id="upTileSizeSelect">
+                  <option value="512">512 px (Fastest)</option>
+                  <option value="768" selected>768 px (Balanced)</option>
+                  <option value="1024">1024 px (SDXL/FLUX)</option>
+                </select>
+              </div>
+              <div class="field-group">
+                <div class="field-label"><span>Overlap</span></div>
+                <select id="upOverlapSelect">
+                  <option value="64">64 px</option>
+                  <option value="96">96 px</option>
+                  <option value="128" selected>128 px</option>
+                  <option value="192">192 px</option>
+                </select>
+              </div>
+              <div class="field-group">
+                <div class="field-label"><span>Steps</span></div>
+                <input type="number" id="upStepsNum" min="4" max="50" value="12" style="font-family:var(--mono);" />
+              </div>
+            </div>
+            <div class="grid-2">
+              <div class="field-group">
+                <div class="field-label"><span>CFG / Guidance</span></div>
+                <input type="number" id="upCfgNum" min="1" max="15" step="0.5" value="5.0" style="font-family:var(--mono);" />
+              </div>
+              <div class="field-group">
+                <div class="field-label"><span>Seed (-1 Random)</span></div>
+                <input type="number" id="upSeedInput" value="42" style="font-family:var(--mono);" />
+              </div>
+            </div>
+            <div class="toggle-grid">
+              <label class="toggle"><input type="checkbox" id="upSeamFixToggle" /><span>Seam Fix Pass</span></label>
+              <label class="toggle"><input type="checkbox" id="upTeaCacheToggle" /><span>TeaCache</span></label>
+            </div>
+          </section>
+        </div>
+      </div><!-- /#upscaleInspector -->
     </aside>
 
     <div class="col-resizer" id="colResizer" role="separator" aria-orientation="vertical" aria-label="Resize controls and output columns" tabindex="0" title="Drag to resize columns · Double-click to reset"></div>
@@ -1330,6 +1650,13 @@
           Select a checkpoint or press <strong>Enter</strong> to generate.
         </div>
         <canvas id="previewCanvas" width="512" height="512"></canvas>
+        <div class="split-compare-wrap" id="splitCompareWrap">
+          <img id="splitAfterImg" alt="Upscaled result" />
+          <img id="splitBeforeImg" class="split-before-img" alt="Original source" />
+          <span class="split-badge-left">Before</span>
+          <span class="split-badge-right" id="splitAfterBadge">Upscaled</span>
+          <div class="split-divider" id="splitDivider"><div class="split-handle">&#x2194;</div></div>
+        </div>
         <video id="outVideo" controls autoplay loop playsinline></video>
       </div>
 
@@ -1337,6 +1664,10 @@
         <div style="display:flex; gap:6px; flex-wrap:wrap;">
           <button class="btn btn-sm" id="downloadBtn" disabled>Download PNG</button>
           <a class="btn btn-sm is-hidden" id="downloadVideoBtn" download="betterdiff_wan21.mp4">Download MP4</a>
+          <button class="btn btn-sm" id="sendUpscaleBtn" disabled>✨ Send to Upscale</button>
+          <button class="btn btn-sm is-hidden" id="upSplitToggleBtn">Split Before/After</button>
+          <button class="btn btn-sm is-hidden" id="upZoomToggleBtn">1:1 Zoom</button>
+          <button class="btn btn-sm is-hidden" id="upChainBtn" disabled>✨ Re-Upscale</button>
           <button class="btn btn-sm" id="sendImg2ImgBtn" disabled>→ Img2Img</button>
           <button class="btn btn-sm" id="sendInpaintBtn" disabled>→ Inpaint</button>
           <button class="btn btn-sm is-hidden" id="sendI2vBtn" disabled>→ Video I2V</button>
@@ -1516,17 +1847,53 @@
 
       const clone = (o) => JSON.parse(JSON.stringify(o));
       let studioState = { image: clone(STUDIO_DEFAULTS.image), video: clone(STUDIO_DEFAULTS.video) };
+      let upscaleState = {
+        mode: "clean",
+        method: "lanczos3_cas",
+        scale: 2.0,
+        sharpen: 0.35,
+        model: "",
+        vae_path: "",
+        clip_l_path: "",
+        clip_g_path: "",
+        t5_path: "",
+        qwen_vl_path: "",
+        lora: "",
+        lora_strength: 1.0,
+        loras: [],
+        sampler: "",
+        prompt: "high resolution, natural skin pores, crisp fine texture, ultra sharp details",
+        negPrompt: "blurry, plastic skin, smooth airbrushed, oversharpened, artifacts, jpeg compression",
+        denoise: 0.35,
+        detailDaemon: 0.35,
+        waveletLock: 0.65,
+        rnaStrength: 0.40,
+        tileSize: 768,
+        overlap: 128,
+        steps: 12,
+        cfg: 5.0,
+        seed: 42,
+        seamFix: false,
+        teacache: false,
+        srcImageUrl: "",
+        srcW: 0,
+        srcH: 0,
+        srcName: "",
+        splitView: true,
+        zoom1to1: false
+      };
       let activeStudio = "image";
-      let catalog = { checkpoints: [], loras: [], vaes: [], encoders: [], defaults: {}, active_model: "" };
+      let catalog = { checkpoints: [], loras: [], vaes: [], encoders: [], upscalers: [], defaults: {}, active_model: "" };
       let isGenerating = false;
       let negManuallyToggled = { image: false, video: false };
       let inspectorWidth = null;
 
       // Separate Output Stage & Galleries per Studio
-      let gallery = { image: [], video: [] };
+      let gallery = { image: [], video: [], upscale: [] };
       let currentOutput = {
         image: { imageUrl: "", meta: "", seed: -1, perf: "" },
-        video: { imageUrl: "", videoUrl: "", meta: "", seed: -1, perf: "" }
+        video: { imageUrl: "", videoUrl: "", meta: "", seed: -1, perf: "" },
+        upscale: { imageUrl: "", beforeUrl: "", width: 0, height: 0, meta: "", seed: -1, perf: "" }
       };
 
       // Init / Inpaint Canvas State (shared canvas, persists visual buffer nicely)
@@ -1541,7 +1908,9 @@
         if (saved && saved.studioState) {
           if (saved.studioState.image) Object.assign(studioState.image, saved.studioState.image);
           if (saved.studioState.video) Object.assign(studioState.video, saved.studioState.video);
-          if (saved.activeStudio === "video" || saved.activeStudio === "image") activeStudio = saved.activeStudio;
+          if (saved.activeStudio === "video" || saved.activeStudio === "image" || saved.activeStudio === "upscale") {
+            activeStudio = saved.activeStudio;
+          }
           if (Number.isFinite(saved.inspectorWidth) && saved.inspectorWidth >= 340) {
             inspectorWidth = saved.inspectorWidth;
           }
@@ -1597,6 +1966,62 @@
       bindSliderPair("heightRange", "heightNum", persistState);
       bindSliderPair("denoiseRange", "denoiseNum", persistState);
       bindSliderPair("brushRange", "brushNum");
+      bindSliderPair("upSharpenRange", "upSharpenNum");
+      bindSliderPair("upDenoiseRange", "upDenoiseNum");
+      bindSliderPair("upDaemonRange", "upDaemonNum");
+      bindSliderPair("upWaveletRange", "upWaveletNum");
+      bindSliderPair("upRnaRange", "upRnaNum");
+
+      function updateUpscaleReadout() {
+        const w = upscaleState.srcW || 0;
+        const h = upscaleState.srcH || 0;
+        const sc = upscaleState.scale || 2.0;
+        if (w > 0 && h > 0) {
+          const align = upscaleState.mode === "detail_inject" ? 16 : 2;
+          const ow = Math.max(64, Math.round((w * sc) / align) * align);
+          const oh = Math.max(64, Math.round((h * sc) / align) * align);
+          $("upResBadge").textContent = `${w}×${h} → ${ow}×${oh}`;
+          $("upTargetDimsHint").textContent = `${ow}×${oh} px`;
+          if (upscaleState.mode === "detail_inject") {
+            const ts = parseInt($("upTileSizeSelect").value, 10) || 768;
+            const ov = parseInt($("upOverlapSelect").value, 10) || 128;
+            const tw = Math.min(ow, ts), th = Math.min(oh, ts);
+            const sx = Math.max(16, tw - Math.min(ov, Math.floor(tw / 3)));
+            const sy = Math.max(16, th - Math.min(ov, Math.floor(th / 3)));
+            const nx = ow <= tw ? 1 : (Math.ceil((ow - tw) / sx) + 1);
+            const ny = oh <= th ? 1 : (Math.ceil((oh - th) / sy) + 1);
+            $("upTileReadout").textContent = `${nx * ny} tiles (${tw}×${th}, ${ov}px overlap)`;
+          } else {
+            $("upTileReadout").textContent = `${sc}× Clean CUDA Resample Ready`;
+          }
+        } else {
+          $("upResBadge").textContent = "No image loaded";
+          $("upTargetDimsHint").textContent = `${sc}×`;
+        }
+      }
+
+      function setUpscaleSource(imageUrl, nameLabel, wOverride, hOverride) {
+        upscaleState.srcImageUrl = imageUrl;
+        upscaleState.srcName = nameLabel || "Studio Image";
+        $("upSrcThumb").src = imageUrl;
+        $("upSrcName").textContent = upscaleState.srcName;
+        const probe = new Image();
+        probe.onload = () => {
+          upscaleState.srcW = wOverride || probe.naturalWidth || probe.width || 0;
+          upscaleState.srcH = hOverride || probe.naturalHeight || probe.height || 0;
+          updateUpscaleReadout();
+        };
+        probe.src = imageUrl;
+      }
+
+      function applyUpscaleModeUI() {
+        const isDet = upscaleState.mode === "detail_inject";
+        $("upModeCleanBtn").classList.toggle("active", !isDet);
+        $("upModeDetailBtn").classList.toggle("active", isDet);
+        $("upDetailSection").classList.toggle("is-hidden", !isDet);
+        $("upMethodLabel").textContent = isDet ? "Pass-0 Pre-Upscaler" : "Upscale Method";
+        updateUpscaleReadout();
+      }
 
       $("framesSelect").addEventListener("change", () => { updateDurationHint(); persistState(); });
       $("fpsNum").addEventListener("change", () => { updateDurationHint(); persistState(); });
@@ -2022,34 +2447,61 @@
       }
 
       function renderStageOutput(studio) {
-        const out = currentOutput[studio];
+        const out = currentOutput[studio] || { imageUrl: "", meta: "", seed: -1, perf: "" };
         const curBtn = $("generateBtn");
         if (!isGenerating) {
-          curBtn.textContent = studio === "video" ? "Generate Video (Enter)" : "Generate Image (Enter)";
+          if (studio === "upscale") curBtn.textContent = "Upscale Image (Enter)";
+          else curBtn.textContent = studio === "video" ? "Generate Video (Enter)" : "Generate Image (Enter)";
         }
 
         const isVidOut = studio === "video" && !!out.videoUrl;
-        $("previewCanvas").style.display = (!isVidOut && out.imageUrl) ? "block" : "none";
+        const showSplit = studio === "upscale" && !!out.imageUrl && !!out.beforeUrl && upscaleState.splitView;
+        $("splitCompareWrap").classList.toggle("active", showSplit);
+        $("previewCanvas").style.display = (!isVidOut && !showSplit && out.imageUrl) ? "block" : "none";
         $("outVideo").style.display = isVidOut ? "block" : "none";
         $("placeholderMsg").style.display = (isVidOut || out.imageUrl) ? "none" : "block";
+        $("viewport").classList.toggle("zoom-1to1", studio === "upscale" && !!upscaleState.zoom1to1);
 
-        if (isVidOut) {
+        if (showSplit) {
+          $("splitAfterImg").src = out.imageUrl;
+          $("splitBeforeImg").src = out.beforeUrl;
+          $("splitAfterBadge").textContent = (out.width && out.height) ? `Upscaled (${out.width}×${out.height})` : "Upscaled";
+        } else if (isVidOut) {
           if ($("outVideo").getAttribute("src") !== out.videoUrl) {
             $("outVideo").src = out.videoUrl;
           }
         } else if (out.imageUrl) {
           drawUrlToCanvas(out.imageUrl);
         } else {
-          $("placeholderMsg").innerHTML = studio === "video"
-            ? "<strong>Video Studio Ready (Wan 2.1 4 GB Isolated Pipeline)</strong><br/>Strict 3-Stage Allocation: UMT5 → 3D DiT (FP8/Q4_K) → Chunked Causal VAE<br/>Type a motion prompt and press <strong>Enter</strong>."
-            : "<strong>Image Studio Ready</strong><br/>Zero-Compute CPU · 3-Stage Isolated VRAM Arena · Async PCIe Ping-Pong<br/>Select a checkpoint or press <strong>Enter</strong> to generate.";
+          if (studio === "upscale") {
+            $("placeholderMsg").innerHTML = upscaleState.srcImageUrl
+              ? "<strong>Source Image Ready in Upscale Studio</strong><br/>Pick Clean / Fast SR or 2026 Detail-Inject AI and press <strong>Upscale Image</strong>."
+              : "<strong>Upscale Studio Ready (4 GB VRAM Tiled SR)</strong><br/>Click <strong>✨ Send to Upscale</strong> on any generated image, or drop a PNG on the left.";
+          } else {
+            $("placeholderMsg").innerHTML = studio === "video"
+              ? "<strong>Video Studio Ready (Wan 2.1 4 GB Isolated Pipeline)</strong><br/>Strict 3-Stage Allocation: UMT5 → 3D DiT (FP8/Q4_K) → Chunked Causal VAE<br/>Type a motion prompt and press <strong>Enter</strong>."
+              : "<strong>Image Studio Ready</strong><br/>Zero-Compute CPU · 3-Stage Isolated VRAM Arena · Async PCIe Ping-Pong<br/>Select a checkpoint or press <strong>Enter</strong> to generate.";
+          }
         }
+
+        // Stage pills labels per studio
+        $("stage1Pill").textContent = studio === "upscale" ? "1. Pre-Upscale & Encode" : "1. Prompt Encode";
+        $("stage2Pill").textContent = studio === "upscale" ? "2. Tiled Detail Synthesis" : "2. DiT / UNet Denoise";
+        $("stage3Pill").textContent = studio === "upscale" ? "3. HiWave Blend & Export" : "3. Tiled VAE Decode";
 
         // Studio-specific output actions
         $("downloadBtn").textContent = studio === "video" ? "Download Frame" : "Download PNG";
         $("downloadBtn").disabled = !out.imageUrl;
         $("copyMetaBtn").disabled = !out.meta;
         $("useLastOutBtn").disabled = !out.imageUrl;
+
+        $("sendUpscaleBtn").classList.toggle("is-hidden", studio === "upscale");
+        $("sendUpscaleBtn").disabled = !out.imageUrl;
+
+        $("upSplitToggleBtn").classList.toggle("is-hidden", studio !== "upscale" || !out.imageUrl || !out.beforeUrl);
+        $("upZoomToggleBtn").classList.toggle("is-hidden", studio !== "upscale" || !out.imageUrl);
+        $("upChainBtn").classList.toggle("is-hidden", studio !== "upscale");
+        $("upChainBtn").disabled = !out.imageUrl;
 
         $("sendImg2ImgBtn").classList.toggle("is-hidden", studio !== "image");
         $("sendInpaintBtn").classList.toggle("is-hidden", studio !== "image");
@@ -2069,7 +2521,9 @@
 
       function renderGallery(studio) {
         const items = gallery[studio] || [];
-        $("galleryTitle").textContent = studio === "video" ? "Video Session Gallery" : "Image Session Gallery";
+        $("galleryTitle").textContent = studio === "video"
+          ? "Video Session Gallery"
+          : (studio === "upscale" ? "Upscale Session Gallery" : "Image Session Gallery");
         $("galleryCount").textContent = `${items.length} item${items.length === 1 ? "" : "s"}`;
         const strip = $("galleryStrip");
         strip.innerHTML = "";
@@ -2095,6 +2549,9 @@
             item.active = true;
             currentOutput[studio] = {
               imageUrl: item.imageUrl,
+              beforeUrl: item.beforeUrl || "",
+              width: item.width || 0,
+              height: item.height || 0,
               videoUrl: item.videoUrl || "",
               meta: item.meta,
               seed: item.seed,
@@ -2107,13 +2564,14 @@
       }
 
       function switchStudio(targetStudio, forceReloadControls = true) {
-        if (targetStudio !== "image" && targetStudio !== "video") return;
-        if (activeStudio !== targetStudio) {
+        if (targetStudio !== "image" && targetStudio !== "video" && targetStudio !== "upscale") return;
+        if (activeStudio !== targetStudio && activeStudio !== "upscale") {
           saveControlsToState(activeStudio);
         }
         activeStudio = targetStudio;
         document.body.classList.toggle("studio-video", activeStudio === "video");
         document.body.classList.toggle("studio-image", activeStudio === "image");
+        document.body.classList.toggle("studio-upscale", activeStudio === "upscale");
 
         document.querySelectorAll(".studio-tab").forEach(btn => {
           const on = btn.dataset.studio === activeStudio;
@@ -2121,12 +2579,19 @@
           btn.setAttribute("aria-selected", on ? "true" : "false");
         });
 
-        const prevModel = studioState[activeStudio].model;
-        populateCheckpointDropdown(activeStudio, prevModel);
-        if (forceReloadControls) loadStateToControls(activeStudio);
+        const isUp = (activeStudio === "upscale");
+        $("genInspectorCards").classList.toggle("is-hidden", isUp);
+        $("upscaleInspector").classList.toggle("is-hidden", !isUp);
 
-        const changedModel = !prevModel || prevModel !== $("modelSelect").value;
-        applyAdaptiveUI(changedModel);
+        if (!isUp) {
+          const prevModel = studioState[activeStudio].model;
+          populateCheckpointDropdown(activeStudio, prevModel);
+          if (forceReloadControls) loadStateToControls(activeStudio);
+          const changedModel = !prevModel || prevModel !== $("modelSelect").value;
+          applyAdaptiveUI(changedModel);
+        } else {
+          applyUpscaleModeUI();
+        }
         renderStageOutput(activeStudio);
         persistState();
       }
@@ -2252,6 +2717,127 @@
       $("sendInpaintBtn").addEventListener("click", () => sendOutputToMode("inpaint"));
       $("sendI2vBtn").addEventListener("click", () => sendOutputToMode("i2v"));
 
+      $("sendUpscaleBtn").addEventListener("click", () => {
+        const out = currentOutput[activeStudio];
+        if (!out || !out.imageUrl) return;
+        if (activeStudio !== "upscale") {
+          saveControlsToState(activeStudio);
+          const srcState = studioState[activeStudio];
+          if (srcState && activeStudio === "image") {
+            upscaleState.model = srcState.model || upscaleState.model;
+            if (upscaleState.model && $("upModelSelect").querySelector(`option[value="${CSS.escape(upscaleState.model)}"]`)) {
+              $("upModelSelect").value = upscaleState.model;
+            }
+            if (srcState.prompt) {
+              upscaleState.prompt = `${srcState.prompt}, sharp natural skin pores, intricate texture`;
+              $("upPrompt").value = upscaleState.prompt;
+            }
+            if (srcState.negPrompt) {
+              upscaleState.negPrompt = srcState.negPrompt;
+              $("upNegPrompt").value = upscaleState.negPrompt;
+            }
+            upscaleState.vae_path = $("vaeSelect").value || "";
+            upscaleState.clip_l_path = $("clipLSelect").value || "";
+            upscaleState.clip_g_path = $("clipGSelect").value || "";
+            upscaleState.t5_path = $("t5Select").value || "";
+            upscaleState.qwen_vl_path = $("qwenVlSelect").value || "";
+            upscaleState.sampler = srcState.sampler || "";
+            upscaleState.loras = Array.from(document.querySelectorAll(".lora-row"))
+              .map(r => ({ path: r.querySelector(".lora-sel").value, strength: parseFloat(r.querySelector(".lora-str").value) || 1.0 }))
+              .filter(x => x.path !== "");
+          }
+        }
+        setUpscaleSource(out.imageUrl, activeStudio === "video" ? "Video Frame" : "Image Output");
+        switchStudio("upscale", false);
+      });
+
+      $("upChainBtn").addEventListener("click", () => {
+        const out = currentOutput.upscale;
+        if (!out || !out.imageUrl) return;
+        setUpscaleSource(out.imageUrl, `Chained (${out.width || "?"}×${out.height || "?"})`, out.width, out.height);
+        renderStageOutput("upscale");
+      });
+
+      $("upFileInput").addEventListener("change", (e) => {
+        const file = e.target.files && e.target.files[0];
+        if (!file) return;
+        const rdr = new FileReader();
+        rdr.onload = () => setUpscaleSource(String(rdr.result), file.name);
+        rdr.readAsDataURL(file);
+      });
+
+      $("upDropzone").addEventListener("dragover", (e) => { e.preventDefault(); });
+      $("upDropzone").addEventListener("drop", (e) => {
+        e.preventDefault();
+        const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+        if (!file) return;
+        const rdr = new FileReader();
+        rdr.onload = () => setUpscaleSource(String(rdr.result), file.name);
+        rdr.readAsDataURL(file);
+      });
+
+      document.querySelectorAll("[data-upmode]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          upscaleState.mode = btn.dataset.upmode;
+          applyUpscaleModeUI();
+        });
+      });
+
+      document.querySelectorAll("#upScaleBtns .preset-chip").forEach(btn => {
+        btn.addEventListener("click", () => {
+          document.querySelectorAll("#upScaleBtns .preset-chip").forEach(b => b.classList.remove("active"));
+          btn.classList.add("active");
+          upscaleState.scale = parseFloat(btn.dataset.scale) || 2.0;
+          updateUpscaleReadout();
+        });
+      });
+
+      $("upTileSizeSelect").addEventListener("change", updateUpscaleReadout);
+      $("upOverlapSelect").addEventListener("change", updateUpscaleReadout);
+      $("upModelSelect").addEventListener("change", () => {
+        upscaleState.model = $("upModelSelect").value;
+      });
+      document.querySelectorAll("#upTextureChips .tag-chip").forEach(chip => {
+        chip.addEventListener("click", () => {
+          const add = chip.dataset.add || "";
+          const cur = ($("upPrompt").value || "").trim();
+          if (add && !cur.includes(add)) {
+            $("upPrompt").value = cur ? `${cur}, ${add}` : add;
+          }
+        });
+      });
+
+      $("upSplitToggleBtn").addEventListener("click", () => {
+        upscaleState.splitView = !upscaleState.splitView;
+        renderStageOutput("upscale");
+      });
+      $("upZoomToggleBtn").addEventListener("click", () => {
+        upscaleState.zoom1to1 = !upscaleState.zoom1to1;
+        renderStageOutput("upscale");
+      });
+
+      // Split Compare Drag Slider
+      (() => {
+        const div = $("splitDivider"), wrap = $("splitCompareWrap");
+        if (!div || !wrap) return;
+        let dragSplit = false;
+        const setPct = (clientX) => {
+          const r = wrap.getBoundingClientRect();
+          if (!r.width) return;
+          const pct = Math.max(2, Math.min(98, ((clientX - r.left) / r.width) * 100));
+          div.style.left = pct + "%";
+          $("splitBeforeImg").style.clipPath = `inset(0 ${100 - pct}% 0 0)`;
+        };
+        div.addEventListener("pointerdown", (e) => {
+          dragSplit = true;
+          div.setPointerCapture(e.pointerId);
+          e.preventDefault();
+        });
+        wrap.addEventListener("pointerdown", (e) => { if (e.target === wrap) setPct(e.clientX); });
+        window.addEventListener("pointermove", (e) => { if (dragSplit) setPct(e.clientX); });
+        window.addEventListener("pointerup", () => { dragSplit = false; });
+      })();
+
       $("matchSizeBtn").addEventListener("click", () => {
         const ic = $("initCanvas");
         if (!hasInitImg || !ic.width || !ic.height) return;
@@ -2368,6 +2954,42 @@
           const vidList = getFilteredModels("video");
           $("imgModelCount").textContent = String(imgList.length);
           $("vidModelCount").textContent = String(vidList.length);
+          const upModels = catalog.upscalers || [];
+          $("upModelCount").textContent = String(2 + upModels.length);
+
+          // Populate Upscale Method dropdown + Refiner Checkpoint dropdown
+          const upMeth = $("upMethodSelect");
+          const prevMeth = upMeth.value;
+          upMeth.innerHTML =
+            '<option value="lanczos3_cas">Lanczos-3 + CAS (Built-in CUDA)</option>' +
+            '<option value="lanczos3_ar">Lanczos-3 Anti-Ringing (CUDA)</option>' +
+            '<option value="bicubic">Bicubic Catmull-Rom (CUDA)</option>';
+          upModels.forEach(u => {
+            const opt = document.createElement("option");
+            opt.value = "neural:" + u.path;
+            opt.textContent = `${u.filename} [${u.arch || "NeuralSR"}] (${formatMB(u.size_mb || 0)})`;
+            upMeth.appendChild(opt);
+          });
+          if (prevMeth && upMeth.querySelector(`option[value="${CSS.escape(prevMeth)}"]`)) {
+            upMeth.value = prevMeth;
+          }
+
+          const upRefSel = $("upModelSelect");
+          const prevUpModel = upscaleState.model || upRefSel.value;
+          upRefSel.innerHTML = "";
+          imgList.forEach(m => {
+            const opt = document.createElement("option");
+            opt.value = m.path;
+            opt.textContent = `${m.filename} ${m.tag} (${formatMB(m.size_mb || 0)})`;
+            if (m.path === prevUpModel) opt.selected = true;
+            upRefSel.appendChild(opt);
+          });
+          if (!upRefSel.value && imgList.length > 0) {
+            upscaleState.model = imgList[0].path;
+            upRefSel.value = imgList[0].path;
+          }
+          if (!$("upPrompt").value) $("upPrompt").value = upscaleState.prompt;
+          if (!$("upNegPrompt").value) $("upNegPrompt").value = upscaleState.negPrompt;
 
           populateCompanionSelects(catalog);
           const lorasCount = (catalog.loras || []).length;
@@ -2483,9 +3105,126 @@
               if (msg.preview_b64) {
                 drawUrlToCanvas("data:image/png;base64," + msg.preview_b64);
               }
+            } else if (msg.type === "upscale_progress" && isGenerating) {
+              const tot = Math.max(1, msg.total_steps || 1);
+              const pct = Math.min(100, Math.round(((msg.step || 0) / tot) * 100));
+              $("progressBar").style.width = `${pct}%`;
+              setPipelineStage(msg.stage || 2);
+              const tileTxt = (msg.total_tiles > 1) ? `Tile ${msg.tile}/${msg.total_tiles} · ` : "";
+              const spdTxt = (msg.it_s > 0.01) ? ` · ${msg.it_s.toFixed(2)} it/s` : "";
+              $("progressLabel").textContent = msg.stage === 1
+                ? "Stage 1: Pre-Upscaling & Caching Prompt..."
+                : (msg.stage === 3
+                    ? "Stage 3: HiWave Blending & Encoding PNG..."
+                    : `${tileTxt}Step ${msg.step}/${tot} (${pct}%)${spdTxt}`);
             }
           } catch (_) {}
         };
+      }
+
+      async function runUpscaleJob() {
+        if (!upscaleState.srcImageUrl) {
+          $("progressLabel").textContent = "Load an image first (or click 'Send to Upscale' in Image Studio).";
+          return;
+        }
+        isGenerating = true;
+        const btn = $("generateBtn");
+        btn.textContent = "Interrupt Upscale";
+        btn.classList.add("interrupt-mode");
+        setPipelineStage(1);
+        $("progressBar").style.width = "5%";
+        $("progressLabel").textContent = upscaleState.mode === "detail_inject"
+          ? "Stage 1: Pass-0 Pre-Upscale & Encoding Prompt..."
+          : "Running Clean CUDA Upscale...";
+
+        const mVal = $("upMethodSelect").value || "lanczos3_cas";
+        const isNeural = mVal.startsWith("neural:");
+        const cleanMethod = isNeural ? "neural_sr" : mVal;
+        const upModelPath = isNeural ? mVal.slice(7) : "";
+
+        const payload = {
+          init_image: upscaleState.srcImageUrl,
+          upscale_mode: upscaleState.mode,
+          clean_method: cleanMethod,
+          upscaler_model: upModelPath,
+          scale: upscaleState.scale || 2.0,
+          sharpen: parseFloat($("upSharpenNum").value) || 0.35,
+          tile_size: parseInt($("upTileSizeSelect").value, 10) || 768,
+          tile_overlap: parseInt($("upOverlapSelect").value, 10) || 128,
+          denoise_strength: parseFloat($("upDenoiseNum").value) || 0.35,
+          detail_daemon: parseFloat($("upDaemonNum").value) || 0.35,
+          wavelet_lock: parseFloat($("upWaveletNum").value) || 0.65,
+          rna_strength: parseFloat($("upRnaNum").value) || 0.40,
+          seam_fix: $("upSeamFixToggle").checked,
+          teacache: $("upTeaCacheToggle").checked,
+          model: $("upModelSelect").value || upscaleState.model,
+          vae_path: upscaleState.vae_path || $("vaeSelect").value || "",
+          clip_l_path: upscaleState.clip_l_path || "",
+          clip_g_path: upscaleState.clip_g_path || "",
+          t5_path: upscaleState.t5_path || "",
+          qwen_vl_path: upscaleState.qwen_vl_path || "",
+          sampler: upscaleState.sampler || "",
+          loras: upscaleState.loras || [],
+          prompt: $("upPrompt").value || upscaleState.prompt,
+          negative_prompt: $("upNegPrompt").value || upscaleState.negPrompt,
+          steps: parseInt($("upStepsNum").value, 10) || 12,
+          cfg_scale: parseFloat($("upCfgNum").value) || 5.0,
+          seed: parseInt($("upSeedInput").value, 10) || 42
+        };
+
+        try {
+          const res = await fetch("/api/upscale", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload)
+          });
+          const data = await res.json();
+          if (data.error) {
+            setPipelineStage(0);
+            $("progressBar").style.width = "0%";
+            $("progressLabel").textContent = `Error: ${data.error}`;
+          } else if (data.aborted) {
+            setPipelineStage(0);
+            $("progressBar").style.width = "0%";
+            $("progressLabel").textContent = "Upscale Interrupted — VRAM Reset";
+          } else if (data.images && data.images.length > 0) {
+            setPipelineStage(4);
+            $("progressBar").style.width = "100%";
+            const m = data.metrics || {};
+            const totalS = ((m.total_ms || 0) / 1000).toFixed(2);
+            $("progressLabel").textContent = `Upscaled to ${data.width}×${data.height} in ${totalS}s (${data.tiles || 1} tile${(data.tiles || 1) === 1 ? "" : "s"})`;
+
+            const imageUrl = "data:image/png;base64," + data.images[0];
+            const perf = [
+              `${data.width}×${data.height}`,
+              `${data.tiles || 1} tiles`,
+              `Total: ${(m.total_ms || 0).toFixed(0)}ms`,
+              m.peak_vram_mb ? `PeakVRAM: ${m.peak_vram_mb} MB` : null
+            ].filter(Boolean).join("  ·  ");
+            const item = {
+              imageUrl,
+              beforeUrl: upscaleState.srcImageUrl,
+              width: data.width,
+              height: data.height,
+              meta: `Mode: ${data.mode} | Scale: ${upscaleState.scale}x | Prompt: ${payload.prompt}`,
+              seed: payload.seed,
+              perf,
+              active: true
+            };
+            gallery.upscale.forEach(x => { x.active = false; });
+            gallery.upscale.unshift(item);
+            if (gallery.upscale.length > 16) gallery.upscale.pop();
+            currentOutput.upscale = Object.assign({}, item);
+            if (activeStudio === "upscale") renderStageOutput("upscale");
+          }
+        } catch (err) {
+          setPipelineStage(0);
+          $("progressLabel").textContent = `Network error: ${err.message}`;
+        } finally {
+          isGenerating = false;
+          btn.classList.remove("interrupt-mode");
+          btn.textContent = activeStudio === "upscale" ? "Upscale Image (Enter)" : (activeStudio === "video" ? "Generate Video (Enter)" : "Generate Image (Enter)");
+        }
       }
 
       // Trigger Generation / Interrupt
@@ -2493,6 +3232,10 @@
         if (isGenerating) {
           await fetch("/api/interrupt", { method: "POST" });
           $("progressLabel").textContent = "Aborting in-flight step...";
+          return;
+        }
+        if (activeStudio === "upscale") {
+          await runUpscaleJob();
           return;
         }
         if (!$("modelSelect").value) {
@@ -2641,7 +3384,9 @@
         } finally {
           isGenerating = false;
           btn.classList.remove("interrupt-mode");
-          btn.textContent = activeStudio === "video" ? "Generate Video (Enter)" : "Generate Image (Enter)";
+          btn.textContent = activeStudio === "upscale"
+            ? "Upscale Image (Enter)"
+            : (activeStudio === "video" ? "Generate Video (Enter)" : "Generate Image (Enter)");
           refreshCacheInfo();
         }
       }

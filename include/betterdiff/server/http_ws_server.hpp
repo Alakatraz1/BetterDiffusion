@@ -70,6 +70,8 @@ class HttpWsServer {
   std::string handle_get_status_json();
   std::string handle_post_generate_json(const std::string& body, bool a1111_format,
                                         int& http_status_out);
+  std::string handle_post_upscale_json(const std::string& body, bool a1111_format,
+                                       int& http_status_out);
 
   void ensure_model_loaded_locked(const std::string& model_path, const std::string& lora_path);
 
